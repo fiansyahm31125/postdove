@@ -166,9 +166,11 @@ privat dan port yang ditampilkan.
 ## Workspace di Google Drive
 
 PostDove membuka workspace privat akun Google yang sedang masuk. Koleksi,
-request, environment, riwayat, dan tampilan disimpan di **My Drive /
+request, environment, riwayat, dan tampilan disimpan di **My Drive / PostDove /
 PostDove Workspace.json**. Pairing online milik akun disimpan terpisah di
-**PostDove Online Pairings.json**. Simpanan workspace memerlukan koneksi Drive.
+**PostDove Online Pairings.json** dalam folder yang sama. Saat dibuka, file
+privat dari root My Drive dipindahkan dengan ID yang sama jika folder PostDove
+bersifat privat. Simpanan workspace memerlukan koneksi Drive.
 Akun baru dimulai tanpa koleksi contoh.
 
 Untuk memindahkan workspace dari instalasi lama yang dipakai beberapa akun,

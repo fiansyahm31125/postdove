@@ -84,7 +84,7 @@ pub(crate) fn file_id(input: &str) -> Result<String, String> {
     Ok(id.to_owned())
 }
 
-async fn find_file(http: &Client, token: &str, query: &str) -> Result<Option<File>, String> {
+async fn find_files(http: &Client, token: &str, query: &str) -> Result<Vec<File>, String> {
     let response = http
         .get(FILES)
         .bearer_auth(token)
@@ -98,7 +98,11 @@ async fn find_file(http: &Client, token: &str, query: &str) -> Result<Option<Fil
         .await
         .map_err(|_| "Could not connect to Google Drive.")?;
     let list: FileList = read_json(response, 32_000).await?;
-    Ok(list.files.into_iter().next())
+    Ok(list.files)
+}
+
+async fn find_file(http: &Client, token: &str, query: &str) -> Result<Option<File>, String> {
+    Ok(find_files(http, token, query).await?.into_iter().next())
 }
 
 async fn root_folder(http: &Client, token: &str) -> Result<String, String> {
@@ -222,28 +226,76 @@ struct PrivateDriveFile {
     data: Value,
 }
 
+async fn private_folder(http: &Client, token: &str) -> Result<String, String> {
+    let folder = file_id(&root_folder(http, token).await?)?;
+    let response = http
+        .get(format!("{FILES}/{folder}"))
+        .bearer_auth(token)
+        .query(&[("fields", "ownedByMe,shared")])
+        .send()
+        .await
+        .map_err(|_| "Could not verify the PostDove folder permissions.")?;
+    let metadata: Value = read_json(response, 32_000).await?;
+    if metadata["ownedByMe"] != true || metadata["shared"] != false {
+        return Err(
+            "The PostDove folder must be private before workspace files can be stored there."
+                .into(),
+        );
+    }
+    Ok(folder)
+}
+
 async fn private_file(
     http: &Client,
     token: &str,
     tag: &str,
 ) -> Result<Option<PrivateDriveFile>, String> {
+    let folder = private_folder(http, token).await?;
     let query = format!(
-        "trashed = false and 'root' in parents and 'me' in owners and appProperties has {{ key='postdovePrivate' and value='{tag}' }}"
+        "trashed = false and ('{folder}' in parents or 'root' in parents) and 'me' in owners and appProperties has {{ key='postdovePrivate' and value='{tag}' }}"
     );
-    let Some(file) = find_file(http, token, &query).await? else {
+    let mut files = find_files(http, token, &query).await?.into_iter();
+    let Some(file) = files.next() else {
         return Ok(None);
     };
+    if files.next().is_some() {
+        return Err("More than one private PostDove file matches this workspace or pairing data. Resolve the duplicates before opening it.".into());
+    }
     let id = file_id(&file.id)?;
     let metadata = http
         .get(format!("{FILES}/{id}"))
         .bearer_auth(token)
-        .query(&[("fields", "ownedByMe,shared")])
+        .query(&[("fields", "ownedByMe,shared,parents")])
         .send()
         .await
         .map_err(|_| "Could not check private Drive file access.")?;
     let metadata: Value = read_json(metadata, 32_000).await?;
     if metadata["ownedByMe"] != true || metadata["shared"] != false {
         return Err("A private PostDove file is shared. Remove its sharing permissions in Google Drive to continue.".into());
+    }
+    if metadata["parents"][0].as_str() != Some(folder.as_str()) {
+        let previous = metadata["parents"][0]
+            .as_str()
+            .ok_or("Drive did not report the private file's current folder.")?;
+        let response = http
+            .patch(format!("{FILES}/{id}"))
+            .bearer_auth(token)
+            .query(&[
+                ("addParents", folder.as_str()),
+                ("removeParents", previous),
+                ("fields", "id,parents,shared"),
+            ])
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|_| "Could not move the private file into PostDove.")?;
+        let moved: Value = read_json(response, 32_000).await?;
+        if moved["id"].as_str() != Some(id.as_str())
+            || moved["parents"][0].as_str() != Some(folder.as_str())
+            || moved["shared"] != false
+        {
+            return Err("Could not verify that the private file was moved into PostDove.")?;
+        }
     }
     let response = http
         .get(format!("{FILES}/{id}"))
@@ -278,11 +330,14 @@ async fn save_private_file(
         return Err("The workspace exceeds the 24 MiB Google Drive limit in PostDove.".into());
     }
     let digest = format!("{:x}", Sha256::digest(&content));
-    let metadata =
+    let mut metadata =
         json!({"name":name, "mimeType":"application/json","appProperties":{"postdovePrivate":tag}});
     let (method, endpoint, etag) = match file {
         Some(file) => (Method::PATCH, format!("{UPLOAD}/{}", file.id), file.etag),
-        None => (Method::POST, UPLOAD.to_owned(), None),
+        None => {
+            metadata["parents"] = json!([private_folder(http, token).await?]);
+            (Method::POST, UPLOAD.to_owned(), None)
+        }
     };
     let id = upload_json(http, token, method, &endpoint, &metadata, &content, etag).await?;
     Ok((id, digest))
