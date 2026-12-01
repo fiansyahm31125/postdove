@@ -101,6 +101,16 @@ export function Sidebar({
       .some(value => value.toLowerCase().includes(q)));
   }, [requests, onlineSnapshot, search]);
 
+  const requestsByFolder = useMemo(() => {
+    const map = new Map<string, (typeof filteredRequests)[number][]>();
+    for (const request of filteredRequests) {
+      const list = map.get(request.folderId);
+      if (list) list.push(request);
+      else map.set(request.folderId, [request]);
+    }
+    return map;
+  }, [filteredRequests]);
+
   const byId = useMemo(() => new Map(treeFolders.map(folder => [folder.id, folder])), [treeFolders]);
   const visibleIds = new Set(filteredRequests.flatMap(request => [
     request.folderId, ...folderAncestors(request.folderId, byId).map(folder => folder.id),
@@ -125,7 +135,7 @@ export function Sidebar({
   };
 
   function renderFolder(folder: typeof treeFolders[number], depth: number) {
-    const folderRequests = filteredRequests.filter((r) => r.folderId === folder.id);
+    const folderRequests = requestsByFolder.get(folder.id) ?? [];
     const children = treeFolders.filter(item => item.desktopParent === folder.id);
     const isOnline = 'online' in folder;
     const isCollapsed = collapsedIds.has(folder.id) && !search.trim();

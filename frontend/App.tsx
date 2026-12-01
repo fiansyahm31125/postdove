@@ -319,8 +319,11 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
   useEffect(() => {
     const state: StudioWorkspace = { folders, requests, environments, activeEnvId, history: history.slice(0, 60), appearance, driveSession: initial.driveSession };
     lastSnapshot.current = state;
-    const changes = pendingChanges.current.splice(0);
-    enqueueSave(state, changes);
+    const timer = window.setTimeout(() => {
+      const changes = pendingChanges.current.splice(0);
+      enqueueSave(state, changes);
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [folders, requests, environments, activeEnvId, history, appearance, initial.driveSession, enqueueSave]);
 
   const draftsForSync = useRef(drafts);
@@ -457,11 +460,13 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
   const onlineEditBase = useRef(new Map<string, SharedSnapshot['requests'][number]>());
   const onlineSaveInFlight = useRef(new Set<string>());
 
+  const requestsById = useMemo(() => new Map(requests.map((request) => [request.id, request])), [requests]);
+
   const activeRequest = useMemo(() => {
     if (!activeRequestId) return null;
     if (drafts[activeRequestId]) return drafts[activeRequestId];
-    return requests.find((r) => r.id === activeRequestId) ?? onlineRequests.get(activeRequestId) ?? null;
-  }, [activeRequestId, drafts, requests, onlineRequests]);
+    return requestsById.get(activeRequestId) ?? onlineRequests.get(activeRequestId) ?? null;
+  }, [activeRequestId, drafts, requestsById, onlineRequests]);
 
   const dirtyRequestIds = useMemo(() => new Set(Object.keys(drafts)), [drafts]);
   const displayedEnv = activeScreen === 'workbench' && activeRequest
@@ -720,7 +725,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
 
   const handleDuplicateRequest = useCallback(
     (id: string) => {
-      const source = drafts[id] || requests.find((r) => r.id === id);
+      const source = drafts[id] || requestsById.get(id);
       if (!source) return;
       const copy: ApiRequest = {
         ...JSON.parse(JSON.stringify(source)),
@@ -1333,7 +1338,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
               <div className="h-[34px] bg-ui-surface border-b border-ui-border flex items-center justify-between pr-2 shrink-0">
                 <div className="flex items-end h-full overflow-x-auto min-w-0">
                   {openTabIds.map((tabId) => {
-                    const req = drafts[tabId] ?? requests.find((r) => r.id === tabId) ?? onlineRequests.get(tabId);
+                    const req = drafts[tabId] ?? requestsById.get(tabId) ?? onlineRequests.get(tabId);
                     if (!req) return null;
                     const isActive = tabId === activeRequestId;
                     const isDirty = dirtyRequestIds.has(tabId);
