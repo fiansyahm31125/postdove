@@ -57,10 +57,10 @@ distro lain, lihat [prasyarat Tauri](https://v2.tauri.app/start/prerequisites/).
 ### Build dari GitHub Actions
 
 Atur nomor versi di `src-tauri/tauri.conf.json`, lalu masukkan perubahan ke
-branch default. Buka **Actions → Build Postdove for macOS and Linux → Run workflow**.
-Setelah semua build berhasil, workflow menerbitkan DMG untuk Apple Silicon dan
-Intel serta DEB untuk Linux x64 di **Releases → Postdove v<versi>**. ZIP rilis
-berisi folder `version/<versi>/` dengan ketiga installer.
+branch default. Buka **Actions → Build Postdove for Windows, macOS, and Linux → Run workflow**.
+Setelah semua build berhasil, workflow menerbitkan EXE untuk Windows x64, DMG
+untuk Apple Silicon dan Intel, serta DEB untuk Linux x64 di **Releases → Postdove v<versi>**.
+ZIP rilis berisi folder `version/<versi>/` dengan keempat installer.
 Gunakan nomor versi baru untuk rilis berikutnya.
 
 Workflow memerlukan empat repository secrets untuk konfigurasi login
