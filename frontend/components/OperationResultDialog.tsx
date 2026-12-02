@@ -5,7 +5,7 @@ export interface OperationResult {
   ok: boolean;
   detail?: string;
   retry?: () => void;
-  confirmation?: { label: string; run: () => void };
+  confirmation?: { title?: string; label: string; run: () => void };
 }
 
 export function isWriteMethod(method: string) {
@@ -30,7 +30,7 @@ export function OperationResultDialog({ result, onClose }: {
     className="m-auto max-h-[85vh] w-[min(92vw,460px)] overflow-auto rounded-lg border border-ui-border bg-ui-surface p-4 text-ui-ink shadow-xl backdrop:bg-black/65">
     <div className="grid gap-3">
       <h2 id="operation-result-title" className={`text-[15px] font-semibold ${result.confirmation ? 'text-ui-ink' : result.ok ? 'text-ui-string' : 'text-ui-error-text'}`}>
-        {result.confirmation ? 'Confirm online save' : result.ok ? 'Success' : 'Failed'}
+        {result.confirmation ? result.confirmation.title ?? 'Confirm online save' : result.ok ? 'Success' : 'Failed'}
       </h2>
       <p className="font-medium">{result.action}</p>
       {result.detail && <p className="whitespace-pre-wrap break-words text-ui-secondary">{result.detail}</p>}

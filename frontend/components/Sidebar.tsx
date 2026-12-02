@@ -32,7 +32,7 @@ interface SidebarProps {
   onCreateFolder: (name: string, parent?: string) => boolean;
   onDeleteFolder: (id: string) => void;
   onReorderFolder: (sourceId: string, targetId: string) => void;
-  onToggleFolderSharing: (folder: CollectionFolder) => void;
+  onToggleFolderSharing?: (folder: CollectionFolder) => void;
   lanSharing: boolean;
   lockedFolderIds: ReadonlySet<string>;
   sharingStatusUnavailable: boolean;
@@ -194,7 +194,7 @@ export function Sidebar({
             <span className="truncate">{folder.name}</span>
             {isOnline && <span className="shrink-0 text-[10px] text-ui-green">Online</span>}
           </button>
-          {!isOnline && <button
+          {!isOnline && onToggleFolderSharing && <button
             type="button"
             aria-label={`Sharing for ${folder.name}`}
             aria-pressed={Boolean(folder.lanShared) || lockedFolderIds.has(folder.id)}

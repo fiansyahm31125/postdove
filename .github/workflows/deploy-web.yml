@@ -1,0 +1,47 @@
+name: Deploy PostDove Web
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: postdove-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/configure-pages@v5
+        id: pages
+      - run: npm ci
+      - name: Build Workbench
+        env:
+          VITE_POSTDOVE_GOOGLE_WEB_CLIENT_ID: ${{ vars.POSTDOVE_GOOGLE_WEB_CLIENT_ID }}
+          WEB_BASE: ${{ steps.pages.outputs.base_path }}/app/
+        run: |
+          if [[ -z "$VITE_POSTDOVE_GOOGLE_WEB_CLIENT_ID" ]]; then
+            echo "::error::Set the POSTDOVE_GOOGLE_WEB_CLIENT_ID repository variable."
+            exit 1
+          fi
+          npm run build -- --base "$WEB_BASE"
+          mkdir -p site/app
+          cp -R dist/. site/app/
+          cp index.html share.html site/
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
+        id: publish

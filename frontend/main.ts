@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { connectWebWorkspace, saveWebWorkspace } from './webDrive';
 import type { ApiEnvironment, ApiRequest, CollectionFolder, CollectionVariableProfiles, EnvironmentVariable, HistoryEntry, KeyValueItem, MultipartFormItem } from './types/api';
 import { INITIAL_ENVIRONMENTS, INITIAL_FOLDERS, INITIAL_REQUESTS } from './data/seedData';
 import { parseParamsFromUrl, uid } from './utils/httpUtils';
@@ -68,7 +69,38 @@ export async function executeDesktop(
 ) {
   signal?.throwIfAborted();
   try {
-    const data = await invoke<WireReply>('execute_studio', { request });
+    let data: WireReply;
+    if (isTauri()) {
+      data = await invoke<WireReply>('execute_studio', { request });
+    } else {
+      const url = new URL(request.url);
+      if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Enter an HTTP or HTTPS URL.');
+      if (request.binaryFile || request.multipart?.some(field => field.fieldType === 'file')) {
+        throw new Error('Use PostDove Desktop for request bodies that reference local files.');
+      }
+      const headers = new Headers(request.headers);
+      let body: BodyInit | undefined = request.body || undefined;
+      if (request.multipart) {
+        const form = new FormData();
+        for (const field of request.multipart) form.append(field.key, field.value);
+        headers.delete('Content-Type');
+        body = form;
+      }
+      const start = performance.now();
+      const response = await fetch(url, {
+        method: request.method, headers, signal, credentials: 'omit',
+        body: /^(GET|HEAD)$/i.test(request.method) ? undefined : body,
+      }).catch(error => {
+        signal?.throwIfAborted();
+        throw new Error('The browser could not reach this URL. Check CORS, HTTPS, and network access.', { cause: error });
+      });
+      const text = await response.text();
+      data = {
+        status: response.status, statusText: response.statusText, headers: Object.fromEntries(response.headers),
+        cookies: [], body: text, sizeBytes: new Blob([text]).size,
+        durationMs: Math.round(performance.now() - start), finalUrl: response.url,
+      };
+    }
     signal?.throwIfAborted();
     return { ok: true, status: 200, data: { ...data, error: undefined as string | undefined } };
   } catch (error) {
@@ -402,5 +434,10 @@ export async function loadDesktopWorkspace(): Promise<StudioWorkspace> {
 }
 
 export function saveDesktopWorkspace({ driveSession, ...workspace }: StudioWorkspace) {
+  if (!isTauri()) return saveWebWorkspace(workspace, driveSession);
   return invoke<void>('drive_save_workspace', { workspace, session: driveSession });
+}
+
+export async function loadWebWorkspace() {
+  return migrateCollectionProfiles(removeSampleCollections(await connectWebWorkspace()));
 }

@@ -1,7 +1,7 @@
 import { isWriteMethod, OperationResultDialog, type OperationResult } from './components/OperationResultDialog';
 import { CollectionVariablesDialog } from './components/CollectionVariablesDialog';
 import { VariableEditor, VariableValue } from './components/VariableEditor';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { LanPanel, type LanStatus, type OnlineRequestConfig, type SharedSnapshot } from './components/LanPanel';
 import { OnlinePanel, type InvitationSnapshot, type OnlineInvitation, type OnlinePairing } from './components/OnlinePanel';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -143,6 +143,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
     }
   }, []);
   useEffect(() => {
+    if (!isTauri()) return;
     void refreshPairings();
     const timer = window.setInterval(() => {
       if (!document.hidden) void refreshPairings();
@@ -158,6 +159,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
   const pendingInvitations = invitations.filter(invitation => !invitation.accepted).length;
   const [invitationError, setInvitationError] = useState('');
   useEffect(() => {
+    if (!isTauri()) return;
     let active = true;
     invoke<boolean>('google_drive_connected').then(connected => {
       if (active) setDriveConnected(connected);
@@ -207,6 +209,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
     });
   }
   useEffect(() => {
+    if (!isTauri()) return;
     let active = true;
     let timer: number;
     async function refresh() {
@@ -250,6 +253,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
   const [viewerAddress, setViewerAddress] = useState<string | null>(null);
   const [sharedSnapshot, setSharedSnapshot] = useState<SharedSnapshot>();
   useEffect(() => {
+    if (!isTauri()) return;
     let current = true;
     invoke<LanStatus>('lan_status').then(status => {
       if (!current) return;
@@ -317,9 +321,14 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
     });
   }, [reportResult]);
 
+  const workspaceOpened = useRef(false);
   useEffect(() => {
     const state: StudioWorkspace = { folders, requests, environments, activeEnvId, history: history.slice(0, 60), appearance, driveSession: initial.driveSession };
     lastSnapshot.current = state;
+    if (!workspaceOpened.current) {
+      workspaceOpened.current = true;
+      if (!isTauri()) return;
+    }
     const timer = window.setTimeout(() => {
       const changes = pendingChanges.current.splice(0);
       enqueueSave(state, changes);
@@ -750,17 +759,29 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
 
   const handleDeleteRequest = useCallback(
     (id: string) => {
-      if (!requests.some(request => request.id === id)) return;
-      markChange("Delete request");
-      setRequests((prev) => prev.filter((r) => r.id !== id));
-      setDrafts((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
+      const request = requests.find(request => request.id === id);
+      if (!request) return;
+      reportResult({
+        action: request.name,
+        ok: false,
+        detail: 'This will remove the request from its collection.',
+        confirmation: {
+          title: 'Delete request?',
+          label: 'Delete request',
+          run: () => {
+            markChange('Delete request');
+            setRequests(previous => previous.filter(request => request.id !== id));
+            setDrafts(previous => {
+              const next = { ...previous };
+              delete next[id];
+              return next;
+            });
+            handleCloseTab(id);
+          },
+        },
       });
-      handleCloseTab(id);
     },
-    [handleCloseTab, requests, markChange]
+    [handleCloseTab, requests, markChange, reportResult]
   );
 
   function handleCreateFolder(name: string, parent?: string) {
@@ -1284,7 +1305,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
                   onCreateFolder={handleCreateFolder}
                   onDeleteFolder={handleDeleteFolder}
                   onReorderFolder={handleReorderFolder}
-                  onToggleFolderSharing={toggleFolderSharing}
+                  onToggleFolderSharing={isTauri() ? toggleFolderSharing : undefined}
                   lockedFolderIds={lockedFolderIds}
                   sharingStatusUnavailable={!pairingsLoaded || !!pairingError}
                   lanSharing={Boolean(lanSharing)}
@@ -1292,8 +1313,8 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
                   onlineSnapshot={onlineSnapshot}
                   onOpenOnlineRequest={openOnlineRequest}
                   onOpenImportCurl={() => setImportCurlOpen(true)}
-                  onImportPostman={importCollection}
-                  onExportPostman={exportCollection}
+                  onImportPostman={isTauri() ? importCollection : undefined}
+                  onExportPostman={isTauri() ? exportCollection : undefined}
                   onOpenFolder={id => setCollectionEdit(collectionRoot(id))}
                   width={sidebarWidth}
                 />
@@ -1328,7 +1349,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
                     onCreateFolder={handleCreateFolder}
                     onDeleteFolder={handleDeleteFolder}
                     onReorderFolder={handleReorderFolder}
-                    onToggleFolderSharing={toggleFolderSharing}
+                    onToggleFolderSharing={isTauri() ? toggleFolderSharing : undefined}
                   lockedFolderIds={lockedFolderIds}
                   sharingStatusUnavailable={!pairingsLoaded || !!pairingError}
                     lanSharing={Boolean(lanSharing)}
@@ -1343,11 +1364,11 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
                       setMobileDrawerOpen(false);
                       setImportCurlOpen(true);
                     }}
-                    onImportPostman={() => {
+                    onImportPostman={isTauri() ? () => {
                       setMobileDrawerOpen(false);
                       void importCollection();
-                    }}
-                    onExportPostman={exportCollection}
+                    } : undefined}
+                    onExportPostman={isTauri() ? exportCollection : undefined}
                     width={280}
                     isOverlay
                     onCloseOverlay={() => setMobileDrawerOpen(false)}
@@ -1715,7 +1736,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
         }} />}
       <footer className="h-[26px] px-3 bg-ui-surface border-t border-ui-border flex items-center justify-between text-[11px] text-ui-secondary select-none shrink-0">
         <div className="flex items-center gap-3">
-          <button type="button" className="inline-flex shrink-0 items-center gap-1.5 hover:text-ui-ink"
+          {isTauri() ? <><button type="button" className="inline-flex shrink-0 items-center gap-1.5 hover:text-ui-ink"
             title={lanSharing === undefined ? 'LAN status unavailable' : lanSharing ? 'LAN sharing is active' : 'LAN sharing is off'}
             onClick={() => setLanOpen(true)}>
             {lanSharing ? <Network aria-hidden="true" className="h-3.5 w-3.5 text-ui-string" />
@@ -1731,7 +1752,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
             {pendingInvitations > 0 && <span className="inline-flex items-center gap-0.5 text-ui-accent" title={`${pendingInvitations} pending invitations`} aria-live="polite">
               <Bell className="h-3 w-3" aria-hidden="true" /> {pendingInvitations}
             </span>}
-          </button>
+          </button></> : <button type="button" className="hover:text-ui-ink" onClick={onLogout}>Sign out</button>}
           {activeScreen === 'workbench' && !isCompactViewport && (
             <button
               type="button"

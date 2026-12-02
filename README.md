@@ -16,6 +16,26 @@ npm run tauri dev
 ```
 
 Untuk membuat paket desktop sesuai platform, jalankan `npm run tauri build`.
+
+## PostDove Web
+
+Workbench web membuka workspace privat yang sudah dibuat di PostDove Desktop
+melalui Google Drive. Request HTTP dikirim langsung oleh browser, sehingga API
+harus mengizinkan origin PostDove melalui CORS. Pairing, notifikasi berbagi,
+dan request yang memakai path file lokal tersedia di aplikasi desktop.
+
+1. Di Google Auth Platform, buat OAuth client bertipe **Web application** pada
+   project Google yang sama dengan OAuth client desktop. Aktifkan Google Drive API.
+2. Tambahkan `https://fiansyahm31125.github.io` ke **Authorized JavaScript
+   origins**. Untuk pengujian Vite, tambahkan juga `http://127.0.0.1:1420`.
+3. Di GitHub, atur sumber **Pages** ke **GitHub Actions**, lalu buat repository
+   variable `POSTDOVE_GOOGLE_WEB_CLIENT_ID` dengan Client ID web.
+4. Jalankan workflow **Deploy PostDove Web**. Workbench tersedia di
+   `https://fiansyahm31125.github.io/postdove/app/` setelah deploy berhasil.
+
+Untuk pengujian lokal, atur `VITE_POSTDOVE_GOOGLE_WEB_CLIENT_ID` sebelum
+menjalankan `npm run dev`. Browser hanya membutuhkan Client ID publik.
+
 Pada pembukaan pertama, data workspace lama dari Tauri atau eframe diimpor
 ke tampilan ini. Perubahan berikutnya disimpan ke `studio-workspace.json`
 di direktori data aplikasi Tauri.
