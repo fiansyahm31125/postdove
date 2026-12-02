@@ -31,6 +31,7 @@ interface SidebarProps {
   onDeleteRequest: (id: string) => void;
   onCreateFolder: (name: string, parent?: string) => boolean;
   onDeleteFolder: (id: string) => void;
+  onReorderFolder: (sourceId: string, targetId: string) => void;
   onToggleFolderSharing: (folder: CollectionFolder) => void;
   lanSharing: boolean;
   lockedFolderIds: ReadonlySet<string>;
@@ -58,6 +59,7 @@ export function Sidebar({
   onDeleteRequest,
   onCreateFolder,
   onDeleteFolder,
+  onReorderFolder,
   onToggleFolderSharing,
   lanSharing,
   lockedFolderIds,
@@ -77,6 +79,7 @@ export function Sidebar({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
   const [folderTarget, setFolderTarget] = useState<{ parent?: string }>();
   const [newFolderName, setNewFolderName] = useState('');
+  const [draggingFolderId, setDraggingFolderId] = useState<string | null>(null);
 
   const toggleFolder = (folderId: string) => {
     setCollapsedIds((prev) => {
@@ -139,6 +142,12 @@ export function Sidebar({
     const children = treeFolders.filter(item => item.desktopParent === folder.id);
     const isOnline = 'online' in folder;
     const isCollapsed = collapsedIds.has(folder.id) && !search.trim();
+    const isDragging = draggingFolderId === folder.id;
+    const canDrag = !isOnline;
+    const canDrop = !isOnline && draggingFolderId !== folder.id && (() => {
+      const dragged = draggingFolderId ? byId.get(draggingFolderId) : undefined;
+      return Boolean(dragged && !('online' in dragged) && dragged.desktopParent === folder.desktopParent);
+    })();
 
     if (search.trim() && !visibleIds.has(folder.id)) {
       return null;
@@ -147,7 +156,31 @@ export function Sidebar({
     return (
       <div key={folder.id} className="mb-1">
         {/* Folder Row */}
-        <div className="group flex items-center gap-1.5 h-[28px] px-2 hover:bg-ui-elevated transition-colors" style={{ paddingLeft: 8 + Math.min(depth, 9) * 12 }}>
+        <div
+          draggable={canDrag}
+          onDragStart={(event) => {
+            if (!canDrag) { event.preventDefault(); return; }
+            setDraggingFolderId(folder.id);
+            event.dataTransfer.effectAllowed = 'move';
+            event.dataTransfer.setData('text/plain', folder.id);
+          }}
+          onDragEnd={() => setDraggingFolderId(null)}
+          onDragOver={(event) => {
+            if (!canDrop) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'move';
+          }}
+          onDrop={(event) => {
+            if (!canDrop || !draggingFolderId) return;
+            event.preventDefault();
+            onReorderFolder(draggingFolderId, folder.id);
+            setDraggingFolderId(null);
+          }}
+          className={`group flex items-center gap-1.5 h-[28px] px-2 hover:bg-ui-elevated transition-colors ${
+            isDragging ? 'opacity-40' : ''
+          } ${canDrop ? 'outline outline-1 -outline-offset-1 outline-ui-accent/70' : ''}`}
+          style={{ paddingLeft: 8 + Math.min(depth, 9) * 12 }}
+        >
           <button type="button" onClick={() => toggleFolder(folder.id)}
             aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}`}
             aria-expanded={!isCollapsed} className="shrink-0 text-ui-muted hover:text-ui-ink">

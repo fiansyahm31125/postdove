@@ -290,6 +290,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
   const pendingChanges = useRef<string[]>([]);
   const [results, setResults] = useState<(OperationResult & { id: string })[]>([]);
   const reportResult = useCallback((result: OperationResult) => {
+    if (result.ok && !result.confirmation) return;
     setResults(previous => [...previous, { ...result, id: uid('result') }]);
   }, []);
   const markChange = useCallback((action: string) => { pendingChanges.current.push(action); }, []);
@@ -781,6 +782,23 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
     return true;
   }
 
+  const handleReorderFolder = useCallback((sourceId: string, targetId: string) => {
+    if (sourceId === targetId) return;
+    const source = folderById.get(sourceId);
+    const target = folderById.get(targetId);
+    if (!source || !target || source.desktopParent !== target.desktopParent) return;
+    markChange('Reorder collections');
+    setFolders(previous => {
+      const sourceIndex = previous.findIndex(folder => folder.id === sourceId);
+      const targetIndex = previous.findIndex(folder => folder.id === targetId);
+      if (sourceIndex < 0 || targetIndex < 0) return previous;
+      const next = [...previous];
+      const [moved] = next.splice(sourceIndex, 1);
+      next.splice(Math.min(targetIndex, next.length), 0, moved);
+      return next;
+    });
+  }, [folderById, markChange]);
+
   function handleDeleteFolder(folderId: string) {
     const folder = folderById.get(folderId);
     if (folders.length <= 1 || !folder) return;
@@ -1261,6 +1279,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
                   onDeleteRequest={handleDeleteRequest}
                   onCreateFolder={handleCreateFolder}
                   onDeleteFolder={handleDeleteFolder}
+                  onReorderFolder={handleReorderFolder}
                   onToggleFolderSharing={toggleFolderSharing}
                   lockedFolderIds={lockedFolderIds}
                   sharingStatusUnavailable={!pairingsLoaded || !!pairingError}
@@ -1304,6 +1323,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
                     onDeleteRequest={handleDeleteRequest}
                     onCreateFolder={handleCreateFolder}
                     onDeleteFolder={handleDeleteFolder}
+                    onReorderFolder={handleReorderFolder}
                     onToggleFolderSharing={toggleFolderSharing}
                   lockedFolderIds={lockedFolderIds}
                   sharingStatusUnavailable={!pairingsLoaded || !!pairingError}
