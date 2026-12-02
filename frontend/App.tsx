@@ -504,7 +504,11 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
     const selectedEnv = environments.find(environment => environment.id === resolved?.id);
     const environmentVariable = enabledVariable(selectedEnv?.variables, name);
     const collectionVariable = enabledVariable(activeRequest.desktopVariables, name);
-    if (selectedEnv && (environmentVariable || (!collectionVariable && activeRequest.desktopVariables === undefined))) {
+    const winningVariable = enabledVariable(resolved?.variables, name);
+    if (selectedEnv && (
+      (environmentVariable && winningVariable === environmentVariable)
+      || (!winningVariable && !activeRequest.collectionProfile && activeRequest.desktopVariables === undefined)
+    )) {
       setVariableEdit({ name, source: selectedEnv.name, variable: environmentVariable, scope: { environment: selectedEnv.id } });
       return;
     }

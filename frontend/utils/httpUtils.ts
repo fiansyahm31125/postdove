@@ -78,21 +78,22 @@ export function parseParamsFromUrl(url: string): KeyValueItem[] {
 const demoEnvironmentIds = new Set(['env_local_sandbox', 'env_staging', 'env_production']);
 
 export function environmentForRequest(request: ApiRequest, env: ApiEnvironment | undefined): ApiEnvironment | undefined {
-  if (request.collectionProfile) {
-    return { id: '', name: request.collectionProfile, description: '', variables: request.desktopVariables ?? [] };
-  }
-  if (request.desktopVariables === undefined) return env;
+  if (!request.collectionProfile && request.desktopVariables === undefined) return env;
 
-  const usesDemoSandbox = env && demoEnvironmentIds.has(env.id) && env.variables.some(variable =>
+  const collectionVariables = request.desktopVariables ?? [];
+  const environmentVariables = env?.variables.filter(variable => !(
+    demoEnvironmentIds.has(env.id) &&
     variable.enabled && variable.key.trim() === 'baseUrl' &&
     (variable.currentValue ?? variable.initialValue).trim().replace(/\/$/, '') === '/api/sandbox'
-  );
-  const selected = usesDemoSandbox ? undefined : env;
+  )) ?? [];
+  const variables = request.collectionProfile
+    ? [...environmentVariables, ...collectionVariables]
+    : [...collectionVariables, ...environmentVariables];
   return {
-    id: selected?.id ?? '',
-    name: selected?.name ?? 'Collection variables',
-    description: selected?.description ?? '',
-    variables: [...request.desktopVariables, ...(selected?.variables ?? [])],
+    id: env?.id ?? '',
+    name: request.collectionProfile ?? env?.name ?? 'Collection variables',
+    description: env?.description ?? '',
+    variables,
   };
 }
 
