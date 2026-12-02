@@ -2,6 +2,7 @@
 name = "postdove-desktop"
 version = "0.1.7"
 edition = "2024"
+license = "MIT"
 build = "build.rs"
 
 [build-dependencies]

@@ -2,6 +2,7 @@
   "name": "postdove-desktop",
   "version": "0.1.7",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite frontend --config vite.config.ts --host 127.0.0.1 --port 1420 --strictPort",

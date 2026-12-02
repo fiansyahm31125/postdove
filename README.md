@@ -235,3 +235,7 @@ Untuk mengaktifkan pilihan langsung via Google Picker, aktifkan Google Picker
 API di proyek OAuth yang sama. Atur `POSTDOVE_GOOGLE_PICKER_KEY` ke API key
 yang dibatasi untuk Google Picker API. Picker berjalan di browser melalui
 loopback lokal dan memakai project number dari OAuth client Desktop.
+
+## Lisensi
+
+Postdove dirilis di bawah [MIT License](LICENSE).
