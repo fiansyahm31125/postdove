@@ -15,3 +15,9 @@ export function folderAncestors(id: string, byId: ReadonlyMap<string, Collection
   }
   return ancestors;
 }
+
+export type FolderDropPosition = 'before' | 'inside' | 'after';
+
+export function folderSubtree(id: string, byId: ReadonlyMap<string, CollectionFolder>) {
+  return new Set([id, ...[...byId.keys()].filter(key => folderAncestors(key, byId).some(folder => folder.id === id))]);
+}

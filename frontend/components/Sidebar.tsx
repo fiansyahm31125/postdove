@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronDown,
   ChevronRight,
@@ -16,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ApiRequest, CollectionFolder, HttpMethod } from '../types/api';
-import { folderAncestors } from '../utils/folderTree';
+import { folderAncestors, folderSubtree, type FolderDropPosition } from '../utils/folderTree';
 import { METHOD_STYLES, MethodBadge } from './MethodBadge';
 import { SharedWorkspace, type SharedSnapshot } from './LanPanel';
 
@@ -31,7 +32,7 @@ interface SidebarProps {
   onDeleteRequest: (id: string) => void;
   onCreateFolder: (name: string, parent?: string) => boolean;
   onDeleteFolder: (id: string) => void;
-  onReorderFolder: (sourceId: string, targetId: string) => void;
+  onReorderFolder: (sourceId: string, targetId: string | null, position: FolderDropPosition) => void;
   onToggleFolderSharing?: (folder: CollectionFolder) => void;
   lanSharing: boolean;
   lockedFolderIds: ReadonlySet<string>;
@@ -79,7 +80,95 @@ export function Sidebar({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
   const [folderTarget, setFolderTarget] = useState<{ parent?: string }>();
   const [newFolderName, setNewFolderName] = useState('');
-  const [draggingFolderId, setDraggingFolderId] = useState<string | null>(null);
+  type DropTarget = { id: string | null; position: FolderDropPosition };
+  const [draggingFolderId, setDraggingFolderId] = useState<string>();
+  const [dropTarget, setDropTarget] = useState<DropTarget>();
+  const tree = useRef<HTMLDivElement>(null);
+  const preview = useRef<HTMLDivElement>(null);
+  const suppressClick = useRef(false);
+  const gesture = useRef<{
+    id: string; pointer: number; x: number; y: number; startX: number; startY: number;
+    offsetX: number; offsetY: number; active: boolean; frame: number; excluded: Set<string>;
+  } | null>(null);
+
+  function targetAt(x: number, y: number, excluded: ReadonlySet<string>): DropTarget | undefined {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !tree.current?.contains(hit)) return;
+    if (hit.closest('[data-root-drop]')) return { id: null, position: 'after' };
+    const row = hit.closest<HTMLElement>('[data-folder-drop]');
+    const id = row?.dataset.folderDrop;
+    if (!row || !id || excluded.has(id)) return;
+    const bounds = row.getBoundingClientRect();
+    const offset = (y - bounds.top) / bounds.height;
+    return { id, position: offset < 0.28 ? 'before' : offset > 0.72 ? 'after' : 'inside' };
+  }
+
+  function drawDrag() {
+    const drag = gesture.current;
+    const list = tree.current;
+    if (!drag?.active || !list) return;
+    const bounds = list.getBoundingClientRect();
+    if (drag.x >= bounds.left && drag.x <= bounds.right && drag.y >= bounds.top && drag.y <= bounds.bottom) {
+      const zone = Math.min(42, bounds.height / 3);
+      const edge = Math.max(0, zone - (bounds.bottom - drag.y)) - Math.max(0, zone - (drag.y - bounds.top));
+      if (edge) list.scrollTop += edge / 4;
+    }
+    if (preview.current) {
+      preview.current.style.transform = `translate3d(${drag.x - drag.offsetX}px, ${drag.y - drag.offsetY}px, 0)`;
+      preview.current.style.visibility = 'visible';
+    }
+    const target = targetAt(drag.x, drag.y, drag.excluded);
+    setDropTarget(current => current?.id === target?.id && current?.position === target?.position ? current : target);
+    drag.frame = requestAnimationFrame(drawDrag);
+  }
+
+  function cancelDrag() {
+    if (gesture.current) cancelAnimationFrame(gesture.current.frame);
+    gesture.current = null;
+    setDraggingFolderId(undefined);
+    setDropTarget(undefined);
+  }
+
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && gesture.current?.active) {
+        event.preventDefault();
+        cancelDrag();
+      }
+    };
+    window.addEventListener('keydown', escape, true);
+    window.addEventListener('blur', cancelDrag);
+    return () => {
+      window.removeEventListener('keydown', escape, true);
+      window.removeEventListener('blur', cancelDrag);
+      if (gesture.current) cancelAnimationFrame(gesture.current.frame);
+    };
+  }, []);
+
+  function movePointer(event: PointerEvent<HTMLDivElement>) {
+    const drag = gesture.current;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    if (drag.active || Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 5) return;
+    drag.active = true;
+    suppressClick.current = true;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDraggingFolderId(drag.id);
+    drag.frame = requestAnimationFrame(drawDrag);
+  }
+
+  function dropPointer(event: PointerEvent<HTMLDivElement>) {
+    const drag = gesture.current;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    const target = drag.active ? targetAt(event.clientX, event.clientY, drag.excluded) : undefined;
+    cancelDrag();
+    if (!target) return;
+    onReorderFolder(drag.id, target.id, target.position);
+    if (target.position === 'inside' && target.id) {
+      setCollapsedIds(current => new Set([...current].filter(id => id !== target.id)));
+    }
+  }
 
   const toggleFolder = (folderId: string) => {
     setCollapsedIds((prev) => {
@@ -144,10 +233,7 @@ export function Sidebar({
     const isCollapsed = collapsedIds.has(folder.id) && !search.trim();
     const isDragging = draggingFolderId === folder.id;
     const canDrag = !isOnline;
-    const canDrop = !isOnline && draggingFolderId !== folder.id && (() => {
-      const dragged = draggingFolderId ? byId.get(draggingFolderId) : undefined;
-      return Boolean(dragged && !('online' in dragged) && dragged.desktopParent === folder.desktopParent);
-    })();
+    const position = dropTarget?.id === folder.id ? dropTarget.position : undefined;
 
     if (search.trim() && !visibleIds.has(folder.id)) {
       return null;
@@ -157,38 +243,36 @@ export function Sidebar({
       <div key={folder.id} className="mb-1">
         {/* Folder Row */}
         <div
-          draggable={canDrag}
-          onDragStart={(event) => {
-            if (!canDrag) { event.preventDefault(); return; }
-            setDraggingFolderId(folder.id);
-            event.dataTransfer.effectAllowed = 'move';
-            event.dataTransfer.setData('text/plain', folder.id);
+          data-folder-drop={canDrag ? folder.id : undefined}
+          onPointerDown={event => {
+            if (!canDrag || !event.isPrimary || event.button !== 0) return;
+            if ((event.target as Element).closest('button:not([data-folder-grip])')) return;
+            const bounds = event.currentTarget.getBoundingClientRect();
+            gesture.current = {
+              id: folder.id, pointer: event.pointerId, x: event.clientX, y: event.clientY,
+              startX: event.clientX, startY: event.clientY,
+              offsetX: event.clientX - bounds.left, offsetY: event.clientY - bounds.top,
+              active: false, frame: 0, excluded: folderSubtree(folder.id, byId),
+            };
           }}
-          onDragEnd={() => setDraggingFolderId(null)}
-          onDragOver={(event) => {
-            if (!canDrop) return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = 'move';
-          }}
-          onDrop={(event) => {
-            if (!canDrop || !draggingFolderId) return;
-            event.preventDefault();
-            onReorderFolder(draggingFolderId, folder.id);
-            setDraggingFolderId(null);
-          }}
-          className={`group flex items-center gap-1.5 h-[28px] px-2 hover:bg-ui-elevated transition-colors ${
+          className={`group relative flex items-center gap-1.5 h-[28px] px-2 hover:bg-ui-elevated transition-colors ${
             isDragging ? 'opacity-40' : ''
-          } ${canDrop ? 'outline outline-1 -outline-offset-1 outline-ui-accent/70' : ''}`}
+          } ${position === 'inside' ? 'bg-ui-elevated outline outline-1 -outline-offset-1 outline-ui-accent' : ''}`}
           style={{ paddingLeft: 8 + Math.min(depth, 9) * 12 }}
         >
+          {(position === 'before' || position === 'after') && (
+            <span aria-hidden="true" className={`pointer-events-none absolute right-2 h-0.5 bg-ui-accent ${position === 'before' ? 'top-0' : 'bottom-0'}`}
+              style={{ left: 8 + Math.min(depth, 9) * 12 }} />
+          )}
           <button type="button" onClick={() => toggleFolder(folder.id)}
             aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}`}
             aria-expanded={!isCollapsed} className="shrink-0 text-ui-muted hover:text-ui-ink">
             {isCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
-          <button type="button" onClick={() => isOnline ? toggleFolder(folder.id) : onOpenFolder(folder.id)}
+          <button type="button" data-folder-grip={canDrag || undefined}
+            onClick={() => isOnline ? toggleFolder(folder.id) : onOpenFolder(folder.id)}
             title={isOnline ? `Shared online${folder.sharedBy ? ` by ${folder.sharedBy}` : ''}` : `Edit variables for ${folder.name}`}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium text-ui-ink">
+            className={`flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium text-ui-ink ${canDrag ? 'touch-none select-none cursor-grab active:cursor-grabbing' : ''}`}>
             {isCollapsed ? <Folder className="w-3.5 h-3.5 shrink-0 text-ui-secondary" />
               : <FolderOpen className="w-3.5 h-3.5 shrink-0 text-ui-secondary" />}
             <span className="truncate">{folder.name}</span>
@@ -236,16 +320,14 @@ export function Sidebar({
               <Download className="w-3 h-3" />
             </button>}
 
-            {folders.length > 1 && (
-              <button
-                type="button"
-                onClick={() => onDeleteFolder(folder.id)}
-                title="Delete folder"
-                className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-danger hover:bg-ui-border cursor-pointer"
-              >
-                <Trash2 className="w-3 h-3" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => onDeleteFolder(folder.id)}
+              title="Delete folder and its contents"
+              className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-danger hover:bg-ui-border cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
           </div>}
         </div>
 
@@ -439,8 +521,32 @@ export function Sidebar({
       </div>
 
       {/* Collection Tree */}
-      <div className="flex-1 overflow-y-auto py-1.5">
+      <div ref={tree} className="flex-1 overflow-y-auto py-1.5"
+        onPointerDownCapture={() => { suppressClick.current = false; }}
+        onPointerMove={movePointer}
+        onPointerUp={dropPointer}
+        onPointerCancel={cancelDrag}
+        onLostPointerCapture={event => {
+          if (event.target === event.currentTarget) cancelDrag();
+        }}
+        onClickCapture={event => {
+          if (!suppressClick.current || event.detail === 0) return;
+          suppressClick.current = false;
+          event.preventDefault();
+          event.stopPropagation();
+        }}>
         {treeFolders.filter(folder => !folder.desktopParent || !byId.has(folder.desktopParent)).map(folder => renderFolder(folder, 0))}
+        {draggingFolderId && <>
+          <div data-root-drop className={`sticky bottom-0 mx-2 rounded border border-dashed bg-ui-surface px-3 py-2 text-xs ${dropTarget?.id === null ? 'border-ui-accent text-ui-accent' : 'border-ui-border text-ui-secondary'}`}>
+            Move to top level
+          </div>
+          {createPortal(
+            <div ref={preview} aria-hidden="true" style={{ width: Math.max(120, width - 12), visibility: 'hidden' }}
+              className="pointer-events-none fixed left-0 top-0 z-[100] flex h-7 items-center gap-2 rounded border border-ui-accent bg-ui-elevated px-2 text-xs font-medium text-ui-ink shadow-xl will-change-transform">
+              <Folder className="h-3.5 w-3.5 shrink-0 text-ui-accent" />
+              <span className="truncate">{byId.get(draggingFolderId)?.name}</span>
+            </div>, document.body)}
+        </>}
         {sharedSnapshot && !search.trim() && <SharedWorkspace snapshot={sharedSnapshot} compact />}
 
         {filteredRequests.length === 0 && search.trim() && (

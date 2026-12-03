@@ -58,7 +58,7 @@ import { Sidebar } from './components/Sidebar';
 import { RequestPane } from './components/RequestPane';
 import { ResponsePane } from './components/ResponsePane';
 import { EnvironmentsView } from './components/EnvironmentsView';
-import { folderAncestors, MAX_FOLDER_DEPTH } from './utils/folderTree';
+import { folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, type FolderDropPosition } from './utils/folderTree';
 import { TestRunnerView } from './components/TestRunnerView';
 import { HistoryView } from './components/HistoryView';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
@@ -807,46 +807,81 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
     return true;
   }
 
-  const handleReorderFolder = useCallback((sourceId: string, targetId: string) => {
-    if (sourceId === targetId) return;
+  function handleReorderFolder(sourceId: string, targetId: string | null, position: FolderDropPosition) {
     const source = folderById.get(sourceId);
-    const target = folderById.get(targetId);
-    if (!source || !target || source.desktopParent !== target.desktopParent) return;
-    markChange('Reorder collections');
-    setFolders(previous => {
-      const sourceIndex = previous.findIndex(folder => folder.id === sourceId);
-      const targetIndex = previous.findIndex(folder => folder.id === targetId);
-      if (sourceIndex < 0 || targetIndex < 0) return previous;
-      const next = [...previous];
-      const [moved] = next.splice(sourceIndex, 1);
-      next.splice(Math.min(targetIndex, next.length), 0, moved);
-      return next;
-    });
-  }, [folderById, markChange]);
+    const target = targetId ? folderById.get(targetId) : undefined;
+    if (!source || (targetId && !target) || sourceId === targetId) return;
+    const parent = position === 'inside' ? target?.id : target?.desktopParent;
+    const subtree = folderSubtree(sourceId, folderById);
+    if (targetId && subtree.has(targetId)) return;
+
+    if (parent !== source.desktopParent) {
+      if ([...subtree].some(id => lockedFolderIds.has(id))) {
+        reportResult({ action: 'Move folder', ok: false, detail: 'Disconnect online pairings before moving this folder.' });
+        return;
+      }
+      const depth = parent ? folderAncestors(parent, folderById).length + 1 : 0;
+      const sourceDepth = folderAncestors(sourceId, folderById).length;
+      const subtreeDepth = Math.max(...[...subtree].map(id => folderAncestors(id, folderById).length - sourceDepth));
+      if (depth + subtreeDepth > MAX_FOLDER_DEPTH || (parent && (source.name.includes('/') ||
+        folders.some(folder => folder.desktopParent === parent && folder.name === source.name)))) {
+        reportResult({ action: 'Move folder', ok: false, detail: 'Check the folder name, destination depth, and duplicate subfolder names.' });
+        return;
+      }
+    }
+
+    const moved = { ...source, desktopParent: parent };
+    if (!parent && source.desktopParent && !moved.collectionProfiles) {
+      moved.collectionProfiles = profilesForCollection(collectionRoot(sourceId));
+    }
+    const next = folders.filter(folder => folder.id !== sourceId);
+    const index = target && position !== 'inside'
+      ? next.findIndex(folder => folder.id === target.id) + (position === 'after' ? 1 : 0)
+      : next.length;
+    next.splice(index, 0, moved);
+    if (parent === source.desktopParent && next.every((folder, index) => folder.id === folders[index]?.id)) return;
+    const newRoot = parent ? collectionRoot(parent) : sourceId;
+    if (newRoot !== collectionRoot(sourceId)) {
+      const profile = requestProfile(parent ? profilesForCollection(newRoot) : moved.collectionProfiles ?? localProfiles());
+      const update = (request: ApiRequest) => subtree.has(request.folderId) ? { ...request, ...profile } : request;
+      setRequests(current => current.map(update));
+      setDrafts(current => Object.fromEntries(Object.entries(current).map(([id, request]) => [id, update(request)])));
+    }
+    markChange('Move folder');
+    setFolders(next);
+  }
 
   function handleDeleteFolder(folderId: string) {
     const folder = folderById.get(folderId);
-    if (folders.length <= 1 || !folder) return;
-    if (lockedFolderIds.has(folderId) || (folder.lanShared && (!pairingsLoaded || pairingError))) {
-      reportResult({ action: 'Delete folder', ok: false, detail: 'Disconnect its online pairings before deleting this folder.' });
+    if (!folder) return;
+    const subtree = folderSubtree(folderId, folderById);
+    if ([...subtree].some(id => lockedFolderIds.has(id) ||
+      (folderById.get(id)?.lanShared && (!pairingsLoaded || pairingError)))) {
+      reportResult({ action: 'Delete folder', ok: false, detail: 'Disconnect online pairings before deleting this folder and its contents.' });
       return;
     }
-    if (folder.desktopParent && folders.some(item => item.desktopParent === folderId)) {
-      reportResult({ action: 'Delete folder', ok: false, detail: 'Remove its subfolders before deleting this folder.' });
-      return;
-    }
-    const remaining = folders.filter(folder => folder.id !== folderId).map(folder =>
-      folder.desktopParent === folderId ? { ...folder, desktopParent: undefined,
-        collectionProfiles: profilesForCollection(folderId) } : folder);
-    const fallback = remaining.find(item => item.id === folder.desktopParent)
-      ?? remaining.find(item => !item.desktopParent)!;
-    markChange(folder.desktopParent ? 'Delete folder' : 'Delete collection');
-    setFolders(remaining);
-    const update = (request: ApiRequest) => request.folderId === folderId
-      ? { ...request, folderId: fallback.id, ...requestProfile(fallback.collectionProfiles ?? profilesForCollection(collectionRoot(fallback.id))) }
-      : request;
-    setRequests(current => current.map(update));
-    setDrafts(current => Object.fromEntries(Object.entries(current).map(([id, request]) => [id, update(request)])));
+
+    const action = folder.desktopParent ? 'Delete folder' : 'Delete collection';
+    reportResult({
+      action,
+      ok: false,
+      detail: `Delete “${folder.name}” and all its subfolders and requests?`,
+      confirmation: {
+        title: `${action}?`,
+        label: action,
+        run: () => {
+          const removedRequests = new Set([...requests, ...Object.values(drafts)]
+            .filter(request => subtree.has(request.folderId)).map(request => request.id));
+          const remainingTabs = openTabIds.filter(id => !removedRequests.has(id));
+          markChange(action);
+          setFolders(current => current.filter(item => !subtree.has(item.id)));
+          setRequests(current => current.filter(request => !subtree.has(request.folderId)));
+          setDrafts(current => Object.fromEntries(Object.entries(current).filter(([, request]) => !subtree.has(request.folderId))));
+          setOpenTabIds(remainingTabs);
+          setActiveRequestId(current => current && removedRequests.has(current) ? remainingTabs.at(-1) ?? null : current);
+        },
+      },
+    });
   }
 
   function toggleFolderSharing(folder: CollectionFolder) {
