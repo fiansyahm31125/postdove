@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { useEffect, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import App from './App';
+import { UpdateNotice } from './components/UpdateNotice';
 import { loadDesktopWorkspace, loadWebWorkspace, type StudioWorkspace } from './main';
 import { disconnectWebWorkspace, prepareWebSignIn, webSignInConfigured } from './webDrive';
 import '@fontsource/inter/latin-400.css';
@@ -72,4 +73,4 @@ function Desktop() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<Desktop />);
+createRoot(document.getElementById('root')!).render(<><Desktop /><UpdateNotice /></>);

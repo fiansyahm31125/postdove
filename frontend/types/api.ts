@@ -71,6 +71,8 @@ export interface ApiRequest {
   formBody: KeyValueItem[];
   multipartBody?: MultipartFormItem[];
   binaryFilePath?: string;
+  preRequestScript?: string;
+  postRequestScript?: string;
   assertions: AssertionRule[];
   updatedAt: string;
   desktopVariables?: EnvironmentVariable[];

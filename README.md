@@ -83,6 +83,14 @@ untuk Apple Silicon dan Intel, serta DEB untuk Linux x64 di **Releases → Postd
 ZIP rilis berisi folder `version/<versi>/` dengan keempat installer.
 Gunakan nomor versi baru untuk rilis berikutnya.
 
+Aplikasi desktop memeriksa GitHub Releases saat dibuka. Jika versi baru tersedia,
+pengguna dapat memilih **Update and restart**. Workflow menghasilkan
+`latest.json` dan paket update bertanda tangan untuk Windows, macOS, dan Linux
+AppImage. Instalasi Linux DEB diperbarui menggunakan paket DEB baru.
+GitHub Actions memerlukan secrets `TAURI_SIGNING_PRIVATE_KEY` dan
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Simpan cadangan private key di tempat aman
+karena aplikasi yang sudah terpasang memerlukan key yang sama untuk update berikutnya.
+
 Workflow memerlukan empat repository secrets untuk konfigurasi login
 installer, yaitu `POSTDOVE_GOOGLE_CLIENT_ID`, `POSTDOVE_GOOGLE_CLIENT_SECRET`,
 `POSTDOVE_FIREBASE_PROJECT_ID`, dan `POSTDOVE_FIREBASE_API_KEY`. Gunakan

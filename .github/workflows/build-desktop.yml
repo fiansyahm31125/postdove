@@ -39,19 +39,27 @@ jobs:
         include:
           - runner: macos-15
             artifact: postdove-macos-arm64
-            bundles: dmg
+            bundles: app,dmg
+            update_target: darwin-aarch64
+            update_package: src-tauri/target/release/bundle/macos/*.app.tar.gz
             packages: src-tauri/target/release/bundle/dmg/*.dmg
           - runner: macos-15-intel
             artifact: postdove-macos-x64
-            bundles: dmg
+            bundles: app,dmg
+            update_target: darwin-x86_64
+            update_package: src-tauri/target/release/bundle/macos/*.app.tar.gz
             packages: src-tauri/target/release/bundle/dmg/*.dmg
           - runner: ubuntu-22.04
             artifact: postdove-linux-x64
-            bundles: deb
+            bundles: deb,appimage
+            update_target: linux-x86_64
+            update_package: src-tauri/target/release/bundle/appimage/*.AppImage
             packages: src-tauri/target/release/bundle/deb/*.deb
           - runner: windows-2025
             artifact: postdove-windows-x64
             bundles: nsis
+            update_target: windows-x86_64
+            update_package: src-tauri/target/release/bundle/nsis/*-setup.exe
             packages: src-tauri/target/release/bundle/nsis/*-setup.exe
     steps:
       - uses: actions/checkout@v7
@@ -77,8 +85,10 @@ jobs:
           POSTDOVE_GOOGLE_CLIENT_SECRET: ${{ secrets.POSTDOVE_GOOGLE_CLIENT_SECRET }}
           POSTDOVE_FIREBASE_PROJECT_ID: ${{ secrets.POSTDOVE_FIREBASE_PROJECT_ID }}
           POSTDOVE_FIREBASE_API_KEY: ${{ secrets.POSTDOVE_FIREBASE_API_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          for setting in POSTDOVE_GOOGLE_CLIENT_ID POSTDOVE_GOOGLE_CLIENT_SECRET POSTDOVE_FIREBASE_PROJECT_ID POSTDOVE_FIREBASE_API_KEY; do
+          for setting in POSTDOVE_GOOGLE_CLIENT_ID POSTDOVE_GOOGLE_CLIENT_SECRET POSTDOVE_FIREBASE_PROJECT_ID POSTDOVE_FIREBASE_API_KEY TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
             if [[ -z "${!setting}" ]]; then
               echo "::error::Missing release setting: $setting"
               exit 1
@@ -91,6 +101,8 @@ jobs:
           VERSION: ${{ needs.version.outputs.number }}
           PACKAGE_PATTERN: ${{ matrix.packages }}
           ARTIFACT: ${{ matrix.artifact }}
+          UPDATE_TARGET: ${{ matrix.update_target }}
+          UPDATE_PATTERN: ${{ matrix.update_package }}
         run: |
           shopt -s nullglob
           packages=( $PACKAGE_PATTERN )
@@ -101,6 +113,13 @@ jobs:
           extension=${packages[0]##*.}
           mkdir -p staged
           cp "${packages[0]}" "staged/$ARTIFACT-$VERSION.$extension"
+          updates=( $UPDATE_PATTERN )
+          if (( ${#updates[@]} != 1 )) || [[ ! -f "${updates[0]}.sig" ]]; then
+            echo "::error::Expected one signed updater package for $UPDATE_TARGET."
+            exit 1
+          fi
+          cp "${updates[0]}" "staged/update-$UPDATE_TARGET-$(basename "${updates[0]}")"
+          cp "${updates[0]}.sig" "staged/update-$UPDATE_TARGET-$(basename "${updates[0]}").sig"
       - name: Verify and launch the app from the DMG
         if: runner.os == 'macOS'
         run: |
@@ -142,6 +161,30 @@ jobs:
           path: version/${{ needs.version.outputs.number }}
       - name: Archive version folder
         run: zip -q -r "postdove-$VERSION.zip" "version/$VERSION"
+      - name: Create updater manifest
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          from pathlib import Path
+          version = os.environ["VERSION"]
+          folder = Path("version") / version
+          platforms = {}
+          for target in ("darwin-aarch64", "darwin-x86_64", "linux-x86_64", "windows-x86_64"):
+              matches = glob.glob(str(folder / f"update-{target}-*.sig"))
+              if len(matches) != 1:
+                  raise RuntimeError(f"Expected one signature for {target}")
+              sig = Path(matches[0])
+              package = Path(str(sig)[:-4])
+              if not package.is_file():
+                  raise RuntimeError(f"Missing updater package for {target}")
+              platforms[target] = {
+                  "signature": sig.read_text().strip(),
+                  "url": f"https://github.com/{os.environ['REPO']}/releases/download/v{version}/{package.name}",
+              }
+          Path("latest.json").write_text(json.dumps({"version": version, "platforms": platforms}, indent=2))
+          PY
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -151,6 +194,8 @@ jobs:
             "version/$VERSION/postdove-macos-x64-$VERSION.dmg" \
             "version/$VERSION/postdove-linux-x64-$VERSION.deb" \
             "version/$VERSION/postdove-windows-x64-$VERSION.exe" \
+            version/$VERSION/update-* \
+            latest.json \
             "postdove-$VERSION.zip" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \

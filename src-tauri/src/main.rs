@@ -264,6 +264,8 @@ fn main() {
         firebase::firebase_accept, firebase::firebase_dismiss
     ];
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(Sandbox::default())
         .manage(firebase::Firebase::default())
         .manage(online::GoogleLogin::default())

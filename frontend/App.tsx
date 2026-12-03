@@ -54,6 +54,7 @@ import {
 import { METHOD_STYLES, MethodBadge } from './components/MethodBadge';
 import { executeDesktop, exportDesktopCollection, importDesktopCollection, localProfiles, requestProfile, saveDesktopWorkspace, type StudioWorkspace } from './main';
 import { COLOR_MODES, resolveAppearance, STYLES } from './themes';
+import { runRequestScript } from './utils/requestScript';
 import { Sidebar } from './components/Sidebar';
 import { RequestPane } from './components/RequestPane';
 import { ResponsePane } from './components/ResponsePane';
@@ -928,8 +929,30 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
       const clientStart = performance.now();
 
       try {
-        const resolved = resolveRequestPayload(reqToRun, activeEnv);
+        const applyScriptChanges = (changes: Map<string, string>, base: ApiEnvironment | undefined) => {
+          if (!changes.size) return base;
+          if (!base) throw new Error('Select an active environment before setting variables.');
+          const variables = [...base.variables];
+          for (const [key, value] of changes) {
+            if (!key.trim()) throw new Error('Environment variable names cannot be empty.');
+            const index = variables.findIndex(variable => variable.key === key && variable.enabled);
+            if (index >= 0) variables[index] = { ...variables[index], currentValue: value };
+            else variables.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
+          }
+          markChange('Update environment from script');
+          setEnvironments(current => current.map(environment => environment.id === base.id ? { ...environment, variables } : environment));
+          return { ...base, variables };
+        };
+        const preChanges = await runRequestScript(reqToRun.preRequestScript, activeEnv);
+        const requestEnv = applyScriptChanges(preChanges, activeEnv);
+        const resolved = resolveRequestPayload(reqToRun, requestEnv);
         const { ok, status, data } = await executeDesktop(resolved, controller.signal);
+        if (ok && !data.error) {
+          const postChanges = await runRequestScript(reqToRun.postRequestScript, requestEnv, {
+            body: data.body ?? '', status: data.status, headers: data.headers ?? {},
+          });
+          applyScriptChanges(postChanges, requestEnv);
+        }
 
         let apiResponse: ApiResponse;
         if (!ok || data.error) {

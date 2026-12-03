@@ -70,7 +70,16 @@ const BODY_MODE_LABELS: Record<BodyMode, string> = {
   none: 'No Body',
 };
 
-type RequestTab = 'params' | 'headers' | 'auth' | 'body' | 'tests' | 'code';
+type RequestTab = 'params' | 'headers' | 'auth' | 'body' | 'tests' | 'code' | 'preScript' | 'postScript';
+
+const scriptExamples = {
+  preScript: `// Read or set a variable before sending the request.
+// const token = pw.env.get("TOKEN");
+// pw.env.set("TOKEN", token);`,
+  postScript: `// Read the response and save a value to the active environment.
+// const body = JSON.parse(pw.response.body);
+// pw.env.set("TOKEN", body.data.token);`,
+};
 
 interface RequestPaneProps {
   request: ApiRequest;
@@ -154,6 +163,8 @@ export function RequestPane({ request, activeEnv, onChange, variableActions }: R
     { id: 'auth', label: 'Auth', indicator: request.auth.type !== 'none' },
     { id: 'body', label: 'Body', indicator: request.bodyMode !== 'none' },
     { id: 'tests', label: 'Assertions', count: activeAssertionsCount },
+    { id: 'preScript', label: 'Pre-request Script', indicator: Boolean(request.preRequestScript?.trim()) },
+    { id: 'postScript', label: 'Post-request Script', indicator: Boolean(request.postRequestScript?.trim()) },
     { id: 'code', label: 'Code' },
   ];
 
@@ -196,6 +207,15 @@ export function RequestPane({ request, activeEnv, onChange, variableActions }: R
 
       {/* Tab Content */}
       <div className="flex-1 min-h-0 overflow-y-auto p-3">
+        {(activeTab === 'preScript' || activeTab === 'postScript') && (
+          <div className="flex h-full min-h-0 flex-col gap-2 p-3">
+            <label htmlFor="request-script" className="text-xs text-ui-secondary">JavaScript</label>
+            <textarea id="request-script" spellCheck={false}
+              value={(activeTab === 'preScript' ? request.preRequestScript : request.postRequestScript) ?? scriptExamples[activeTab]}
+              onChange={event => onChange({ ...request, [activeTab === 'preScript' ? 'preRequestScript' : 'postRequestScript']: event.target.value })}
+              className="min-h-[260px] w-full flex-1 resize-none rounded border border-ui-border bg-ui-canvas p-3 font-mono text-xs text-ui-ink focus:outline-ui-accent" />
+          </div>
+        )}
         {activeTab === 'params' && (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
