@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import App from './App';
 import { UpdateDialog, UpdateStatusButton, useAppUpdate } from './components/UpdateNotice';
+import { WindowTitleControls } from './components/WindowTitleControls';
 import { loadDesktopWorkspace, loadWebWorkspace, type StudioWorkspace } from './main';
 import { disconnectWebWorkspace, prepareWebSignIn, webSignInConfigured } from './webDrive';
 import '@fontsource/inter/latin-400.css';
@@ -69,8 +70,24 @@ function Desktop() {
   }
 
   return (
-    <>
-      <main className="grid h-full place-items-center bg-ui-canvas p-5 text-ui-ink">
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-ui-canvas text-ui-ink">
+      {desktop && (
+        <div
+          data-tauri-drag-region
+          className="h-[38px] pl-3 pr-0 bg-ui-surface border-b border-ui-border flex items-center justify-between shrink-0 select-none"
+        >
+          <span data-tauri-drag-region aria-label="PostDove" role="img" className="inline-flex items-center text-[14px] font-semibold tracking-[-0.02em] text-ui-ink whitespace-nowrap">
+            <span aria-hidden="true">PostDo</span>
+            <svg viewBox="0 0 24 24" className="h-[16px] w-[16px] shrink-0 text-ui-accent" fill="currentColor" aria-hidden="true">
+              <path d="M1.5 3.5c3.8 1.3 7.1 4 10.5 8.4l2.1-3.2c.8-1.2 1.9-1.5 3-1l2-1-.8 2.1c3-3.2 4.2-4.1 4.2-4.1-.9 4.4-3 7.9-7.3 10.2L12 21l-3.2-5.6C4.7 13.6 2.8 9.8 1.5 3.5Z" />
+            </svg>
+            <span aria-hidden="true">e</span>
+          </span>
+          <div data-tauri-drag-region className="flex-1 self-stretch" />
+          <WindowTitleControls heightClass="h-[38px]" />
+        </div>
+      )}
+      <main className="flex-1 min-h-0 grid place-items-center bg-ui-canvas p-5 text-ui-ink">
         <section className="w-full max-w-sm rounded-lg border border-ui-border bg-ui-surface p-6" aria-labelledby="sign-in-title">
           <h1 id="sign-in-title" className="text-xl font-semibold">{desktop ? 'Sign in to PostDove' : 'PostDove Web'}</h1>
           <p className="mt-2 text-ui-secondary">Sign in and connect Google Drive to open your private workspace.</p>
@@ -85,7 +102,7 @@ function Desktop() {
       </main>
       <UpdateStatusButton updater={updater} />
       <UpdateDialog updater={updater} />
-    </>
+    </div>
   );
 }
 

@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState } from 'react';
-import { Cloud, X } from 'lucide-react';
+import { Cloud, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import type { ApiRequest, CollectionFolder } from '../types/api';
 import type { SharedSnapshot } from './LanPanel';
 
@@ -32,14 +32,13 @@ export type InvitationSnapshot =
   | { status: 'failed'; error: string };
 
 export function OnlinePanel({
-  folders, onClose, onRead, onLogout, invitations, invitationError, onAccept, onDismiss,
-  connected, onDriveConnected, invitationSnapshots, onRetryLoad,
+  folders, onClose, onRead, invitations, invitationError, onAccept, onDismiss,
+  connected, onDriveConnected, invitationSnapshots, onRetryLoad, onSyncDrive,
   pairings, pairingError, refreshPairings, requests,
 }: {
   folders: CollectionFolder[];
   onClose: () => void;
   onRead: (snapshot: SharedSnapshot | undefined) => void;
-  onLogout: () => void;
   invitations: OnlineInvitation[];
   invitationError: string;
   onAccept: (id: string) => void;
@@ -48,6 +47,7 @@ export function OnlinePanel({
   onDriveConnected: (connected: boolean) => void;
   invitationSnapshots: Record<string, InvitationSnapshot>;
   onRetryLoad: (id: string) => void;
+  onSyncDrive: () => Promise<void>;
   pairings: OnlinePairing[];
   pairingError: string;
   refreshPairings: () => Promise<void>;
@@ -55,6 +55,9 @@ export function OnlinePanel({
 }) {
   const [profile, setProfile] = useState<GoogleProfile | null>(null);
   const [pickerConfigured, setPickerConfigured] = useState(false);
+  const [syncState, setSyncState] = useState<'syncing' | 'synced' | 'disconnected'>(
+    connected ? 'syncing' : 'disconnected'
+  );
   const [recipient, setRecipient] = useState('');
   const [openLink, setOpenLink] = useState('');
   const [view, setView] = useState<'invitations' | 'share'>('invitations');
@@ -63,8 +66,28 @@ export function OnlinePanel({
   const [status, setStatus] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
   const options = useRef<HTMLDetailsElement>(null);
+  const didAutoSync = useRef(false);
   const [disconnect, setDisconnect] = useState<string>();
   const enabledFolderIds = folders.filter(folder => folder.lanShared).map(folder => folder.id);
+
+  async function syncWithDrive() {
+    setSyncState('syncing');
+    setBusy('Syncing with Google Drive…');
+    setError('');
+    setStatus('');
+    try {
+      await onSyncDrive();
+      const nextProfile = await invoke<GoogleProfile | null>('google_profile').catch(() => null);
+      if (nextProfile) setProfile(nextProfile);
+      setSyncState('synced');
+      setStatus('Synced with Google Drive.');
+    } catch (err) {
+      setSyncState('disconnected');
+      setError(String(err));
+    } finally {
+      setBusy('');
+    }
+  }
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -78,7 +101,12 @@ export function OnlinePanel({
         setProfile(next);
         setPickerConfigured(picker);
       })
-      .catch(error => { if (active) setError(String(error)); });
+      .catch(err => { if (active) setError(String(err)); });
+
+    if (!didAutoSync.current) {
+      didAutoSync.current = true;
+      void syncWithDrive();
+    }
     return () => { active = false; };
   }, []);
 
@@ -92,20 +120,14 @@ export function OnlinePanel({
       setError(String(error));
       if (connected) {
         const stillConnected = await invoke<boolean>('google_drive_connected').catch(() => undefined);
-        if (stillConnected === false) onDriveConnected(false);
+        if (stillConnected === false) {
+          onDriveConnected(false);
+          setSyncState('disconnected');
+        }
       }
     } finally {
       setBusy('');
     }
-  }
-
-  function connect() {
-    void run('Waiting for Google in your browser…', async () => {
-      setProfile(await invoke<GoogleProfile>('google_login', { drive: true }));
-      onDriveConnected(true);
-      onRead(undefined);
-      setStatus('Google Drive connected.');
-    });
   }
 
   function showSnapshot(snapshot: SharedSnapshot) {
@@ -167,17 +189,33 @@ export function OnlinePanel({
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[12px]">
         {profile && <span className="min-w-0 break-all text-ui-secondary">{profile.email}</span>}
-        {!connected && <button type="button" disabled={!!busy} className={actionStyle} onClick={connect}>Connect Google Drive</button>}
-        {profile && <details className="text-ui-secondary">
-          <summary className="cursor-pointer">Account options</summary>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {connected && <button type="button" disabled={!!busy} className={actionStyle} onClick={connect}>Reconnect Drive</button>}
-            <button type="button" disabled={!!busy} className={actionStyle} onClick={() => void run('Signing out…', async () => {
-              await invoke('google_logout');
-              onLogout();
-            })}>Sign out</button>
-          </div>
-        </details>}
+        <div className="flex items-center gap-2 ml-auto">
+          {syncState === 'syncing' ? (
+            <span className="inline-flex items-center gap-1.5 rounded border border-ui-border bg-ui-elevated px-2 py-0.5 text-[11px] text-ui-secondary">
+              <RefreshCw size={12} className="animate-spin text-ui-accent" aria-hidden="true" />
+              Syncing…
+            </span>
+          ) : connected && syncState === 'synced' ? (
+            <span className="inline-flex items-center gap-1.5 rounded border border-ui-green/35 bg-ui-green/12 px-2 py-0.5 text-[11px] font-medium text-ui-green">
+              <CheckCircle2 size={12} aria-hidden="true" />
+              Drive Synced
+            </span>
+          ) : (
+            <div className="inline-flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded border border-ui-danger/35 bg-ui-danger/10 px-2 py-0.5 text-[11px] font-medium text-ui-danger">
+                Disconnected
+              </span>
+              <button
+                type="button"
+                disabled={!!busy}
+                className={primaryStyle}
+                onClick={() => void syncWithDrive()}
+              >
+                Reconnect
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       <nav aria-label="Online Sharing views" className="mt-4 flex gap-1 border-b border-ui-border">

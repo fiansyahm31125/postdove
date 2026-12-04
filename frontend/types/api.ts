@@ -222,3 +222,72 @@ export interface McpSelfTestResult {
   toolCount: number;
   detail: string;
 }
+
+export interface StoredCookie {
+  id: string;
+  domain: string;
+  path: string;
+  key: string;
+  value: string;
+  expires: string;
+  secure: boolean;
+  httpOnly: boolean;
+  updatedAt: string;
+}
+
+export type ConsoleLogLevel = 'log' | 'warn' | 'error';
+
+export interface DevConsoleEntry {
+  id: string;
+  timestamp: string;
+  level: ConsoleLogLevel;
+  source: string;
+  requestName?: string;
+  message: string;
+}
+
+export interface DevNetworkEntry {
+  id: string;
+  timestamp: string;
+  method: string;
+  url: string;
+  requestName: string;
+  status: number;
+  statusText: string;
+  durationMs: number;
+  sizeBytes: number;
+  requestHeaders: Record<string, string>;
+  responseHeaders: Record<string, string>;
+  requestBody: string;
+  responseBody: string;
+  error?: string;
+}
+
+export interface SystemMetricsSnapshot {
+  pid: number;
+  uptimeSeconds: number;
+  memoryMb: number;
+  cpuPercent: number;
+  platform: string;
+}
+
+export interface TerminalSessionInfo {
+  id: string;
+  title: string;
+  cwd: string;
+  shell: string;
+  alive: boolean;
+}
+
+export interface TerminalOutputEvent {
+  sessionId: string;
+  stream: 'stdout' | 'stderr' | 'prompt' | 'exit';
+  text: string;
+  cwd?: string | null;
+}
+
+export interface GoogleAccountProfile {
+  sub: string;
+  name?: string | null;
+  email: string;
+}

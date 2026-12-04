@@ -2,6 +2,8 @@
 
 mod lan;
 mod mcp;
+mod metrics;
+mod terminal;
 mod drive;
 mod firebase;
 mod online;
@@ -12,8 +14,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, LogicalSize, Manager, WebviewWindow, WindowEvent};
 
 #[derive(Deserialize, Serialize)]
 struct Workspace {
@@ -252,9 +259,83 @@ async fn execute_studio(
     sandbox.execute(request).await
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowBounds {
+    width: f64,
+    height: f64,
+    user_resized: bool,
+}
+
+fn compute_proper_window_size(work_w: u32, work_h: u32, scale_factor: f64) -> (f64, f64) {
+    let scale = if scale_factor > 0.1 { scale_factor } else { 1.0 };
+    let avail_w = work_w as f64 / scale;
+    let avail_h = work_h as f64 / scale;
+    let max_w = (avail_w - 32.0).max(720.0);
+    let max_h = (avail_h - 24.0).max(480.0);
+    let w = (avail_w * 0.84).clamp(760.0, 1360.0).min(max_w).round();
+    let h = (avail_h * 0.85).clamp(500.0, 860.0).min(max_h).round();
+    (w, h)
+}
+
+fn clamp_bounds_to_work_area(width: f64, height: f64, work_w: u32, work_h: u32, scale_factor: f64) -> (f64, f64) {
+    let scale = if scale_factor > 0.1 { scale_factor } else { 1.0 };
+    let avail_w = (work_w as f64 / scale - 16.0).max(720.0);
+    let avail_h = (work_h as f64 / scale - 16.0).max(480.0);
+    (
+        width.clamp(720.0, avail_w).round(),
+        height.clamp(480.0, avail_h).round(),
+    )
+}
+
+fn window_bounds_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("window-bounds.json"))
+        .map_err(|e| e.to_string())
+}
+
+fn load_window_bounds(path: &Path) -> WindowBounds {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn apply_proper_window_bounds(win: &WebviewWindow, bounds: &WindowBounds) -> (f64, f64, f64) {
+    if let Ok(Some(monitor)) = win.current_monitor() {
+        let work = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let (auto_w, auto_h) = compute_proper_window_size(work.size.width, work.size.height, scale);
+        let (target_w, target_h) = if bounds.user_resized && bounds.width >= 720.0 && bounds.height >= 480.0 {
+            clamp_bounds_to_work_area(bounds.width, bounds.height, work.size.width, work.size.height, scale)
+        } else {
+            (auto_w, auto_h)
+        };
+        let _ = win.set_size(LogicalSize::new(target_w, target_h));
+        let _ = win.center();
+        return (target_w, target_h, scale);
+    }
+    (1140.0, 640.0, 1.0)
+}
+
+#[tauri::command]
+fn reset_window_size(app: AppHandle) -> Result<(), String> {
+    let path = window_bounds_path(&app)?;
+    let _ = write_json(&path, &WindowBounds::default());
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_maximized().unwrap_or(false) {
+            let _ = win.unmaximize();
+        }
+        apply_proper_window_bounds(&win, &WindowBounds::default());
+    }
+    Ok(())
+}
+
 fn main() {
     let sandbox = Sandbox::default();
     let mcp_sandbox = sandbox.clone();
+    let terminal_mgr = Arc::new(terminal::TerminalManager::default());
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         load_legacy_migration, drive::drive_load_workspace, drive::drive_save_workspace, execute_studio, pick_file,
         send_request, import_collection, export_collection, collection_json,
@@ -262,6 +343,9 @@ fn main() {
         lan::lan_invite_info, lan::lan_pair, lan::lan_read, lan::lan_forget,
         mcp::mcp_status, mcp::mcp_start, mcp::mcp_stop, mcp::mcp_update_config,
         mcp::mcp_regenerate_token, mcp::mcp_sync_workspace, mcp::mcp_clear_logs, mcp::mcp_self_test,
+        metrics::system_metrics,
+        terminal::terminal_create, terminal::terminal_write, terminal::terminal_close, terminal::terminal_list,
+        reset_window_size,
         drive::drive_pairings, drive::drive_outgoing_edits, drive::drive_share_enabled, drive::drive_disconnect_pairing, drive::drive_read, drive::drive_save_request,
         drive::drive_pick, drive::drive_picker_configured, drive::drive_import,
         drive::drive_open_in_browser, online::google_drive_connected, online::google_login,
@@ -272,6 +356,8 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(sandbox)
+        .manage(metrics::AppMetrics::default())
+        .manage(terminal_mgr.clone())
         .manage(firebase::Firebase::default())
         .manage(online::GoogleLogin::default())
         .manage(drive::DriveWrites::default())
@@ -289,6 +375,64 @@ fn main() {
                 mcp_boot.maybe_auto_start().await;
             });
             app.manage(mcp_server);
+            terminal_mgr.attach_app(app.handle().clone());
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let bounds_file = app.path().app_data_dir()?.join("window-bounds.json");
+                let saved = load_window_bounds(&bounds_file);
+                let (init_w, init_h, scale) = apply_proper_window_bounds(&main_win, &saved);
+                let state_bounds = Arc::new(Mutex::new((saved, init_w, init_h, scale)));
+                let programmatic_until = Arc::new(Mutex::new(Instant::now() + Duration::from_millis(600)));
+                let was_maximized = Arc::new(AtomicBool::new(main_win.is_maximized().unwrap_or(false)));
+                let win_ref = main_win.clone();
+                let bounds_file_ev = bounds_file.clone();
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::Resized(phys) = event {
+                        let is_max = win_ref.is_maximized().unwrap_or(false);
+                        if is_max {
+                            was_maximized.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        if was_maximized.swap(false, Ordering::SeqCst) {
+                            if let Ok(mut until) = programmatic_until.lock() {
+                                *until = Instant::now() + Duration::from_millis(500);
+                            }
+                            if let Ok(mut guard) = state_bounds.lock() {
+                                let (nw, nh, nscale) = apply_proper_window_bounds(&win_ref, &guard.0);
+                                guard.1 = nw;
+                                guard.2 = nh;
+                                guard.3 = nscale;
+                            }
+                            return;
+                        }
+                        let in_cooldown = programmatic_until
+                            .lock()
+                            .is_ok_and(|until| Instant::now() < *until);
+                        if in_cooldown {
+                            return;
+                        }
+                        if let Ok(mut guard) = state_bounds.lock() {
+                            let cur_scale = win_ref.scale_factor().unwrap_or(guard.3);
+                            let lw = (phys.width as f64 / cur_scale).round();
+                            let lh = (phys.height as f64 / cur_scale).round();
+                            if lw >= 720.0
+                                && lh >= 480.0
+                                && ((lw - guard.1).abs() > 6.0 || (lh - guard.2).abs() > 6.0)
+                            {
+                                guard.0 = WindowBounds {
+                                    width: lw,
+                                    height: lh,
+                                    user_resized: true,
+                                };
+                                guard.1 = lw;
+                                guard.2 = lh;
+                                guard.3 = cur_scale;
+                                let _ = write_json(&bounds_file_ev, &guard.0);
+                            }
+                        }
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(move |call| {
@@ -302,4 +446,25 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("Could not start Postdove");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_proper_window_size_scales_safely_within_work_area() {
+        let (w_laptop, h_laptop) = compute_proper_window_size(1366, 728, 1.0);
+        assert!(w_laptop >= 900.0 && w_laptop <= 1250.0);
+        assert!(h_laptop >= 560.0 && h_laptop <= 700.0);
+        assert!(h_laptop < 728.0);
+
+        let (w_fhd, h_fhd) = compute_proper_window_size(1920, 1040, 1.0);
+        assert_eq!(w_fhd, 1360.0);
+        assert_eq!(h_fhd, 860.0);
+
+        let (w_hidpi, h_hidpi) = compute_proper_window_size(2560, 1440, 2.0);
+        assert!(w_hidpi < 1280.0);
+        assert!(h_hidpi < 720.0);
+    }
 }

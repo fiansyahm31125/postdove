@@ -10,11 +10,14 @@ import {
   Check,
   Bell,
   ChevronDown,
+  ChevronUp,
   Cloud,
   Columns2,
+  Cookie,
   FolderTree,
   Globe,
   History,
+  LogOut,
   Menu,
   Network,
   PanelLeft,
@@ -26,7 +29,11 @@ import {
   Send,
   Server,
   Settings,
+  Share2,
+  Terminal,
   Unplug,
+  User,
+  Wrench,
   X,
 } from 'lucide-react';
 import type {
@@ -36,7 +43,10 @@ import type {
   ApiResponse,
   CollectionFolder,
   CollectionVariableProfiles,
+  DevConsoleEntry,
+  DevNetworkEntry,
   EnvironmentVariable,
+  GoogleAccountProfile,
   HistoryEntry,
   HttpMethod,
   KeyValueItem,
@@ -45,6 +55,7 @@ import type {
   McpSelfTestResult,
   McpStatus,
   SplitOrientation,
+  StoredCookie,
 } from './types/api';
 import {
   buildUrlWithParams,
@@ -69,7 +80,11 @@ import { folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, type FolderDropPositi
 import { TestRunnerView } from './components/TestRunnerView';
 import { HistoryView } from './components/HistoryView';
 import { McpView } from './components/McpView';
+import { WindowTitleControls } from './components/WindowTitleControls';
+import { CookieManagerModal } from './components/CookieManagerModal';
+import { DevToolsDrawer, type DevToolsTab } from './components/DevToolsDrawer';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
+import { buildCookieHeader, mergeCapturedCookies } from './utils/cookieJar';
 
 type VariableEdit = {
   name: string;
@@ -224,6 +239,46 @@ export default function App({
       return next;
     });
   }
+
+  const syncOnlineWithDrive = useCallback(async () => {
+    try {
+      let connectedNow = await invoke<boolean>('google_drive_connected');
+      if (!connectedNow) {
+        const profile = await invoke<GoogleAccountProfile>('google_login', { drive: true });
+        setAccountProfile(profile);
+        connectedNow = true;
+      }
+      setDriveConnected(true);
+      await saveDesktopWorkspace(lastSnapshot.current);
+      await refreshPairings();
+      const current = await invoke<OnlineInvitation[]>('firebase_invitations');
+      setInvitations(current);
+      setInvitationError('');
+      const ids = new Set(current.map(inv => inv.id));
+      const reloadedEntries = await Promise.all(
+        current
+          .filter(inv => inv.accepted)
+          .map(async (inv) => {
+            try {
+              const snapshot = await invoke<SharedSnapshot>('drive_read', { link: inv.link });
+              return [inv.id, { status: 'ready', snapshot } as InvitationSnapshot] as const;
+            } catch (err) {
+              return [inv.id, { status: 'failed', error: String(err) } as InvitationSnapshot] as const;
+            }
+          })
+      );
+      setInvitationSnapshots(prev => {
+        const filtered = Object.fromEntries(
+          Object.entries(prev).filter(([id]) => ids.has(id))
+        );
+        return { ...filtered, ...Object.fromEntries(reloadedEntries) };
+      });
+    } catch (error) {
+      const stillConnected = await invoke<boolean>('google_drive_connected').catch(() => false);
+      setDriveConnected(stillConnected);
+      throw error;
+    }
+  }, [refreshPairings]);
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
@@ -403,8 +458,57 @@ export default function App({
     };
   }, [viewerAddress]);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [accountProfile, setAccountProfile] = useState<GoogleAccountProfile | null>(null);
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [sharingMenuOpen, setSharingMenuOpen] = useState(false);
+  const [cookiesOpen, setCookiesOpen] = useState(false);
+  const [cookies, setCookies] = useState<StoredCookie[]>(() => initial.cookies ?? []);
+  const [autoCookies, setAutoCookies] = useState<boolean>(() => initial.autoCookies ?? true);
+  const cookiesRef = useRef(cookies);
+  const autoCookiesRef = useRef(autoCookies);
+  useEffect(() => { cookiesRef.current = cookies; }, [cookies]);
+  useEffect(() => { autoCookiesRef.current = autoCookies; }, [autoCookies]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    invoke<GoogleAccountProfile | null>('google_profile')
+      .then((prof) => {
+        if (active) setAccountProfile(prof);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [driveConnected, onlineOpen]);
+
+  const [devToolsOpen, setDevToolsOpen] = useState(false);
+  const [devToolsTab, setDevToolsTab] = useState<DevToolsTab>('console');
+  const [devConsoleEntries, setDevConsoleEntries] = useState<DevConsoleEntry[]>([]);
+  const [devNetworkEntries, setDevNetworkEntries] = useState<DevNetworkEntry[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [importCurlOpen, setImportCurlOpen] = useState(false);
+
+  const appendConsoleLogs = useCallback((source: string, requestName: string | undefined, lines: string[]) => {
+    if (!lines.length) return;
+    const timestamp = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const mapped: DevConsoleEntry[] = lines.map((raw) => {
+      const lower = raw.toLowerCase();
+      const level = lower.startsWith('[error]') || lower.startsWith('[fail]')
+        ? 'error'
+        : lower.startsWith('[warn]')
+          ? 'warn'
+          : 'log';
+      return {
+        id: uid('log'),
+        timestamp,
+        level,
+        source,
+        requestName,
+        message: raw,
+      };
+    });
+    setDevConsoleEntries((prev) => [...mapped.reverse(), ...prev].slice(0, 200));
+  }, []);
 
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -443,7 +547,7 @@ export default function App({
 
   const workspaceOpened = useRef(false);
   useEffect(() => {
-    const state: StudioWorkspace = { folders, requests, environments, activeEnvId, history: history.slice(0, 60), appearance, driveSession: initial.driveSession };
+    const state: StudioWorkspace = { folders, requests, environments, activeEnvId, history: history.slice(0, 60), cookies, autoCookies, appearance, driveSession: initial.driveSession };
     lastSnapshot.current = state;
     if (!workspaceOpened.current) {
       workspaceOpened.current = true;
@@ -454,7 +558,7 @@ export default function App({
       enqueueSave(state, changes);
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [folders, requests, environments, activeEnvId, history, appearance, initial.driveSession, enqueueSave]);
+  }, [folders, requests, environments, activeEnvId, history, cookies, autoCookies, appearance, initial.driveSession, enqueueSave]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -644,8 +748,16 @@ export default function App({
     setFolders(current => current.map(folder => folder.id === root ? { ...folder, collectionProfiles: profiles } : folder));
   }
 
-  function editVariable(name: string) {
-    if (!activeRequest) return;
+  function resolveVariableTarget(name: string) {
+    if (!activeRequest) {
+      const envVar = enabledVariable(activeEnv?.variables, name);
+      return {
+        variable: envVar,
+        scope: envVar ? ('Environment' as const) : ('Undefined' as const),
+        scopeLabel: envVar ? (activeEnv?.name || 'Environment') : 'Undefined',
+        editTarget: undefined as undefined | { source: string; variable?: EnvironmentVariable; scope: { environment: string } | { folder: string } },
+      };
+    }
     const resolved = environmentForRequest(activeRequest, activeEnv);
     const selectedEnv = environments.find(environment => environment.id === resolved?.id);
     const environmentVariable = enabledVariable(selectedEnv?.variables, name);
@@ -655,14 +767,35 @@ export default function App({
       (environmentVariable && winningVariable === environmentVariable)
       || (!winningVariable && !activeRequest.collectionProfile && activeRequest.desktopVariables === undefined)
     )) {
-      setVariableEdit({ name, source: selectedEnv.name, variable: environmentVariable, scope: { environment: selectedEnv.id } });
-      return;
+      return {
+        variable: environmentVariable,
+        scope: environmentVariable ? ('Environment' as const) : ('Undefined' as const),
+        scopeLabel: environmentVariable ? selectedEnv.name : 'Undefined',
+        editTarget: { source: selectedEnv.name, variable: environmentVariable, scope: { environment: selectedEnv.id } as const },
+      };
     }
     const root = collectionRoot(activeRequest.folderId);
+    const activeCollectionVar = collectionVariable ?? winningVariable;
+    return {
+      variable: activeCollectionVar,
+      scope: activeCollectionVar ? ('Collection' as const) : ('Undefined' as const),
+      scopeLabel: activeCollectionVar ? 'Collection' : 'Undefined',
+      editTarget: {
+        source: `${folders.find(folder => folder.id === root)?.name ?? 'Collection'} · ${profilesForCollection(root).active}`,
+        variable: collectionVariable,
+        scope: { folder: root } as const,
+      },
+    };
+  }
+
+  function editVariable(name: string) {
+    const resolved = resolveVariableTarget(name);
+    if (!resolved.editTarget) return;
     setVariableEdit({
       name,
-      source: `${folders.find(folder => folder.id === root)?.name ?? 'Collection'} · ${profilesForCollection(root).active}`,
-      variable: collectionVariable, scope: { folder: root },
+      source: resolved.editTarget.source,
+      variable: resolved.editTarget.variable,
+      scope: resolved.editTarget.scope,
     });
   }
 
@@ -693,6 +826,14 @@ export default function App({
 
   const variableActions = {
     lookup: (name: string) => enabledVariable(displayedEnv?.variables, name),
+    inspect: (name: string) => {
+      const info = resolveVariableTarget(name);
+      return {
+        variable: info.variable,
+        scope: info.scope,
+        scopeLabel: info.scopeLabel,
+      };
+    },
     edit: editVariable,
   };
 
@@ -1129,8 +1270,15 @@ export default function App({
           },
           onHttpRequest: scriptHttpBridge,
         });
+        appendConsoleLogs('Pre-request', reqToRun.name, preResult.logs);
         const afterPre = applyScriptChanges(preResult.changes, reqToRun, activeEnv);
         const resolved = resolveRequestPayload(afterPre.request, afterPre.env);
+        if (autoCookiesRef.current && !Object.keys(resolved.headers).some((k) => k.toLowerCase() === 'cookie')) {
+          const cookieHeader = buildCookieHeader(cookiesRef.current, resolved.url);
+          if (cookieHeader) {
+            resolved.headers = { ...resolved.headers, Cookie: cookieHeader };
+          }
+        }
         const { ok, status, data } = await executeDesktop(resolved, controller.signal);
         if (ok && !data.error) {
           const postScriptSource = afterPre.request.postRequestScript === undefined ? DEFAULT_POST_REQUEST_SCRIPT : afterPre.request.postRequestScript;
@@ -1145,11 +1293,14 @@ export default function App({
               onHttpRequest: scriptHttpBridge,
             }
           );
+          appendConsoleLogs('Post-request', reqToRun.name, postResult.logs);
           applyScriptChanges(postResult.changes, afterPre.request, afterPre.env);
         }
 
         let apiResponse: ApiResponse;
         if (!ok || data.error) {
+          const errMsg = data.error || `Request failed with proxy status ${status}`;
+          appendConsoleLogs('HTTP', reqToRun.name, [`[error] ${errMsg}`]);
           apiResponse = {
             status,
             statusText: 'Error',
@@ -1161,11 +1312,14 @@ export default function App({
             durationMs: data.durationMs || Math.round(performance.now() - clientStart),
             finalUrl: resolved.url,
             timestamp: new Date().toISOString(),
-            error: data.error || `Request failed with proxy status ${status}`,
+            error: errMsg,
             assertionResults: [],
           };
         } else {
           const rawCookies: string[] = Array.isArray(data.cookies) ? data.cookies : [];
+          if (autoCookiesRef.current && rawCookies.length > 0) {
+            setCookies((prev) => mergeCapturedCookies(prev, rawCookies, data.finalUrl || resolved.url));
+          }
           const assertionResults = evaluateAssertions(
             reqToRun.assertions,
             data.status,
@@ -1188,6 +1342,27 @@ export default function App({
           };
         }
 
+        const timeLabel = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        setDevNetworkEntries((prev) => [
+          {
+            id: uid('net'),
+            timestamp: timeLabel,
+            method: resolved.method,
+            url: apiResponse.finalUrl,
+            requestName: reqToRun.name,
+            status: apiResponse.status,
+            statusText: apiResponse.statusText,
+            durationMs: apiResponse.durationMs,
+            sizeBytes: apiResponse.sizeBytes,
+            requestHeaders: resolved.headers,
+            responseHeaders: apiResponse.headers,
+            requestBody: resolved.body,
+            responseBody: apiResponse.body,
+            error: apiResponse.error,
+          },
+          ...prev.slice(0, 99),
+        ]);
+
         setResponsesById((prev) => ({ ...prev, [reqToRun.id]: apiResponse }));
         setHistory((prev) => [
           {
@@ -1207,6 +1382,8 @@ export default function App({
         if (err instanceof Error && err.name === 'AbortError') {
           return;
         }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        appendConsoleLogs('Script/HTTP', reqToRun.name, [`[error] ${errMsg}`]);
         const failResponse: ApiResponse = {
           status: 0,
           statusText: 'Network Error',
@@ -1218,7 +1395,7 @@ export default function App({
           durationMs: Math.round(performance.now() - clientStart),
           finalUrl: reqToRun.url,
           timestamp: new Date().toISOString(),
-          error: err instanceof Error ? err.message : String(err),
+          error: errMsg,
           assertionResults: [],
         };
         setResponsesById((prev) => ({ ...prev, [reqToRun.id]: failResponse }));
@@ -1226,7 +1403,7 @@ export default function App({
         if (abortControllerRef.current === controller) setLoadingRequestId(null);
       }
     },
-    [activeEnv]
+    [activeEnv, appendConsoleLogs]
   );
 
   // Global keyboard shortcuts (Cmd+K, Cmd+Enter, Cmd+S, Escape)
@@ -1250,6 +1427,8 @@ export default function App({
         setPaletteOpen(false);
         setImportCurlOpen(false);
         setEnvMenuOpen(false);
+        setAccountMenuOpen(false);
+        setSharingMenuOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1391,10 +1570,13 @@ export default function App({
   return (
     <div className="postdove-shell h-screen w-screen flex flex-col overflow-hidden bg-ui-canvas text-ui-ink">
       {/* Top IDE Bar */}
-      <header className="h-[42px] px-3 bg-ui-surface border-b border-ui-border flex items-center justify-between gap-4 shrink-0 z-30">
+      <header
+        data-tauri-drag-region
+        className={`h-[42px] ${isTauri() ? 'pl-3 pr-0' : 'px-3'} bg-ui-surface border-b border-ui-border flex items-center justify-between gap-3 shrink-0 z-30 select-none`}
+      >
         {/* Left: Brand & Screen Navigation */}
-        <div className="flex items-center gap-5 min-w-0">
-          <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-4 min-w-0">
+          <div data-tauri-drag-region className="flex items-center gap-2 shrink-0">
             {isCompactViewport && activeScreen === 'workbench' && (
               <button
                 type="button"
@@ -1405,7 +1587,7 @@ export default function App({
                 <Menu className="w-4 h-4" />
               </button>
             )}
-            <span aria-label="PostDove" role="img" className="inline-flex items-center text-[15px] font-semibold tracking-[-0.02em] text-ui-ink whitespace-nowrap shrink-0">
+            <span data-tauri-drag-region aria-label="PostDove" role="img" className="inline-flex items-center text-[15px] font-semibold tracking-[-0.02em] text-ui-ink whitespace-nowrap shrink-0">
               <span aria-hidden="true">PostDo</span>
               <svg viewBox="0 0 24 24" className="h-[18px] w-[18px] shrink-0 text-ui-accent" fill="currentColor" aria-hidden="true">
                 <path d="M1.5 3.5c3.8 1.3 7.1 4 10.5 8.4l2.1-3.2c.8-1.2 1.9-1.5 3-1l2-1-.8 2.1c3-3.2 4.2-4.1 4.2-4.1-.9 4.4-3 7.9-7.3 10.2L12 21l-3.2-5.6C4.7 13.6 2.8 9.8 1.5 3.5Z" />
@@ -1459,8 +1641,11 @@ export default function App({
           </nav>
         </div>
 
-        {/* Right: Command Palette + Environment Selector */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Flexible Window Drag Area */}
+        <div data-tauri-drag-region className="flex-1 self-stretch min-w-[16px]" />
+
+        {/* Right: Command Palette + Environment Selector + Window Controls */}
+        <div className={`flex items-center gap-2 shrink-0 ${isTauri() ? 'h-full' : ''}`}>
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -1545,6 +1730,133 @@ export default function App({
               </>
             )}
           </div>
+
+          {/* Account Menu & Quick Logout */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-label="Account menu"
+              aria-haspopup="menu"
+              aria-expanded={accountMenuOpen}
+              title={accountProfile?.email ? `Account: ${accountProfile.email}` : 'Account'}
+              onClick={() => setAccountMenuOpen((o) => !o)}
+              className="inline-flex items-center gap-1.5 h-[28px] px-2 bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-[12px] font-medium text-ui-ink transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span className="relative inline-flex items-center justify-center w-4 h-4 rounded-full bg-ui-accent/20 text-ui-accent text-[10px] font-bold">
+                {accountProfile?.email?.[0]?.toUpperCase() || <User className="w-3 h-3" />}
+                {isTauri() && (
+                  <span
+                    className={`absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full ring-1 ring-ui-surface ${
+                      driveConnected ? 'bg-ui-green' : 'bg-ui-amber'
+                    }`}
+                  />
+                )}
+              </span>
+              <span className="hidden lg:inline max-w-[110px] truncate">
+                {accountProfile?.name || accountProfile?.email?.split('@')[0] || 'Account'}
+              </span>
+              <ChevronDown className="w-3 h-3 text-ui-secondary" />
+            </button>
+
+            {accountMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setAccountMenuOpen(false)}
+                />
+                <div
+                  role="menu"
+                  aria-label="Account actions"
+                  className="absolute right-0 mt-1.5 w-[250px] rounded-[6px] bg-ui-elevated border border-ui-border ide-shadow p-1.5 z-50 text-[12px]"
+                >
+                  <div className="px-2 py-1.5 space-y-0.5 border-b border-ui-border mb-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-ui-muted">
+                      Signed in account
+                    </div>
+                    {accountProfile?.name && (
+                      <div className="font-semibold text-ui-ink truncate">{accountProfile.name}</div>
+                    )}
+                    <div className="font-mono text-[11px] text-ui-secondary truncate">
+                      {accountProfile?.email || (isTauri() ? 'Desktop Session' : 'Web Session')}
+                    </div>
+                    {isTauri() && (
+                      <div className="pt-1 flex items-center gap-1.5 text-[11px]">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            driveConnected ? 'bg-ui-green' : 'bg-ui-amber'
+                          }`}
+                        />
+                        <span className="text-ui-muted">
+                          {driveConnected ? 'Google Drive connected' : 'Google Drive disconnected'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {isTauri() && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={accountBusy}
+                        onClick={async () => {
+                          setAccountBusy(true);
+                          try {
+                            const prof = await invoke<GoogleAccountProfile>('google_login', { drive: true });
+                            setAccountProfile(prof);
+                            setDriveConnected(true);
+                          } finally {
+                            setAccountBusy(false);
+                          }
+                        }}
+                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-left text-ui-secondary hover:text-ui-ink hover:bg-ui-border/70 cursor-pointer disabled:opacity-50"
+                      >
+                        <Cloud className="w-3.5 h-3.5 text-ui-sky" />
+                        <span>{driveConnected ? 'Reconnect Google Drive' : 'Connect Google Drive'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAccountMenuOpen(false);
+                          void invoke('reset_window_size').catch(() => {});
+                        }}
+                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-left text-ui-secondary hover:text-ui-ink hover:bg-ui-border/70 cursor-pointer"
+                      >
+                        <Columns2 className="w-3.5 h-3.5" />
+                        <span>Reset Auto Window Size</span>
+                      </button>
+                      <div className="my-1 border-t border-ui-border" />
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={accountBusy}
+                    onClick={async () => {
+                      setAccountBusy(true);
+                      try {
+                        if (isTauri()) {
+                          await invoke('google_logout');
+                        }
+                        setAccountMenuOpen(false);
+                        onLogout();
+                      } finally {
+                        setAccountBusy(false);
+                      }
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-left font-medium text-ui-danger hover:bg-ui-danger/12 cursor-pointer disabled:opacity-50"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>{accountBusy ? 'Signing out...' : 'Sign out'}</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+          <WindowTitleControls heightClass="h-[42px]" />
         </div>
       </header>
 
@@ -2054,7 +2366,7 @@ export default function App({
         if (isCompactViewport) setMobileDrawerOpen(true);
         else setSidebarOpen(true);
       }}
-        onLogout={onLogout} invitations={invitations} invitationError={invitationError}
+        invitations={invitations} invitationError={invitationError}
         connected={driveConnected} invitationSnapshots={invitationSnapshots}
         onDriveConnected={connected => {
           setDriveConnected(connected);
@@ -2062,6 +2374,7 @@ export default function App({
             Object.entries(current).filter(([, load]) => load.status !== 'failed')));
         }}
         onRetryLoad={forgetInvitationSnapshot}
+        onSyncDrive={syncOnlineWithDrive}
         onAccept={id => {
           setInvitations(current => current.map(invitation =>
             invitation.id === id ? { ...invitation, accepted: true } : invitation));
@@ -2073,60 +2386,192 @@ export default function App({
           setInvitations(current => current.filter(invitation => invitation.id !== id));
           forgetInvitationSnapshot(id);
         }} />}
-      <footer className="h-[26px] px-3 bg-ui-surface border-t border-ui-border flex items-center justify-between gap-3 text-[11px] text-ui-secondary select-none shrink-0 overflow-hidden">
-        <div className="flex items-center gap-3 min-w-0 overflow-hidden whitespace-nowrap">
-          {isTauri() ? <><button type="button" className="inline-flex shrink-0 items-center gap-1.5 hover:text-ui-ink"
-            title={lanSharing === undefined ? 'LAN status unavailable' : lanSharing ? 'LAN sharing is active' : 'LAN sharing is off'}
-            onClick={() => setLanOpen(true)}>
-            {lanSharing ? <Network aria-hidden="true" className="h-3.5 w-3.5 text-ui-string" />
-              : <Unplug aria-hidden="true" className="h-3.5 w-3.5 text-ui-secondary" />}
-            <span>LAN Sharing</span>
-            <span aria-live="polite" className={lanSharing ? 'text-ui-string' : 'text-ui-secondary'}>
-              {lanSharing === undefined ? '—' : lanSharing ? 'On' : 'Off'}
-            </span>
-          </button>
-          <button type="button" aria-label="Online Sharing" onClick={() => setOnlineOpen(true)}
-            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-ui-secondary hover:bg-ui-elevated hover:text-ui-ink focus-visible:outline-ui-accent">
-            <Cloud aria-hidden="true" className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Online Sharing</span>
-            {pendingInvitations > 0 && <span className="inline-flex items-center gap-0.5 text-ui-accent" title={`${pendingInvitations} pending invitations`} aria-live="polite">
-              <Bell className="h-3 w-3" aria-hidden="true" /> {pendingInvitations}
-            </span>}
-          </button></> : <button type="button" className="hover:text-ui-ink" onClick={onLogout}>Sign out</button>}
+      <DevToolsDrawer
+        open={devToolsOpen}
+        activeTab={devToolsTab}
+        onChangeTab={setDevToolsTab}
+        consoleEntries={devConsoleEntries}
+        networkEntries={devNetworkEntries}
+        defaultTerminalCwd={activeFolder && 'desktopPath' in activeFolder ? activeFolder.desktopPath : undefined}
+        onClearConsole={() => setDevConsoleEntries([])}
+        onClearNetwork={() => setDevNetworkEntries([])}
+        onClose={() => setDevToolsOpen(false)}
+      />
+
+      {sharingMenuOpen && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setSharingMenuOpen(false)} />
+          <div
+            role="menu"
+            aria-label="Sharing options"
+            className="fixed bottom-[32px] left-2.5 z-50 w-[235px] rounded-[7px] border border-ui-border bg-ui-surface p-1.5 text-[12px] text-ui-ink shadow-2xl"
+          >
+            <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-ui-muted">
+              Workspace Sharing
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setSharingMenuOpen(false);
+                setLanOpen(true);
+              }}
+              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-[5px] text-left hover:bg-ui-elevated transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                {lanSharing ? (
+                  <Network className="w-3.5 h-3.5 text-ui-green" />
+                ) : (
+                  <Unplug className="w-3.5 h-3.5 text-ui-secondary" />
+                )}
+                <span>LAN Sharing</span>
+              </span>
+              <span
+                className={`font-mono text-[10.5px] px-1.5 py-0.2 rounded ${
+                  lanSharing ? 'bg-ui-green/15 text-ui-green' : 'bg-ui-canvas text-ui-muted'
+                }`}
+              >
+                {lanSharing === undefined ? '—' : lanSharing ? 'ON' : 'OFF'}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setSharingMenuOpen(false);
+                setOnlineOpen(true);
+              }}
+              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-[5px] text-left hover:bg-ui-elevated transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Cloud className={`w-3.5 h-3.5 ${driveConnected ? 'text-ui-sky' : 'text-ui-secondary'}`} />
+                <span>Online Sharing</span>
+              </span>
+              {pendingInvitations > 0 ? (
+                <span className="inline-flex items-center gap-0.5 rounded bg-ui-accent/15 px-1.5 py-0.2 font-mono text-[10px] text-ui-accent">
+                  <Bell className="w-2.5 h-2.5" /> {pendingInvitations}
+                </span>
+              ) : (
+                <span className="font-mono text-[10.5px] text-ui-muted">
+                  {driveConnected ? 'Drive' : 'Off'}
+                </span>
+              )}
+            </button>
+          </div>
+        </>
+      )}
+
+      <footer className="h-[28px] px-2.5 bg-ui-surface border-t border-ui-border flex items-center justify-between gap-3 text-[11px] text-ui-secondary select-none shrink-0 overflow-hidden">
+        <div className="flex items-center gap-2.5 min-w-0 overflow-hidden whitespace-nowrap">
+          {isTauri() ? (
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={sharingMenuOpen}
+              onClick={() => setSharingMenuOpen((v) => !v)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-[4px] px-2 py-0.5 transition-colors cursor-pointer ${
+                sharingMenuOpen
+                  ? 'bg-ui-elevated text-ui-ink'
+                  : 'hover:bg-ui-elevated hover:text-ui-ink'
+              }`}
+              title="LAN Sharing & Online Sharing"
+            >
+              <Share2
+                aria-hidden="true"
+                className={`h-3 w-3 ${lanSharing ? 'text-ui-green' : 'text-ui-secondary'}`}
+              />
+              <span>Sharing</span>
+              {lanSharing && <span className="w-1.5 h-1.5 rounded-full bg-ui-green" aria-hidden="true" />}
+              {pendingInvitations > 0 && (
+                <span className="rounded-full bg-ui-accent/20 px-1 font-mono text-[9.5px] text-ui-accent">
+                  {pendingInvitations}
+                </span>
+              )}
+              <ChevronUp
+                aria-hidden="true"
+                className={`h-3 w-3 text-ui-muted transition-transform ${sharingMenuOpen ? 'rotate-180' : ''}`}
+              />
+            </button>
+          ) : (
+            <button type="button" className="hover:text-ui-ink cursor-pointer" onClick={onLogout}>
+              Sign out
+            </button>
+          )}
+
           {activeScreen === 'workbench' && !isCompactViewport && (
             <button
               type="button"
+              aria-label={sidebarOpen ? 'Hide Sidebar' : 'Show Sidebar'}
+              title={sidebarOpen ? 'Hide Sidebar' : 'Show Sidebar'}
               onClick={() => setSidebarOpen((s) => !s)}
-              className="inline-flex items-center gap-1 hover:text-ui-ink transition-colors cursor-pointer"
+              className="inline-flex h-[20px] w-[22px] items-center justify-center rounded-[4px] hover:bg-ui-elevated hover:text-ui-ink transition-colors cursor-pointer"
             >
-              <PanelLeft className="w-3 h-3" />
-              <span>{sidebarOpen ? 'Hide Sidebar' : 'Show Sidebar'}</span>
+              <PanelLeft className="w-3.5 h-3.5" />
             </button>
           )}
+
           <button
             type="button"
             onClick={() => setActiveScreen('environments')}
-            className="inline-flex items-center gap-1 hover:text-ui-ink transition-colors cursor-pointer"
+            title="Manage Environments"
+            className="inline-flex items-center gap-1.5 rounded-[4px] px-1.5 py-0.5 hover:bg-ui-elevated hover:text-ui-ink transition-colors cursor-pointer"
           >
-            <Globe className="w-3 h-3 text-ui-green" />
-            <span>{displayedEnv?.name}</span>
+            <span className="w-1.5 h-1.5 rounded-full bg-ui-green shrink-0" aria-hidden="true" />
+            <span className="truncate max-w-[130px]">{displayedEnv?.name}</span>
           </button>
-          <span className="hidden lg:inline truncate font-mono text-ui-muted tabular-nums">
-            {requests.length} endpoints · {folders.filter(folder => !folder.desktopParent).length} collections
+
+          <span className="hidden md:inline truncate font-mono text-[10.5px] text-ui-muted tabular-nums">
+            {requests.length} req · {folders.filter(folder => !folder.desktopParent).length} col
           </span>
         </div>
 
-        <div className="flex items-center gap-3 shrink-0 font-mono text-[10px] text-ui-muted whitespace-nowrap">
+        <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10.5px] text-ui-secondary whitespace-nowrap">
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="hover:text-ui-ink transition-colors cursor-pointer"
+            title="Command Palette (⌘K) · Send (⌘↵) · Save (⌘S)"
+            className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 hover:bg-ui-elevated hover:text-ui-ink transition-colors cursor-pointer"
           >
-            ⌘K Command Palette
+            <Search className="w-3 h-3 text-ui-muted" />
+            <span className="hidden sm:inline">Search</span>
           </button>
-          <span className="hidden sm:inline">⌘↵ Send</span>
-          <span className="hidden sm:inline">⌘S Save</span>
+
+          <button
+            type="button"
+            onClick={() => setCookiesOpen(true)}
+            title="Manage Cookies"
+            className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 hover:bg-ui-elevated hover:text-ui-ink transition-colors cursor-pointer"
+          >
+            <Cookie className="w-3 h-3 text-ui-amber" />
+            <span>Cookies</span>
+            {cookies.length > 0 && (
+              <span className="text-[10px] text-ui-muted tabular-nums">({cookies.length})</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setDevToolsOpen((v) => !v)}
+            title="Toggle Dev Tools (Console, Network, Performance)"
+            className={`inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 transition-colors cursor-pointer ${
+              devToolsOpen
+                ? 'bg-ui-elevated text-ui-ink'
+                : 'hover:bg-ui-elevated hover:text-ui-ink'
+            }`}
+          >
+            {devToolsOpen ? (
+              <Terminal className="w-3 h-3 text-ui-accent" />
+            ) : (
+              <Wrench className="w-3 h-3 text-ui-secondary" />
+            )}
+            <span>Dev Tools</span>
+            {devConsoleEntries.some((e) => e.level === 'error') && (
+              <span className="w-1.5 h-1.5 rounded-full bg-ui-danger" aria-hidden="true" />
+            )}
+          </button>
+
           {updateControl && (
-            <span className="inline-flex items-center border-l border-ui-border pl-2.5">
+            <span className="inline-flex items-center border-l border-ui-border pl-1.5">
               {updateControl}
             </span>
           )}
@@ -2205,6 +2650,29 @@ export default function App({
         open={importCurlOpen}
         onClose={() => setImportCurlOpen(false)}
         onImport={handleImportCurl}
+      />
+
+      <CookieManagerModal
+        open={cookiesOpen}
+        cookies={cookies}
+        autoCookies={autoCookies}
+        defaultDomain={(() => {
+          const urlStr = activeRequest?.url?.trim() || '';
+          try {
+            return urlStr.startsWith('http') ? new URL(urlStr).hostname : '';
+          } catch {
+            return '';
+          }
+        })()}
+        onChangeCookies={(next) => {
+          markChange('Update cookies');
+          setCookies(next);
+        }}
+        onToggleAutoCookies={(enabled) => {
+          markChange('Toggle auto cookies');
+          setAutoCookies(enabled);
+        }}
+        onClose={() => setCookiesOpen(false)}
       />
     </div>
   );

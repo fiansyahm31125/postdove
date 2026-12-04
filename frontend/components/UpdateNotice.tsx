@@ -72,8 +72,8 @@ export function UpdateStatusButton({
 }) {
   if (!updater.supported) return null;
   const label = updater.update
-    ? `Update ${updater.update.version} available`
-    : `PostDove v${updater.version || '…'} · Check updates`;
+    ? `Update v${updater.update.version}`
+    : `v${updater.version || '…'}`;
   return (
     <button
       type="button"
@@ -81,10 +81,11 @@ export function UpdateStatusButton({
         updater.setOpen(true);
         void updater.checkUpdate(true);
       }}
+      title={updater.update ? `Update ${updater.update.version} available — click to install` : `PostDove v${updater.version || '…'} · Click to check updates`}
       aria-label="Check for updates"
       className={
         inline
-          ? `shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer ${
+          ? `inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer ${
               updater.update
                 ? 'text-ui-accent hover:bg-ui-elevated'
                 : 'text-ui-secondary hover:bg-ui-elevated hover:text-ui-ink'
@@ -92,7 +93,15 @@ export function UpdateStatusButton({
           : 'fixed bottom-3 right-4 z-[60] h-[26px] whitespace-nowrap rounded border border-ui-border bg-ui-surface px-2.5 font-mono text-[10px] text-ui-secondary hover:bg-ui-elevated hover:text-ui-ink cursor-pointer'
       }
     >
-      {label}
+      <span>{label}</span>
+      {inline && (
+        <span
+          aria-hidden="true"
+          className={`w-1.5 h-1.5 rounded-full ${
+            updater.update ? 'bg-ui-accent animate-pulse' : 'bg-ui-green/80'
+          }`}
+        />
+      )}
     </button>
   );
 }
