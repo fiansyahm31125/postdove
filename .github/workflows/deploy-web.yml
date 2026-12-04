@@ -39,7 +39,7 @@ jobs:
           npm run build -- --base "$WEB_BASE"
           mkdir -p site/app
           cp -R dist/. site/app/
-          cp index.html share.html site/
+          cp index.html share.html privacy.html site/
       - uses: actions/upload-pages-artifact@v4
         with:
           path: site
