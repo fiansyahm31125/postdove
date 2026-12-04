@@ -33,6 +33,7 @@ import type {
 import { KeyValueTable } from './KeyValueTable';
 import { MultipartFormTable } from './MultipartFormTable';
 import { JsonCodeEditor } from './JsonCodeEditor';
+import { HighlightedCodeBlock, ScriptCodeEditor } from './ScriptCodeEditor';
 import { executeDesktop, pickDesktopFile } from '../main';
 import { buildUrlWithParams, environmentForRequest, generateCodeSnippet, uid } from '../utils/httpUtils';
 import {
@@ -345,12 +346,11 @@ export function RequestPane({ request, activeEnv, activeResponse, onChange, vari
               </div>
             </div>
 
-            <textarea
+            <ScriptCodeEditor
               id="request-script"
-              spellCheck={false}
+              language="javascript"
               value={(activeTab === 'preScript' ? request.preRequestScript : request.postRequestScript) ?? scriptDefaults[activeTab]}
-              onChange={event => onChange({ ...request, [activeTab === 'preScript' ? 'preRequestScript' : 'postRequestScript']: event.target.value })}
-              className="min-h-[200px] w-full flex-1 resize-none rounded border border-ui-border bg-ui-canvas p-3 font-mono text-xs text-ui-ink focus:outline-ui-accent"
+              onChange={next => onChange({ ...request, [activeTab === 'preScript' ? 'preRequestScript' : 'postRequestScript']: next })}
             />
 
             {scriptTestOutput && scriptTestOutput.tab === activeTab && (
@@ -911,9 +911,10 @@ export function RequestPane({ request, activeEnv, activeResponse, onChange, vari
               </button>
             </div>
 
-            <pre className="flex-1 overflow-auto p-3 rounded-[4px] bg-ui-canvas border border-ui-border font-mono text-[12px] leading-[19px] text-ui-subtle-ink select-all">
-              {snippet}
-            </pre>
+            <HighlightedCodeBlock
+              code={snippet}
+              language={codeLang === 'fetch' ? 'javascript' : codeLang}
+            />
           </div>
         )}
       </div>

@@ -4,7 +4,7 @@ export type BodyMode = 'none' | 'multipart' | 'form' | 'json' | 'xml' | 'raw' | 
 
 export type AuthType = 'none' | 'bearer' | 'apikey' | 'basic';
 
-export type ActiveScreen = 'workbench' | 'environments' | 'runner' | 'history';
+export type ActiveScreen = 'workbench' | 'environments' | 'runner' | 'history' | 'mcp';
 
 export type SplitOrientation = 'horizontal' | 'vertical';
 
@@ -170,4 +170,55 @@ export interface RunnerExecutionItem {
   failedCount: number;
   assertionResults: AssertionResult[];
   error?: string;
+}
+
+export interface McpLogEntry {
+  id: string;
+  timestampMs: number;
+  transport: string;
+  method: string;
+  toolName: string | null;
+  ok: boolean;
+  durationMs: number;
+  detail: string;
+}
+
+export interface McpStatus {
+  running: boolean;
+  host: string;
+  port: number | null;
+  preferredPort: number;
+  endpointUrl: string | null;
+  sseUrl: string | null;
+  healthUrl: string | null;
+  autoStart: boolean;
+  autoFallbackPort: boolean;
+  requireAuth: boolean;
+  allowWrite: boolean;
+  maskSecrets: boolean;
+  disabledTools: string[];
+  token: string;
+  activeSessions: number;
+  lastError: string | null;
+  logs: McpLogEntry[];
+}
+
+export interface McpConfigPatch {
+  port?: number;
+  autoStart?: boolean;
+  autoFallbackPort?: boolean;
+  requireAuth?: boolean;
+  allowWrite?: boolean;
+  maskSecrets?: boolean;
+  disabledTools?: string[];
+}
+
+export interface McpSelfTestResult {
+  ok: boolean;
+  statusCode: number;
+  latencyMs: number;
+  endpointUrl: string;
+  protocolVersion: string;
+  toolCount: number;
+  detail: string;
 }

@@ -2,7 +2,11 @@ use crate::{Request, send};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Mutex, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use time::{
     Duration, OffsetDateTime,
     format_description::well_known::{Rfc2822, Rfc3339},
@@ -21,19 +25,19 @@ pub struct MultipartField {
     pub content_type: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioRequest {
-    method: String,
-    url: String,
+    pub method: String,
+    pub url: String,
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
     #[serde(default)]
-    body: String,
+    pub body: String,
     #[serde(default)]
-    multipart: Option<Vec<MultipartField>>,
+    pub multipart: Option<Vec<MultipartField>>,
     #[serde(default)]
-    binary_file: Option<String>,
+    pub binary_file: Option<String>,
 }
 
 pub fn guess_content_type(path: &str) -> &'static str {
@@ -127,21 +131,22 @@ fn build_multipart_body(fields: &[MultipartField]) -> Result<(String, Vec<u8>), 
     Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioResponse {
-    status: u16,
-    status_text: String,
-    headers: BTreeMap<String, String>,
-    cookies: Vec<String>,
-    body: String,
-    size_bytes: usize,
-    duration_ms: u128,
-    final_url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: BTreeMap<String, String>,
+    pub cookies: Vec<String>,
+    pub body: String,
+    pub size_bytes: usize,
+    pub duration_ms: u128,
+    pub final_url: String,
 }
 
+#[derive(Clone)]
 pub struct Sandbox {
-    state: Mutex<SandboxState>,
+    state: Arc<Mutex<SandboxState>>,
 }
 
 struct SandboxState {
@@ -152,7 +157,7 @@ struct SandboxState {
 impl Default for Sandbox {
     fn default() -> Self {
         Self {
-            state: Mutex::new(SandboxState {
+            state: Arc::new(Mutex::new(SandboxState {
                 transactions: serde_json::from_str(include_str!("studio-fixtures.json"))
                     .expect("sandbox transaction fixtures"),
                 policies: BTreeMap::from([(
@@ -163,7 +168,7 @@ impl Default for Sandbox {
                         "updated_at": "2026-11-24T09:15:00Z", "updated_by": "usr_a91f0c"
                     }),
                 )]),
-            }),
+            })),
         }
     }
 }

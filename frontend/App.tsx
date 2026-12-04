@@ -2,6 +2,7 @@ import { OperationResultDialog, type OperationResult } from './components/Operat
 import { CollectionVariablesDialog } from './components/CollectionVariablesDialog';
 import { VariableEditor, VariableValue } from './components/VariableEditor';
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { LanPanel, type LanStatus, type OnlineRequestConfig, type SharedSnapshot } from './components/LanPanel';
 import { OnlinePanel, type InvitationSnapshot, type OnlineInvitation, type OnlinePairing } from './components/OnlinePanel';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -23,6 +24,7 @@ import {
   Save,
   Search,
   Send,
+  Server,
   Settings,
   Unplug,
   X,
@@ -38,6 +40,10 @@ import type {
   HistoryEntry,
   HttpMethod,
   KeyValueItem,
+  McpConfigPatch,
+  McpLogEntry,
+  McpSelfTestResult,
+  McpStatus,
   SplitOrientation,
 } from './types/api';
 import {
@@ -62,6 +68,7 @@ import { EnvironmentsView } from './components/EnvironmentsView';
 import { folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, type FolderDropPosition } from './utils/folderTree';
 import { TestRunnerView } from './components/TestRunnerView';
 import { HistoryView } from './components/HistoryView';
+import { McpView } from './components/McpView';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
 
 type VariableEdit = {
@@ -261,6 +268,110 @@ export default function App({
   const [lanSharing, setLanSharing] = useState<boolean>();
   const [viewerAddress, setViewerAddress] = useState<string | null>(null);
   const [sharedSnapshot, setSharedSnapshot] = useState<SharedSnapshot>();
+  const [mcpStatus, setMcpStatus] = useState<McpStatus | null>(null);
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const [mcpSelfTest, setMcpSelfTest] = useState<McpSelfTestResult | null>(null);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    invoke<McpStatus>('mcp_status')
+      .then((next) => {
+        if (active) setMcpStatus(next);
+      })
+      .catch(() => {});
+
+    void Promise.all([
+      listen<McpStatus>('mcp://status-changed', (ev) => {
+        if (active) setMcpStatus(ev.payload);
+      }),
+      listen<McpLogEntry>('mcp://log-added', (ev) => {
+        if (!active) return;
+        setMcpStatus((curr) =>
+          curr
+            ? {
+                ...curr,
+                logs: [ev.payload, ...curr.logs.filter((l) => l.id !== ev.payload.id)].slice(0, 100),
+              }
+            : curr
+        );
+      }),
+      listen<HistoryEntry>('mcp://history-recorded', (ev) => {
+        if (!active) return;
+        const incoming = ev.payload;
+        setHistory((prev) => [
+          {
+            ...incoming,
+            requestHeaders: incoming.requestHeaders ?? {},
+            requestBody: incoming.requestBody ?? '',
+            environmentName: incoming.environmentName ?? 'MCP',
+          },
+          ...prev,
+        ].slice(0, 60));
+      }),
+      listen<{
+        action: string;
+        request?: ApiRequest;
+        environmentId?: string;
+        key?: string;
+        value?: string;
+        isSecret?: boolean;
+      }>('mcp://workspace-mutated', (ev) => {
+        if (!active) return;
+        const payload = ev.payload;
+        if (payload.action === 'create_request' && payload.request) {
+          const created = payload.request;
+          markChange('Create request via MCP');
+          setRequests((prev) => (prev.some((r) => r.id === created.id) ? prev : [...prev, created]));
+        } else if (payload.action === 'update_request' && payload.request) {
+          const updated = payload.request;
+          markChange('Update request via MCP');
+          setRequests((prev) => prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)));
+          setDrafts((prev) =>
+            prev[updated.id] ? { ...prev, [updated.id]: { ...prev[updated.id], ...updated } } : prev
+          );
+        } else if (
+          payload.action === 'set_environment_variable' &&
+          payload.environmentId &&
+          payload.key
+        ) {
+          const { environmentId, key, value = '', isSecret = false } = payload;
+          markChange('Update environment variable via MCP');
+          setEnvironments((prev) =>
+            prev.map((env) => {
+              if (env.id !== environmentId) return env;
+              const idx = env.variables.findIndex((v) => v.key.trim() === key);
+              const nextVars = [...env.variables];
+              if (idx >= 0) {
+                nextVars[idx] = { ...nextVars[idx], currentValue: value, enabled: true };
+              } else {
+                nextVars.push({
+                  id: uid('var'),
+                  key,
+                  initialValue: '',
+                  currentValue: value,
+                  isSecret,
+                  enabled: true,
+                });
+              }
+              return { ...env, variables: nextVars };
+            })
+          );
+        }
+      }),
+    ]).then((fns) => {
+      if (active) unlisteners.push(...fns);
+      else fns.forEach((fn) => fn());
+    });
+
+    return () => {
+      active = false;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, []);
   useEffect(() => {
     if (!isTauri()) return;
     let current = true;
@@ -344,6 +455,23 @@ export default function App({
     }, 350);
     return () => window.clearTimeout(timer);
   }, [folders, requests, environments, activeEnvId, history, appearance, initial.driveSession, enqueueSave]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    const timer = window.setTimeout(() => {
+      const mergedRequests = requests.map((req) => drafts[req.id] ?? req);
+      void invoke('mcp_sync_workspace', {
+        snapshot: {
+          folders,
+          requests: mergedRequests,
+          environments,
+          activeEnvId,
+          activeRequestId,
+        },
+      }).catch(() => {});
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [folders, requests, drafts, environments, activeEnvId, activeRequestId]);
 
   const draftsForSync = useRef(drafts);
   useEffect(() => { draftsForSync.current = drafts; }, [drafts]);
@@ -1257,6 +1385,7 @@ export default function App({
     { id: 'environments', label: 'Environments', icon: <Globe className="w-3.5 h-3.5" /> },
     { id: 'runner', label: 'Runner', icon: <Play className="w-3.5 h-3.5" /> },
     { id: 'history', label: 'History', icon: <History className="w-3.5 h-3.5" /> },
+    { id: 'mcp', label: 'MCP', icon: <Server className="w-3.5 h-3.5" /> },
   ];
 
   return (
@@ -1306,6 +1435,22 @@ export default function App({
                   {item.id === 'history' && history.length > 0 && (
                     <span className="font-mono text-[10px] text-ui-muted tabular-nums">
                       {history.length}
+                    </span>
+                  )}
+                  {item.id === 'mcp' && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full font-mono text-[10px] ${
+                        mcpStatus?.running
+                          ? 'bg-ui-green/15 text-ui-green'
+                          : 'bg-ui-canvas text-ui-muted'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          mcpStatus?.running ? 'bg-ui-green' : 'bg-ui-muted'
+                        }`}
+                      />
+                      {mcpStatus?.running ? `:${mcpStatus.port}` : 'OFF'}
                     </span>
                   )}
                 </button>
@@ -1792,6 +1937,82 @@ export default function App({
                 if (requests.some((r) => r.id === reqId)) {
                   handleSelectRequest(reqId);
                   setActiveScreen('workbench');
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {activeScreen === 'mcp' && (
+          <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <McpView
+              desktopSupported={isTauri()}
+              status={mcpStatus}
+              busy={mcpBusy}
+              error={mcpError}
+              selfTestResult={mcpSelfTest}
+              workspaceCounts={{
+                folders: folders.length,
+                requests: requests.length,
+                environments: environments.length,
+                activeEnvName: activeEnv?.name || 'No Env',
+              }}
+              onToggleServer={async (enable) => {
+                setMcpBusy(true);
+                setMcpError(null);
+                setMcpSelfTest(null);
+                try {
+                  const next = await invoke<McpStatus>(enable ? 'mcp_start' : 'mcp_stop');
+                  setMcpStatus(next);
+                } catch (err) {
+                  setMcpError(String(err));
+                } finally {
+                  setMcpBusy(false);
+                }
+              }}
+              onUpdateConfig={async (patch) => {
+                setMcpBusy(true);
+                setMcpError(null);
+                try {
+                  const next = await invoke<McpStatus>('mcp_update_config', { patch });
+                  setMcpStatus(next);
+                } catch (err) {
+                  setMcpError(String(err));
+                } finally {
+                  setMcpBusy(false);
+                }
+              }}
+              onRegenerateToken={async () => {
+                setMcpBusy(true);
+                setMcpError(null);
+                try {
+                  const next = await invoke<McpStatus>('mcp_regenerate_token');
+                  setMcpStatus(next);
+                } catch (err) {
+                  setMcpError(String(err));
+                } finally {
+                  setMcpBusy(false);
+                }
+              }}
+              onSelfTest={async () => {
+                setMcpBusy(true);
+                setMcpError(null);
+                try {
+                  const result = await invoke<McpSelfTestResult>('mcp_self_test');
+                  setMcpSelfTest(result);
+                } catch (err) {
+                  setMcpError(String(err));
+                  setMcpSelfTest(null);
+                } finally {
+                  setMcpBusy(false);
+                }
+              }}
+              onClearLogs={async () => {
+                try {
+                  const next = await invoke<McpStatus>('mcp_clear_logs');
+                  setMcpStatus(next);
+                } catch (err) {
+                  setMcpError(String(err));
                 }
               }}
             />

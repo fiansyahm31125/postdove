@@ -1,0 +1,2953 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
+use postdove::studio::{MultipartField, Sandbox, StudioRequest, StudioResponse};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tauri::{AppHandle, Emitter, State};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, Semaphore, mpsc},
+    task::JoinHandle,
+    time::timeout,
+};
+
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
+pub const DEFAULT_PORT: u16 = 46330;
+const WRITE_TOOLS: &[&str] = &[
+    "create_request",
+    "update_request",
+    "set_environment_variable",
+];
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+const MAX_LOG_ENTRIES: usize = 100;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfig {
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub auto_fallback_port: bool,
+    #[serde(default = "default_true")]
+    pub require_auth: bool,
+    #[serde(default)]
+    pub allow_write: bool,
+    #[serde(default = "default_true")]
+    pub mask_secrets: bool,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub disabled_tools: Option<Vec<String>>,
+}
+
+const fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            auto_start: false,
+            auto_fallback_port: true,
+            require_auth: true,
+            allow_write: false,
+            mask_secrets: true,
+            token: String::new(),
+            disabled_tools: None,
+        }
+    }
+}
+
+fn effective_disabled_tools(config: &McpConfig) -> Vec<String> {
+    if let Some(list) = &config.disabled_tools {
+        let mut out = Vec::new();
+        for item in list {
+            if !out.contains(item) {
+                out.push(item.clone());
+            }
+        }
+        return out;
+    }
+    if config.allow_write {
+        Vec::new()
+    } else {
+        WRITE_TOOLS.iter().map(|s| (*s).to_owned()).collect()
+    }
+}
+
+fn is_tool_enabled(config: &McpConfig, name: &str) -> bool {
+    !effective_disabled_tools(config).iter().any(|t| t == name)
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshot {
+    #[serde(default)]
+    pub folders: Vec<Value>,
+    #[serde(default)]
+    pub requests: Vec<Value>,
+    #[serde(default)]
+    pub environments: Vec<Value>,
+    #[serde(default)]
+    pub active_env_id: String,
+    #[serde(default)]
+    pub active_request_id: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpLogEntry {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub transport: String,
+    pub method: String,
+    pub tool_name: Option<String>,
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStatus {
+    pub running: bool,
+    pub host: String,
+    pub port: Option<u16>,
+    pub preferred_port: u16,
+    pub endpoint_url: Option<String>,
+    pub sse_url: Option<String>,
+    pub health_url: Option<String>,
+    pub auto_start: bool,
+    pub auto_fallback_port: bool,
+    pub require_auth: bool,
+    pub allow_write: bool,
+    pub mask_secrets: bool,
+    pub disabled_tools: Vec<String>,
+    pub token: String,
+    pub active_sessions: usize,
+    pub last_error: Option<String>,
+    pub logs: Vec<McpLogEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSelfTestResult {
+    pub ok: bool,
+    pub status_code: u16,
+    pub latency_ms: u64,
+    pub endpoint_url: String,
+    pub protocol_version: String,
+    pub tool_count: usize,
+    pub detail: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfigPatch {
+    pub port: Option<u16>,
+    pub auto_start: Option<bool>,
+    pub auto_fallback_port: Option<bool>,
+    pub require_auth: Option<bool>,
+    pub allow_write: Option<bool>,
+    pub mask_secrets: Option<bool>,
+    pub disabled_tools: Option<Vec<String>>,
+}
+
+struct RunningServer {
+    generation: u64,
+    port: u16,
+    task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ServerRuntime {
+    generation: u64,
+    config: McpConfig,
+    running: Option<RunningServer>,
+    last_error: Option<String>,
+}
+
+struct SessionState {
+    tx: Option<mpsc::UnboundedSender<String>>,
+    initialized: bool,
+}
+
+pub struct Mcp {
+    directory: PathBuf,
+    sandbox: Sandbox,
+    app: RwLock<Option<AppHandle>>,
+    workspace: RwLock<WorkspaceSnapshot>,
+    logs: Mutex<VecDeque<McpLogEntry>>,
+    sessions: Mutex<HashMap<String, SessionState>>,
+    runtime: Mutex<ServerRuntime>,
+    seq: AtomicU64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn generate_token() -> Result<String, String> {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
+    let mut hex = String::with_capacity("pd_mcp_".len() + bytes.len() * 2);
+    hex.push_str("pd_mcp_");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn generate_id(prefix: &str, seq: u64) -> String {
+    let mut bytes = [0u8; 6];
+    let _ = getrandom::fill(&mut bytes);
+    let mut out = format!("{prefix}_{seq}_");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn token_matches(expected: &str, provided: &str) -> bool {
+    !expected.is_empty() && bool::from(expected.as_bytes().ct_eq(provided.as_bytes()))
+}
+
+fn read_config(path: &Path) -> Result<Option<McpConfig>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn is_loopback_host(header_value: &str) -> bool {
+    let trimmed = header_value.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host_only.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "null" {
+        return true;
+    }
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("tauri://")
+        || lower.starts_with("http://tauri.localhost")
+        || lower.starts_with("https://tauri.localhost")
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+            {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_params(target: &str) -> (&str, BTreeMap<String, String>) {
+    let mut map = BTreeMap::new();
+    let Some((path, query)) = target.split_once('?') else {
+        return (target, map);
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    (path, map)
+}
+
+fn interpolate(input: &str, vars: &HashMap<String, String>) -> String {
+    if !input.contains("{{") || vars.is_empty() {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let raw_key = after_open[..end].trim();
+        let valid_key = !raw_key.is_empty()
+            && raw_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+        if valid_key && let Some(val) = vars.get(raw_key) {
+            out.push_str(val);
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after_open[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn truncate_text(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
+
+fn collection_root_id(folders: &[Value], start_folder_id: &str) -> String {
+    let mut by_id = HashMap::new();
+    for folder in folders {
+        if let Some(id) = folder["id"].as_str() {
+            by_id.insert(id, folder);
+        }
+    }
+    let mut current = start_folder_id;
+    let mut visited = 0;
+    while visited < 64 {
+        visited += 1;
+        let Some(folder) = by_id.get(current) else {
+            break;
+        };
+        let Some(parent) = folder["desktopParent"].as_str().filter(|s| !s.is_empty()) else {
+            return current.to_owned();
+        };
+        if !by_id.contains_key(parent) {
+            return current.to_owned();
+        }
+        current = parent;
+    }
+    start_folder_id.to_owned()
+}
+
+fn effective_vars_for_request(
+    workspace: &WorkspaceSnapshot,
+    request: &Value,
+    environment_id: Option<&str>,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let target_env_id = environment_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(&workspace.active_env_id);
+
+    let env = workspace
+        .environments
+        .iter()
+        .find(|env| env["id"].as_str() == Some(target_env_id))
+        .or_else(|| {
+            workspace
+                .environments
+                .iter()
+                .find(|env| env["name"].as_str() == Some(target_env_id))
+        });
+
+    let collection_profile = request["collectionProfile"].as_str().filter(|s| !s.is_empty());
+
+    let insert_vars = |target: &mut HashMap<String, String>, arr: Option<&Vec<Value>>| {
+        let Some(vars) = arr else {
+            return;
+        };
+        for v in vars {
+            if v["enabled"].as_bool() != Some(true) {
+                continue;
+            }
+            let Some(key) = v["key"].as_str().map(str::trim).filter(|k| !k.is_empty()) else {
+                continue;
+            };
+            let val = v["currentValue"]
+                .as_str()
+                .or_else(|| v["initialValue"].as_str())
+                .unwrap_or("");
+            target.insert(key.to_owned(), val.to_owned());
+        }
+    };
+
+    let mut collection_vars = request["desktopVariables"].as_array().cloned();
+    if collection_vars.is_none()
+        && let Some(folder_id) = request["folderId"].as_str()
+    {
+        let root_id = collection_root_id(&workspace.folders, folder_id);
+        if let Some(root) = workspace
+            .folders
+            .iter()
+            .find(|f| f["id"].as_str() == Some(root_id.as_str()))
+        {
+            if let Some(profile_name) = collection_profile
+                && let Some(arr) = root["collectionProfiles"][profile_name].as_array()
+            {
+                collection_vars = Some(arr.clone());
+            } else if let Some(arr) = root["collectionVariables"].as_array() {
+                collection_vars = Some(arr.clone());
+            }
+        }
+    }
+
+    let env_vars = env.and_then(|e| e["variables"].as_array()).map(|arr| {
+        let env_id = env.and_then(|e| e["id"].as_str()).unwrap_or("");
+        let is_demo = matches!(
+            env_id,
+            "env_local_sandbox" | "env_staging" | "env_production"
+        );
+        arr.iter()
+            .filter(|v| {
+                if !is_demo || collection_vars.is_none() {
+                    return true;
+                }
+                let is_default_sandbox = v["enabled"].as_bool() == Some(true)
+                    && v["key"].as_str().map(str::trim) == Some("baseUrl")
+                    && v["currentValue"]
+                        .as_str()
+                        .or_else(|| v["initialValue"].as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .trim_end_matches('/')
+                        == "/api/sandbox";
+                !is_default_sandbox
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+
+    if collection_profile.is_some() {
+        insert_vars(&mut map, env_vars.as_ref());
+        insert_vars(&mut map, collection_vars.as_ref());
+    } else {
+        insert_vars(&mut map, collection_vars.as_ref());
+        insert_vars(&mut map, env_vars.as_ref());
+    }
+
+    map
+}
+
+fn mask_secret_string(value: &str) -> String {
+    if value.is_empty() {
+        String::new()
+    } else {
+        "********".into()
+    }
+}
+
+fn sanitize_request_for_mcp(request: &Value, mask_secrets: bool) -> Value {
+    let mut cloned = request.clone();
+    if mask_secrets {
+        if let Some(auth) = cloned.get_mut("auth").and_then(Value::as_object_mut) {
+            for key in ["bearerToken", "apiKeyValue", "basicPassword"] {
+                if let Some(val) = auth.get(key).and_then(Value::as_str)
+                    && !val.is_empty()
+                    && !val.contains("{{")
+                {
+                    auth.insert(key.into(), Value::String(mask_secret_string(val)));
+                }
+            }
+        }
+        if let Some(vars) = cloned
+            .get_mut("desktopVariables")
+            .and_then(Value::as_array_mut)
+        {
+            for var in vars {
+                if var["isSecret"].as_bool() == Some(true)
+                    && let Some(obj) = var.as_object_mut()
+                {
+                    obj.insert("initialValue".into(), Value::String("********".into()));
+                    obj.insert("currentValue".into(), Value::String("********".into()));
+                }
+            }
+        }
+    }
+    cloned
+}
+
+impl Mcp {
+    pub fn load(directory: PathBuf, sandbox: Sandbox) -> Result<Arc<Self>, String> {
+        let config_path = directory.join("config.json");
+        let mut config = read_config(&config_path)?.unwrap_or_default();
+        let mut changed = false;
+        if config.port == 0 {
+            config.port = DEFAULT_PORT;
+            changed = true;
+        }
+        if config.token.trim().is_empty() {
+            config.token = generate_token()?;
+            changed = true;
+        }
+        if changed || !config_path.exists() {
+            crate::write_json(&config_path, &config)?;
+        }
+        Ok(Arc::new(Self {
+            directory,
+            sandbox,
+            app: RwLock::new(None),
+            workspace: RwLock::new(WorkspaceSnapshot::default()),
+            logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
+            sessions: Mutex::new(HashMap::new()),
+            runtime: Mutex::new(ServerRuntime {
+                config,
+                ..ServerRuntime::default()
+            }),
+            seq: AtomicU64::new(1),
+        }))
+    }
+
+    pub fn attach_app(&self, app: AppHandle) {
+        if let Ok(mut guard) = self.app.write() {
+            *guard = Some(app);
+        }
+    }
+
+    pub async fn maybe_auto_start(self: &Arc<Self>) {
+        let auto_start = { self.runtime.lock().await.config.auto_start };
+        if auto_start && let Err(error) = self.start().await {
+            let mut runtime = self.runtime.lock().await;
+            runtime.last_error = Some(error);
+        }
+    }
+
+    pub fn set_workspace(&self, snapshot: WorkspaceSnapshot) {
+        if let Ok(mut guard) = self.workspace.write() {
+            *guard = snapshot;
+        }
+    }
+
+    fn emit_event(&self, event: &str, payload: impl Serialize + Clone) {
+        if let Ok(guard) = self.app.read()
+            && let Some(app) = guard.as_ref()
+        {
+            let _ = app.emit(event, payload);
+        }
+    }
+
+    async fn record_log(
+        &self,
+        transport: &str,
+        method: &str,
+        tool_name: Option<String>,
+        ok: bool,
+        duration_ms: u64,
+        detail: String,
+    ) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let entry = McpLogEntry {
+            id: generate_id("log", seq),
+            timestamp_ms: now_ms(),
+            transport: transport.to_owned(),
+            method: method.to_owned(),
+            tool_name,
+            ok,
+            duration_ms,
+            detail,
+        };
+        {
+            let mut logs = self.logs.lock().await;
+            if logs.len() >= MAX_LOG_ENTRIES {
+                logs.pop_back();
+            }
+            logs.push_front(entry.clone());
+        }
+        self.emit_event("mcp://log-added", entry);
+    }
+
+    pub async fn status(&self) -> McpStatus {
+        let runtime = self.runtime.lock().await;
+        let logs = self.logs.lock().await.iter().cloned().collect::<Vec<_>>();
+        let active_sessions = self.sessions.lock().await.len();
+        let port = runtime.running.as_ref().map(|r| r.port);
+        let endpoint_url = port.map(|p| format!("http://127.0.0.1:{p}/mcp"));
+        let sse_url = port.map(|p| format!("http://127.0.0.1:{p}/sse"));
+        let health_url = port.map(|p| format!("http://127.0.0.1:{p}/health"));
+        McpStatus {
+            running: runtime.running.is_some(),
+            host: "127.0.0.1".into(),
+            port,
+            preferred_port: runtime.config.port,
+            endpoint_url,
+            sse_url,
+            health_url,
+            auto_start: runtime.config.auto_start,
+            auto_fallback_port: runtime.config.auto_fallback_port,
+            require_auth: runtime.config.require_auth,
+            allow_write: runtime.config.allow_write,
+            mask_secrets: runtime.config.mask_secrets,
+            disabled_tools: effective_disabled_tools(&runtime.config),
+            token: runtime.config.token.clone(),
+            active_sessions,
+            last_error: runtime.last_error.clone(),
+            logs,
+        }
+    }
+
+    async fn bind_listener(preferred_port: u16, allow_fallback: bool) -> Result<TcpListener, String> {
+        let primary = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, preferred_port));
+        match TcpListener::bind(primary).await {
+            Ok(listener) => Ok(listener),
+            Err(error)
+                if allow_fallback
+                    && preferred_port != 0
+                    && error.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                for offset in 1..=20u16 {
+                    if let Some(candidate) = preferred_port.checked_add(offset) {
+                        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, candidate));
+                        if let Ok(listener) = TcpListener::bind(addr).await {
+                            return Ok(listener);
+                        }
+                    }
+                }
+                let ephemeral = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+                TcpListener::bind(ephemeral)
+                    .await
+                    .map_err(|err| format!("Could not bind localhost port: {err}"))
+            }
+            Err(error) => Err(format!(
+                "Could not open 127.0.0.1:{preferred_port}: {error}"
+            )),
+        }
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<McpStatus, String> {
+        self.start_on_port(None).await
+    }
+
+    async fn start_on_port(self: &Arc<Self>, override_port: Option<u16>) -> Result<McpStatus, String> {
+        {
+            let mut runtime = self.runtime.lock().await;
+            if runtime.running.is_some() {
+                drop(runtime);
+                return Ok(self.status().await);
+            }
+            let target_port = override_port.unwrap_or(runtime.config.port);
+            let allow_fallback = runtime.config.auto_fallback_port;
+            let listener = match Self::bind_listener(target_port, allow_fallback).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    runtime.last_error = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            let actual_port = listener
+                .local_addr()
+                .map_err(|error| error.to_string())?
+                .port();
+            runtime.generation = runtime.generation.wrapping_add(1);
+            let generation = runtime.generation;
+            let mcp = self.clone();
+            let task = tokio::spawn(async move {
+                mcp.serve(listener, actual_port, generation).await;
+            });
+            runtime.running = Some(RunningServer {
+                generation,
+                port: actual_port,
+                task,
+            });
+            runtime.last_error = None;
+        }
+        let status = self.status().await;
+        self.emit_event("mcp://status-changed", status.clone());
+        self.record_log(
+            "system",
+            "server/start",
+            None,
+            true,
+            0,
+            format!("Listening on http://127.0.0.1:{}/mcp", status.port.unwrap_or(0)),
+        )
+        .await;
+        Ok(status)
+    }
+
+    pub async fn stop(&self) -> McpStatus {
+        let stopped_port = {
+            let mut runtime = self.runtime.lock().await;
+            if let Some(running) = runtime.running.take() {
+                running.task.abort();
+                Some(running.port)
+            } else {
+                None
+            }
+        };
+        {
+            let mut sessions = self.sessions.lock().await;
+            sessions.clear();
+        }
+        let status = self.status().await;
+        self.emit_event("mcp://status-changed", status.clone());
+        if let Some(port) = stopped_port {
+            self.record_log(
+                "system",
+                "server/stop",
+                None,
+                true,
+                0,
+                format!("Closed port 127.0.0.1:{port}"),
+            )
+            .await;
+        }
+        status
+    }
+
+    pub async fn update_config(
+        self: &Arc<Self>,
+        patch: McpConfigPatch,
+    ) -> Result<McpStatus, String> {
+        let mut restart_needed = false;
+        let was_running;
+        {
+            let mut runtime = self.runtime.lock().await;
+            was_running = runtime.running.is_some();
+            if let Some(port) = patch.port {
+                if port < 1024 {
+                    return Err("Use a port between 1024 and 65535.".into());
+                }
+                if runtime.config.port != port {
+                    runtime.config.port = port;
+                    restart_needed = was_running;
+                }
+            }
+            if let Some(auto_start) = patch.auto_start {
+                runtime.config.auto_start = auto_start;
+            }
+            if let Some(auto_fallback) = patch.auto_fallback_port {
+                runtime.config.auto_fallback_port = auto_fallback;
+            }
+            if let Some(require_auth) = patch.require_auth {
+                runtime.config.require_auth = require_auth;
+            }
+            if let Some(disabled_tools) = patch.disabled_tools {
+                let mut normalized = Vec::new();
+                for name in disabled_tools {
+                    if !normalized.contains(&name) {
+                        normalized.push(name);
+                    }
+                }
+                runtime.config.allow_write = WRITE_TOOLS
+                    .iter()
+                    .any(|tool| !normalized.iter().any(|d| d == *tool));
+                runtime.config.disabled_tools = Some(normalized);
+            } else if let Some(allow_write) = patch.allow_write {
+                let mut current = effective_disabled_tools(&runtime.config);
+                if allow_write {
+                    current.retain(|t| !WRITE_TOOLS.contains(&t.as_str()));
+                } else {
+                    for tool in WRITE_TOOLS {
+                        if !current.iter().any(|d| d == *tool) {
+                            current.push((*tool).to_owned());
+                        }
+                    }
+                }
+                runtime.config.allow_write = allow_write;
+                runtime.config.disabled_tools = Some(current);
+            }
+            if let Some(mask_secrets) = patch.mask_secrets {
+                runtime.config.mask_secrets = mask_secrets;
+            }
+            crate::write_json(&self.directory.join("config.json"), &runtime.config)?;
+        }
+        if restart_needed && was_running {
+            self.stop().await;
+            return self.start().await;
+        }
+        let status = self.status().await;
+        self.emit_event("mcp://status-changed", status.clone());
+        Ok(status)
+    }
+
+    pub async fn regenerate_token(&self) -> Result<McpStatus, String> {
+        let next_token = generate_token()?;
+        {
+            let mut runtime = self.runtime.lock().await;
+            runtime.config.token = next_token;
+            crate::write_json(&self.directory.join("config.json"), &runtime.config)?;
+        }
+        let status = self.status().await;
+        self.emit_event("mcp://status-changed", status.clone());
+        self.record_log(
+            "system",
+            "auth/regenerate",
+            None,
+            true,
+            0,
+            "Generated a new Bearer token.".into(),
+        )
+        .await;
+        Ok(status)
+    }
+
+    pub async fn clear_logs(&self) -> McpStatus {
+        {
+            let mut logs = self.logs.lock().await;
+            logs.clear();
+        }
+        let status = self.status().await;
+        self.emit_event("mcp://status-changed", status.clone());
+        status
+    }
+
+    pub async fn self_test(&self) -> Result<McpSelfTestResult, String> {
+        let (port, require_auth, token) = {
+            let runtime = self.runtime.lock().await;
+            let Some(running) = runtime.running.as_ref() else {
+                return Err("MCP server is currently stopped. Enable MCP first.".into());
+            };
+            (
+                running.port,
+                runtime.config.require_auth,
+                runtime.config.token.clone(),
+            )
+        };
+        let endpoint_url = format!("http://127.0.0.1:{port}/mcp");
+        let started = Instant::now();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "postdove-self-test", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+
+        let mut req_builder = client.post(&endpoint_url).json(&init_req);
+        if require_auth {
+            req_builder = req_builder.bearer_auth(&token);
+        }
+        let init_res = req_builder
+            .send()
+            .await
+            .map_err(|e| format!("Failed connecting to {endpoint_url}: {e}"))?;
+        let status_code = init_res.status().as_u16();
+        let session_id = init_res
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let init_body: Value = init_res
+            .json()
+            .await
+            .map_err(|e| format!("Invalid JSON response from MCP server: {e}"))?;
+
+        if status_code != 200 || init_body.get("error").is_some() {
+            return Err(format!(
+                "MCP initialize returned HTTP {status_code}: {}",
+                init_body
+            ));
+        }
+
+        let tools_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+        let mut tools_builder = client.post(&endpoint_url).json(&tools_req);
+        if require_auth {
+            tools_builder = tools_builder.bearer_auth(&token);
+        }
+        if let Some(sid) = session_id.as_deref() {
+            tools_builder = tools_builder.header("Mcp-Session-Id", sid);
+        }
+        let tools_res = tools_builder.send().await.map_err(|e| e.to_string())?;
+        let tools_body: Value = tools_res.json().await.map_err(|e| e.to_string())?;
+        let tool_count = tools_body["result"]["tools"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let protocol_version = init_body["result"]["protocolVersion"]
+            .as_str()
+            .unwrap_or(PROTOCOL_VERSION)
+            .to_owned();
+        let latency_ms = started.elapsed().as_millis().max(1) as u64;
+
+        Ok(McpSelfTestResult {
+            ok: true,
+            status_code,
+            latency_ms,
+            endpoint_url,
+            protocol_version,
+            tool_count,
+            detail: format!("Handshake OK ({tool_count} tools ready in {latency_ms} ms)."),
+        })
+    }
+
+    async fn serve(self: Arc<Self>, listener: TcpListener, port: u16, generation: u64) {
+        let slots = Arc::new(Semaphore::new(64));
+        while let Ok((stream, remote)) = listener.accept().await {
+            if !remote.ip().is_loopback() {
+                continue;
+            }
+            {
+                let runtime = self.runtime.lock().await;
+                if runtime
+                    .running
+                    .as_ref()
+                    .is_none_or(|running| running.generation != generation)
+                {
+                    break;
+                }
+            }
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            let mcp = self.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _ = mcp.handle_connection(stream, port).await;
+            });
+        }
+    }
+
+    async fn handle_connection(self: Arc<Self>, mut stream: TcpStream, port: u16) -> Result<(), String> {
+        let req = match timeout(IO_TIMEOUT, read_http_request(&mut stream)).await {
+            Ok(Ok(Some(req))) => req,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(error)) => {
+                let _ = write_http_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &[],
+                    &json!({"error": error}),
+                )
+                .await;
+                return Ok(());
+            }
+            Err(_) => {
+                let _ = write_http_json(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    &[],
+                    &json!({"error": "Request timed out"}),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+        if let Some(host) = req.headers.get("host")
+            && !is_loopback_host(host)
+        {
+            return write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                &[],
+                &json!({"error": "Non-localhost Host header rejected."}),
+            )
+            .await;
+        }
+
+        if let Some(origin) = req.headers.get("origin")
+            && !is_allowed_origin(origin)
+        {
+            return write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                &[],
+                &json!({"error": "Cross-origin browser requests are blocked."}),
+            )
+            .await;
+        }
+
+        if req.method == "OPTIONS" {
+            let headers = [
+                ("Access-Control-Allow-Origin", "http://localhost"),
+                ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+                (
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, Accept, Mcp-Session-Id",
+                ),
+            ];
+            return write_empty(&mut stream, 204, "No Content", &headers).await;
+        }
+
+        let (path, query) = parse_query_params(&req.target);
+        let config = { self.runtime.lock().await.config.clone() };
+
+        if req.method == "GET" && path == "/health" {
+            return write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                &[],
+                &json!({
+                    "ok": true,
+                    "service": "postdove-mcp",
+                    "protocol": PROTOCOL_VERSION,
+                    "port": port,
+                    "requireAuth": config.require_auth,
+                    "allowWrite": config.allow_write
+                }),
+            )
+            .await;
+        }
+
+        if config.require_auth {
+            let auth_ok = req
+                .headers
+                .get("authorization")
+                .and_then(|value| {
+                    let mut parts = value.splitn(2, ' ');
+                    let scheme = parts.next()?;
+                    let secret = parts.next()?;
+                    if scheme.eq_ignore_ascii_case("bearer") {
+                        Some(token_matches(&config.token, secret.trim()))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false);
+
+            if !auth_ok {
+                return write_http_json(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &[("WWW-Authenticate", r#"Bearer realm="postdove-mcp""#)],
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32001,
+                            "message": "Unauthorized: missing or invalid Bearer token."
+                        }
+                    }),
+                )
+                .await;
+            }
+        }
+
+        match (req.method.as_str(), path) {
+            ("POST", "/mcp") => self.handle_post_mcp(&mut stream, &req).await,
+            ("GET", "/mcp") => {
+                let accepts_sse = req
+                    .headers
+                    .get("accept")
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+                if !accepts_sse {
+                    return write_http_json(
+                        &mut stream,
+                        405,
+                        "Method Not Allowed",
+                        &[("Allow", "POST, DELETE, GET (Accept: text/event-stream)")],
+                        &json!({"error": "Use POST /mcp or GET with Accept: text/event-stream"}),
+                    )
+                    .await;
+                }
+                self.handle_sse_stream(stream, None).await
+            }
+            ("DELETE", "/mcp") => {
+                if let Some(sid) = req.headers.get("mcp-session-id") {
+                    self.sessions.lock().await.remove(sid.trim());
+                }
+                write_empty(&mut stream, 204, "No Content", &[]).await
+            }
+            ("GET", "/sse") => {
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                let sid = generate_id("sse", seq);
+                self.handle_sse_stream(stream, Some(sid)).await
+            }
+            ("POST", "/message") => {
+                let Some(sid) = query.get("sessionId").map(String::as_str) else {
+                    return write_http_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &[],
+                        &json!({"error": "Missing sessionId query parameter"}),
+                    )
+                    .await;
+                };
+                let body_str = String::from_utf8_lossy(&req.body);
+                let (reply, _) = self.handle_rpc_payload(&body_str, "sse", Some(sid)).await;
+                let tx_opt = {
+                    self.sessions
+                        .lock()
+                        .await
+                        .get(sid)
+                        .and_then(|s| s.tx.clone())
+                };
+                let Some(tx) = tx_opt else {
+                    return write_http_json(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        &[],
+                        &json!({"error": "Unknown or closed SSE sessionId"}),
+                    )
+                    .await;
+                };
+                if let Some(reply_val) = reply {
+                    let frame = format!("event: message\ndata: {}\n\n", reply_val);
+                    let _ = tx.send(frame);
+                }
+                write_http_json(&mut stream, 202, "Accepted", &[], &json!({"ok": true})).await
+            }
+            _ => {
+                write_http_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &[],
+                    &json!({"error": format!("Route {} {} not found", req.method, path)}),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn handle_post_mcp(
+        &self,
+        stream: &mut TcpStream,
+        req: &HttpRequest,
+    ) -> Result<(), String> {
+        let body_str = String::from_utf8_lossy(&req.body);
+        let session_header = req.headers.get("mcp-session-id").map(|s| s.trim());
+        let (reply, new_session_id) = self
+            .handle_rpc_payload(&body_str, "http", session_header)
+            .await;
+
+        let mut extra_headers: Vec<(&str, String)> = Vec::new();
+        if let Some(sid) = new_session_id {
+            extra_headers.push(("Mcp-Session-Id", sid));
+        } else if let Some(sid) = session_header {
+            extra_headers.push(("Mcp-Session-Id", sid.to_owned()));
+        }
+        let borrowed: Vec<(&str, &str)> = extra_headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+
+        match reply {
+            Some(value) => write_http_json(stream, 200, "OK", &borrowed, &value).await,
+            None => write_empty(stream, 202, "Accepted", &borrowed).await,
+        }
+    }
+
+    async fn handle_sse_stream(
+        &self,
+        mut stream: TcpStream,
+        legacy_session_id: Option<String>,
+    ) -> Result<(), String> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let sid = legacy_session_id.clone().unwrap_or_else(|| {
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            generate_id("stream", seq)
+        });
+        {
+            let mut sessions = self.sessions.lock().await;
+            sessions.insert(
+                sid.clone(),
+                SessionState {
+                    tx: Some(tx),
+                    initialized: false,
+                },
+            );
+        }
+
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\nMcp-Session-Id: {sid}\r\n\r\n"
+        );
+        if stream.write_all(head.as_bytes()).await.is_err() {
+            self.sessions.lock().await.remove(&sid);
+            return Ok(());
+        }
+
+        if legacy_session_id.is_some() {
+            let endpoint_event = format!("event: endpoint\ndata: /message?sessionId={sid}\n\n");
+            if stream.write_all(endpoint_event.as_bytes()).await.is_err() {
+                self.sessions.lock().await.remove(&sid);
+                return Ok(());
+            }
+        }
+        let _ = stream.flush().await;
+
+        let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    let Some(frame) = msg else { break; };
+                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = stream.flush().await;
+                }
+                _ = keepalive.tick() => {
+                    if stream.write_all(b": keepalive\n\n").await.is_err() {
+                        break;
+                    }
+                    let _ = stream.flush().await;
+                }
+            }
+        }
+
+        self.sessions.lock().await.remove(&sid);
+        Ok(())
+    }
+
+    async fn handle_rpc_payload(
+        &self,
+        raw: &str,
+        transport: &str,
+        session_id: Option<&str>,
+    ) -> (Option<Value>, Option<String>) {
+        let parsed: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(_) => {
+                return (Some(rpc_error(Value::Null, -32700, "Parse error")), None);
+            }
+        };
+
+        if let Some(batch) = parsed.as_array() {
+            if batch.is_empty() {
+                return (
+                    Some(rpc_error(Value::Null, -32600, "Invalid empty batch")),
+                    None,
+                );
+            }
+            let mut replies = Vec::new();
+            let mut created_session = None;
+            for item in batch {
+                let (reply, sid) = self.handle_rpc_single(item, transport, session_id).await;
+                if created_session.is_none() {
+                    created_session = sid;
+                }
+                if let Some(r) = reply {
+                    replies.push(r);
+                }
+            }
+            if replies.is_empty() {
+                return (None, created_session);
+            }
+            return (Some(Value::Array(replies)), created_session);
+        }
+
+        self.handle_rpc_single(&parsed, transport, session_id).await
+    }
+
+    async fn handle_rpc_single(
+        &self,
+        message: &Value,
+        transport: &str,
+        session_id: Option<&str>,
+    ) -> (Option<Value>, Option<String>) {
+        let id = message
+            .get("id")
+            .filter(|id| id.is_string() || id.is_i64() || id.is_u64() || id.is_null())
+            .cloned();
+        let method = message.get("method").and_then(Value::as_str);
+        if message["jsonrpc"] != "2.0" || method.is_none() {
+            return (
+                Some(rpc_error(
+                    id.unwrap_or(Value::Null),
+                    -32600,
+                    "Invalid JSON-RPC 2.0 request",
+                )),
+                None,
+            );
+        }
+        let method = method.unwrap();
+        let Some(id) = id.filter(|v| !v.is_null()) else {
+            if method == "notifications/initialized"
+                && let Some(sid) = session_id
+                && let Some(session) = self.sessions.lock().await.get_mut(sid)
+            {
+                session.initialized = true;
+            }
+            return (None, None);
+        };
+
+        let started = Instant::now();
+        let params = message.get("params").unwrap_or(&Value::Null);
+        let mut created_session = None;
+
+        let result: Result<Value, (i32, String)> = match method {
+            "initialize" => {
+                let sid = session_id.map(ToOwned::to_owned).unwrap_or_else(|| {
+                    let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                    generate_id("mcp", seq)
+                });
+                {
+                    let mut sessions = self.sessions.lock().await;
+                    sessions
+                        .entry(sid.clone())
+                        .and_modify(|s| s.initialized = true)
+                        .or_insert(SessionState {
+                            tx: None,
+                            initialized: true,
+                        });
+                }
+                created_session = Some(sid);
+                Ok(json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": { "listChanged": true },
+                        "resources": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "postdove-desktop",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "Connected to PostDove Desktop. Use list_collections, list_requests, list_environments, send_saved_request, or send_http_request."
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => {
+                let disabled = {
+                    let rt = self.runtime.lock().await;
+                    effective_disabled_tools(&rt.config)
+                };
+                Ok(json!({ "tools": tool_definitions(&disabled) }))
+            }
+            "tools/call" => {
+                let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                    return (
+                        Some(rpc_error(id, -32602, "Missing tool name")),
+                        created_session,
+                    );
+                };
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let res = self.call_tool(tool_name, args).await;
+                let ok = res["isError"].as_bool() != Some(true);
+                let elapsed = started.elapsed().as_millis() as u64;
+                let detail = res["content"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c["text"].as_str())
+                    .map(|t| {
+                        let preview = t.chars().take(120).collect::<String>();
+                        if t.chars().count() > 120 {
+                            format!("{preview}...")
+                        } else {
+                            preview
+                        }
+                    })
+                    .unwrap_or_else(|| "OK".into());
+                self.record_log(
+                    transport,
+                    "tools/call",
+                    Some(tool_name.to_owned()),
+                    ok,
+                    elapsed,
+                    detail,
+                )
+                .await;
+                return (
+                    Some(json!({ "jsonrpc": "2.0", "id": id, "result": res })),
+                    created_session,
+                );
+            }
+            "resources/list" => Ok(json!({
+                "resources": [
+                    {
+                        "uri": "postdove://workspace/summary",
+                        "name": "PostDove Workspace Summary",
+                        "description": "Collections, request count, and active environment in PostDove.",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "postdove://environments",
+                        "name": "PostDove Environments",
+                        "description": "Configured environments and variables (with secrets masked when enabled).",
+                        "mimeType": "application/json"
+                    }
+                ]
+            })),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                self.read_resource(uri).await
+            }
+            _ => Err((-32601, format!("Method not found: {method}"))),
+        };
+
+        let elapsed = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(val) => {
+                if method == "initialize" {
+                    self.record_log(
+                        transport,
+                        method,
+                        None,
+                        true,
+                        elapsed,
+                        "Client initialized MCP session.".into(),
+                    )
+                    .await;
+                }
+                (
+                    Some(json!({ "jsonrpc": "2.0", "id": id, "result": val })),
+                    created_session,
+                )
+            }
+            Err((code, msg)) => {
+                self.record_log(transport, method, None, false, elapsed, msg.clone())
+                    .await;
+                (Some(rpc_error(id, code, &msg)), created_session)
+            }
+        }
+    }
+
+    async fn read_resource(&self, uri: &str) -> Result<Value, (i32, String)> {
+        let mask_secrets = self.runtime.lock().await.config.mask_secrets;
+        let workspace = self
+            .workspace
+            .read()
+            .map_err(|_| (-32603, "Workspace lock poisoned".to_owned()))?
+            .clone();
+
+        match uri {
+            "postdove://workspace/summary" => {
+                let text = serde_json::to_string_pretty(&json!({
+                    "activeEnvId": workspace.active_env_id,
+                    "activeRequestId": workspace.active_request_id,
+                    "folderCount": workspace.folders.len(),
+                    "requestCount": workspace.requests.len(),
+                    "environmentCount": workspace.environments.len(),
+                    "folders": workspace.folders.iter().map(|f| json!({
+                        "id": f["id"],
+                        "name": f["name"],
+                        "parentId": f["desktopParent"]
+                    })).collect::<Vec<_>>()
+                }))
+                .unwrap_or_default();
+                Ok(json!({
+                    "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+                }))
+            }
+            "postdove://environments" => {
+                let envs = build_environment_list(&workspace, true, mask_secrets);
+                let text = serde_json::to_string_pretty(&envs).unwrap_or_default();
+                Ok(json!({
+                    "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+                }))
+            }
+            _ => Err((-32602, format!("Unknown resource URI: {uri}"))),
+        }
+    }
+
+    async fn call_tool(&self, name: &str, args: Value) -> Value {
+        let (enabled, mask_secrets) = {
+            let rt = self.runtime.lock().await;
+            (is_tool_enabled(&rt.config, name), rt.config.mask_secrets)
+        };
+        let all_defs = tool_definitions(&[]);
+        let known_tool = all_defs.iter().any(|t| t["name"].as_str() == Some(name));
+        if !known_tool {
+            return tool_error(format!("Unknown tool: {name}"));
+        }
+        if !enabled {
+            return tool_error(format!(
+                "Tool '{name}' is disabled in PostDove MCP settings."
+            ));
+        }
+
+        match name {
+            "list_collections" => {
+                let parent_filter = args.get("parentId").and_then(Value::as_str);
+                let workspace = match self.workspace.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => return tool_error("Workspace unavailable".into()),
+                };
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for req in &workspace.requests {
+                    if let Some(fid) = req["folderId"].as_str() {
+                        *counts.entry(fid.to_owned()).or_insert(0) += 1;
+                    }
+                }
+                let collections: Vec<Value> = workspace
+                    .folders
+                    .iter()
+                    .filter(|folder| match parent_filter {
+                        Some(pid) => folder["desktopParent"].as_str() == Some(pid),
+                        None => true,
+                    })
+                    .map(|folder| {
+                        let id = folder["id"].as_str().unwrap_or("");
+                        json!({
+                            "id": folder["id"],
+                            "name": folder["name"],
+                            "description": folder["description"],
+                            "parentId": folder["desktopParent"],
+                            "requestCount": counts.get(id).copied().unwrap_or(0)
+                        })
+                    })
+                    .collect();
+                tool_ok(json!({
+                    "activeEnvId": workspace.active_env_id,
+                    "activeRequestId": workspace.active_request_id,
+                    "collections": collections
+                }))
+            }
+            "list_requests" => {
+                let folder_filter = args.get("folderId").and_then(Value::as_str);
+                let method_filter = args
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_uppercase);
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                let workspace = match self.workspace.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => return tool_error("Workspace unavailable".into()),
+                };
+                let items: Vec<Value> = workspace
+                    .requests
+                    .iter()
+                    .filter(|req| {
+                        if let Some(fid) = folder_filter
+                            && req["folderId"].as_str() != Some(fid)
+                        {
+                            return false;
+                        }
+                        if let Some(ref method) = method_filter
+                            && req["method"].as_str().map(str::to_ascii_uppercase).as_deref()
+                                != Some(method.as_str())
+                        {
+                            return false;
+                        }
+                        if let Some(ref q) = query
+                            && !q.is_empty()
+                        {
+                            let hay_name = req["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                            let hay_url = req["url"].as_str().unwrap_or("").to_ascii_lowercase();
+                            if !hay_name.contains(q) && !hay_url.contains(q) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .map(|req| {
+                        json!({
+                            "id": req["id"],
+                            "name": req["name"],
+                            "method": req["method"],
+                            "url": req["url"],
+                            "folderId": req["folderId"],
+                            "bodyMode": req["bodyMode"]
+                        })
+                    })
+                    .collect();
+                tool_ok(json!({
+                    "count": items.len(),
+                    "requests": items
+                }))
+            }
+            "get_request" => {
+                let Some(req_id) = args.get("requestId").and_then(Value::as_str) else {
+                    return tool_error("Missing required argument: requestId".into());
+                };
+                let workspace = match self.workspace.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => return tool_error("Workspace unavailable".into()),
+                };
+                let Some(req) = workspace
+                    .requests
+                    .iter()
+                    .find(|r| r["id"].as_str() == Some(req_id))
+                else {
+                    return tool_error(format!("Request '{req_id}' not found."));
+                };
+                tool_ok(sanitize_request_for_mcp(req, mask_secrets))
+            }
+            "list_environments" => {
+                let include_values = args
+                    .get("includeValues")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let workspace = match self.workspace.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => return tool_error("Workspace unavailable".into()),
+                };
+                tool_ok(json!({
+                    "activeEnvId": workspace.active_env_id,
+                    "environments": build_environment_list(&workspace, include_values, mask_secrets)
+                }))
+            }
+            "send_saved_request" => self.tool_send_saved_request(args).await,
+            "send_http_request" => self.tool_send_http_request(args).await,
+            "create_request" => self.tool_create_request(args),
+            "update_request" => self.tool_update_request(args),
+            "set_environment_variable" => self.tool_set_environment_variable(args),
+            _ => tool_error(format!("Unknown tool: {name}")),
+        }
+    }
+
+    async fn tool_send_http_request(&self, args: Value) -> Value {
+        let Some(url) = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            return tool_error("Missing required argument: url".into());
+        };
+        let method = args
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+        let body = args
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let bearer = args
+            .get("bearer")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        let mut headers = BTreeMap::new();
+        if let Some(obj) = args.get("headers").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(vs) = v.as_str() {
+                    headers.insert(k.clone(), vs.to_owned());
+                }
+            }
+        } else if let Some(raw_headers) = args.get("headers").and_then(Value::as_str) {
+            for line in raw_headers.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_owned(), v.trim().to_owned());
+                }
+            }
+        }
+        if !bearer.is_empty() && !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+            headers.insert("Authorization".into(), format!("Bearer {bearer}"));
+        }
+
+        let studio_req = StudioRequest {
+            method: method.clone(),
+            url: url.to_owned(),
+            headers,
+            body,
+            multipart: None,
+            binary_file: None,
+        };
+        match self.sandbox.execute(studio_req).await {
+            Ok(resp) => {
+                self.emit_history_event("MCP Ad-hoc", None, &method, url, &resp);
+                format_studio_response(&resp)
+            }
+            Err(error) => tool_error(error),
+        }
+    }
+
+    async fn tool_send_saved_request(&self, args: Value) -> Value {
+        let Some(req_id) = args.get("requestId").and_then(Value::as_str) else {
+            return tool_error("Missing required argument: requestId".into());
+        };
+        let env_override = args.get("environmentId").and_then(Value::as_str);
+        let overrides = args.get("overrides");
+
+        let workspace = match self.workspace.read() {
+            Ok(g) => g.clone(),
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(saved) = workspace
+            .requests
+            .iter()
+            .find(|r| r["id"].as_str() == Some(req_id))
+            .cloned()
+        else {
+            return tool_error(format!("Request '{req_id}' not found in current workspace."));
+        };
+
+        let vars = effective_vars_for_request(&workspace, &saved, env_override);
+        let method = overrides
+            .and_then(|o| o.get("method"))
+            .and_then(Value::as_str)
+            .or_else(|| saved["method"].as_str())
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+
+        let raw_url = overrides
+            .and_then(|o| o.get("url"))
+            .and_then(Value::as_str)
+            .or_else(|| saved["url"].as_str())
+            .unwrap_or("")
+            .trim();
+        let interpolated_url = interpolate(raw_url, &vars);
+        if interpolated_url.is_empty() {
+            return tool_error(format!("Saved request '{req_id}' has an empty URL."));
+        }
+
+        let mut query_pairs: Vec<(String, String)> = Vec::new();
+        if let Some(params) = saved["params"].as_array() {
+            for p in params {
+                if p["enabled"].as_bool() == Some(true)
+                    && let Some(key) = p["key"].as_str().map(str::trim).filter(|k| !k.is_empty())
+                {
+                    let k = interpolate(key, &vars);
+                    let v = interpolate(p["value"].as_str().unwrap_or(""), &vars);
+                    query_pairs.push((k, v));
+                }
+            }
+        }
+        if let Some(extra_q) = overrides
+            .and_then(|o| o.get("queryParams"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in extra_q {
+                if let Some(vs) = v.as_str() {
+                    query_pairs.push((k.clone(), interpolate(vs, &vars)));
+                }
+            }
+        }
+
+        let mut headers = BTreeMap::new();
+        if let Some(saved_headers) = saved["headers"].as_array() {
+            for h in saved_headers {
+                if h["enabled"].as_bool() == Some(true)
+                    && let Some(key) = h["key"].as_str().map(str::trim).filter(|k| !k.is_empty())
+                {
+                    headers.insert(
+                        interpolate(key, &vars),
+                        interpolate(h["value"].as_str().unwrap_or(""), &vars),
+                    );
+                }
+            }
+        }
+
+        if let Some(auth) = saved.get("auth") {
+            match auth["type"].as_str().unwrap_or("none") {
+                "bearer" => {
+                    let token = interpolate(auth["bearerToken"].as_str().unwrap_or("").trim(), &vars);
+                    if !token.is_empty() {
+                        headers.insert("Authorization".into(), format!("Bearer {token}"));
+                    }
+                }
+                "apikey" => {
+                    let key_name = interpolate(auth["apiKeyName"].as_str().unwrap_or("").trim(), &vars);
+                    let key_val = interpolate(auth["apiKeyValue"].as_str().unwrap_or(""), &vars);
+                    if !key_name.is_empty() {
+                        if auth["apiKeyIn"].as_str() == Some("query") {
+                            query_pairs.push((key_name, key_val));
+                        } else {
+                            headers.insert(key_name, key_val);
+                        }
+                    }
+                }
+                "basic" => {
+                    let user = interpolate(auth["basicUsername"].as_str().unwrap_or(""), &vars);
+                    let pass = interpolate(auth["basicPassword"].as_str().unwrap_or(""), &vars);
+                    if !user.is_empty() || !pass.is_empty() {
+                        let encoded = STANDARD.encode(format!("{user}:{pass}").as_bytes());
+                        headers.insert("Authorization".into(), format!("Basic {encoded}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(extra_h) = overrides
+            .and_then(|o| o.get("headers"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in extra_h {
+                if let Some(vs) = v.as_str() {
+                    headers.insert(k.clone(), interpolate(vs, &vars));
+                }
+            }
+        }
+
+        let base_no_query = interpolated_url
+            .split('?')
+            .next()
+            .unwrap_or(&interpolated_url);
+        let final_url = if query_pairs.is_empty() {
+            interpolated_url.clone()
+        } else {
+            let qs = query_pairs
+                .iter()
+                .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+            format!("{base_no_query}?{qs}")
+        };
+
+        let body_mode = saved["bodyMode"].as_str().unwrap_or("none");
+        let mut body = String::new();
+        let mut multipart = None;
+        let mut binary_file = None;
+
+        if let Some(body_override) = overrides.and_then(|o| o.get("body")).and_then(Value::as_str) {
+            body = interpolate(body_override, &vars);
+        } else {
+            match body_mode {
+                "json" | "xml" | "raw" => {
+                    body = interpolate(saved["bodyContent"].as_str().unwrap_or(""), &vars);
+                    if !headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
+                        let ct = match body_mode {
+                            "json" => "application/json",
+                            "xml" => "application/xml",
+                            _ => "text/plain",
+                        };
+                        headers.insert("Content-Type".into(), ct.into());
+                    }
+                }
+                "form" => {
+                    if let Some(rows) = saved["formBody"].as_array() {
+                        body = rows
+                            .iter()
+                            .filter(|r| {
+                                r["enabled"].as_bool() == Some(true)
+                                    && !r["key"].as_str().unwrap_or("").trim().is_empty()
+                            })
+                            .map(|r| {
+                                let k = interpolate(r["key"].as_str().unwrap_or("").trim(), &vars);
+                                let v = interpolate(r["value"].as_str().unwrap_or(""), &vars);
+                                format!("{}={}", percent_encode(&k), percent_encode(&v))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("&");
+                    }
+                    if !headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
+                        headers.insert(
+                            "Content-Type".into(),
+                            "application/x-www-form-urlencoded".into(),
+                        );
+                    }
+                }
+                "multipart" => {
+                    if let Some(rows) = saved["multipartBody"].as_array() {
+                        multipart = Some(
+                            rows.iter()
+                                .filter(|r| {
+                                    r["enabled"].as_bool() == Some(true)
+                                        && !r["key"].as_str().unwrap_or("").trim().is_empty()
+                                })
+                                .map(|r| MultipartField {
+                                    key: interpolate(r["key"].as_str().unwrap_or("").trim(), &vars),
+                                    field_type: r["type"].as_str().unwrap_or("text").to_owned(),
+                                    value: interpolate(r["value"].as_str().unwrap_or(""), &vars),
+                                    content_type: r["contentType"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                "binary" => {
+                    if let Some(path) = saved["binaryFilePath"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                    {
+                        binary_file = Some(interpolate(path, &vars));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let req_name = saved["name"].as_str().unwrap_or("Saved Request").to_owned();
+        let studio_req = StudioRequest {
+            method: method.clone(),
+            url: final_url.clone(),
+            headers,
+            body,
+            multipart,
+            binary_file,
+        };
+        match self.sandbox.execute(studio_req).await {
+            Ok(resp) => {
+                self.emit_history_event(&req_name, Some(req_id), &method, &final_url, &resp);
+                format_studio_response(&resp)
+            }
+            Err(error) => tool_error(error),
+        }
+    }
+
+    fn emit_history_event(
+        &self,
+        request_name: &str,
+        request_id: Option<&str>,
+        method: &str,
+        resolved_url: &str,
+        resp: &StudioResponse,
+    ) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let (body_preview, _) = truncate_text(&resp.body, 128 * 1024);
+        let payload = json!({
+            "id": generate_id("hist", seq),
+            "requestId": request_id.unwrap_or("mcp"),
+            "requestName": format!("[MCP] {request_name}"),
+            "method": method,
+            "resolvedUrl": resolved_url,
+            "timestamp": now_ms(),
+            "response": {
+                "status": resp.status,
+                "statusText": resp.status_text,
+                "headers": resp.headers,
+                "cookies": [],
+                "rawCookies": resp.cookies,
+                "body": body_preview,
+                "sizeBytes": resp.size_bytes,
+                "durationMs": resp.duration_ms,
+                "finalUrl": resp.final_url,
+                "timestamp": now_ms().to_string(),
+                "assertionResults": []
+            }
+        });
+        self.emit_event("mcp://history-recorded", payload);
+    }
+
+    fn tool_create_request(&self, args: Value) -> Value {
+        let Some(name) = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            return tool_error("Missing required argument: name".into());
+        };
+        let Some(url) = args.get("url").and_then(Value::as_str) else {
+            return tool_error("Missing required argument: url".into());
+        };
+        let method = args
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+        let workspace = match self.workspace.read() {
+            Ok(g) => g.clone(),
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let folder_id = args
+            .get("folderId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                workspace
+                    .folders
+                    .first()
+                    .and_then(|f| f["id"].as_str().map(ToOwned::to_owned))
+            })
+            .unwrap_or_default();
+        if folder_id.is_empty() {
+            return tool_error("No folder exists in workspace to hold the new request.".into());
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let new_id = generate_id("req", seq);
+        let headers = args
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .enumerate()
+                    .map(|(i, (k, v))| {
+                        json!({
+                            "id": format!("hdr_{seq}_{i}"),
+                            "key": k,
+                            "value": v.as_str().unwrap_or(""),
+                            "description": "",
+                            "enabled": true
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let body_content = args.get("body").and_then(Value::as_str).unwrap_or("");
+        let body_mode = args
+            .get("bodyMode")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| if body_content.is_empty() { "none" } else { "json" });
+        let req_obj = json!({
+            "id": new_id,
+            "folderId": folder_id,
+            "name": name,
+            "method": method,
+            "url": url,
+            "params": [],
+            "headers": headers,
+            "auth": {
+                "type": "none",
+                "bearerToken": "",
+                "apiKeyName": "",
+                "apiKeyValue": "",
+                "apiKeyIn": "header",
+                "basicUsername": "",
+                "basicPassword": ""
+            },
+            "bodyMode": body_mode,
+            "bodyContent": body_content,
+            "formBody": [],
+            "assertions": [],
+            "updatedAt": now_ms().to_string()
+        });
+        if let Ok(mut guard) = self.workspace.write() {
+            guard.requests.push(req_obj.clone());
+        }
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "create_request", "request": req_obj }),
+        );
+        tool_ok(json!({ "created": true, "request": req_obj }))
+    }
+
+    fn tool_update_request(&self, args: Value) -> Value {
+        let Some(req_id) = args.get("requestId").and_then(Value::as_str) else {
+            return tool_error("Missing required argument: requestId".into());
+        };
+        let mut updated_obj = None;
+        if let Ok(mut guard) = self.workspace.write()
+            && let Some(existing) = guard
+                .requests
+                .iter_mut()
+                .find(|r| r["id"].as_str() == Some(req_id))
+            && let Some(obj) = existing.as_object_mut()
+        {
+            if let Some(name) = args.get("name").and_then(Value::as_str) {
+                obj.insert("name".into(), Value::String(name.to_owned()));
+            }
+            if let Some(method) = args.get("method").and_then(Value::as_str) {
+                obj.insert(
+                    "method".into(),
+                    Value::String(method.trim().to_ascii_uppercase()),
+                );
+            }
+            if let Some(url) = args.get("url").and_then(Value::as_str) {
+                obj.insert("url".into(), Value::String(url.to_owned()));
+            }
+            if let Some(body_mode) = args.get("bodyMode").and_then(Value::as_str) {
+                obj.insert("bodyMode".into(), Value::String(body_mode.to_owned()));
+            }
+            if let Some(body) = args.get("body").and_then(Value::as_str) {
+                obj.insert("bodyContent".into(), Value::String(body.to_owned()));
+            }
+            if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                let arr = hdrs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, v))| {
+                        json!({
+                            "id": format!("hdr_{seq}_{i}"),
+                            "key": k,
+                            "value": v.as_str().unwrap_or(""),
+                            "description": "",
+                            "enabled": true
+                        })
+                    })
+                    .collect();
+                obj.insert("headers".into(), Value::Array(arr));
+            }
+            updated_obj = Some(Value::Object(obj.clone()));
+        }
+        let Some(updated) = updated_obj else {
+            return tool_error(format!("Request '{req_id}' not found."));
+        };
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "update_request", "request": updated }),
+        );
+        tool_ok(json!({ "updated": true, "request": updated }))
+    }
+
+    fn tool_set_environment_variable(&self, args: Value) -> Value {
+        let Some(key) = args
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return tool_error("Missing required argument: key".into());
+        };
+        let Some(value) = args.get("value").and_then(Value::as_str) else {
+            return tool_error("Missing required argument: value".into());
+        };
+        let target_env_id = args.get("environmentId").and_then(Value::as_str);
+        let is_secret = args.get("isSecret").and_then(Value::as_bool).unwrap_or(false);
+
+        let mut env_id_used = String::new();
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let updated = if let Ok(mut guard) = self.workspace.write() {
+            let desired = target_env_id
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&guard.active_env_id)
+                .to_owned();
+            if let Some(env) = guard
+                .environments
+                .iter_mut()
+                .find(|e| e["id"].as_str() == Some(desired.as_str()))
+            {
+                env_id_used = env["id"].as_str().unwrap_or("").to_owned();
+                if let Some(vars) = env.get_mut("variables").and_then(Value::as_array_mut) {
+                    if let Some(found) = vars
+                        .iter_mut()
+                        .find(|v| v["key"].as_str().map(str::trim) == Some(key))
+                    {
+                        if let Some(obj) = found.as_object_mut() {
+                            obj.insert("currentValue".into(), Value::String(value.to_owned()));
+                            obj.insert("enabled".into(), Value::Bool(true));
+                        }
+                    } else {
+                        vars.push(json!({
+                            "id": format!("var_{seq}"),
+                            "key": key,
+                            "initialValue": "",
+                            "currentValue": value,
+                            "isSecret": is_secret,
+                            "enabled": true
+                        }));
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !updated {
+            return tool_error("Target environment not found.".into());
+        }
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "set_environment_variable",
+                "environmentId": env_id_used,
+                "key": key,
+                "value": value,
+                "isSecret": is_secret
+            }),
+        );
+        tool_ok(json!({
+            "updated": true,
+            "environmentId": env_id_used,
+            "key": key
+        }))
+    }
+}
+
+fn build_environment_list(
+    workspace: &WorkspaceSnapshot,
+    include_values: bool,
+    mask_secrets: bool,
+) -> Vec<Value> {
+    workspace
+        .environments
+        .iter()
+        .map(|env| {
+            let id = env["id"].as_str().unwrap_or("");
+            let vars = env["variables"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| {
+                            let is_secret = v["isSecret"].as_bool() == Some(true);
+                            let raw_val = v["currentValue"]
+                                .as_str()
+                                .or_else(|| v["initialValue"].as_str())
+                                .unwrap_or("");
+                            let value = if !include_values {
+                                Value::Null
+                            } else if mask_secrets && is_secret {
+                                Value::String(mask_secret_string(raw_val))
+                            } else {
+                                Value::String(raw_val.to_owned())
+                            };
+                            json!({
+                                "key": v["key"],
+                                "enabled": v["enabled"],
+                                "isSecret": is_secret,
+                                "value": value
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            json!({
+                "id": id,
+                "name": env["name"],
+                "description": env["description"],
+                "active": id == workspace.active_env_id,
+                "variables": vars
+            })
+        })
+        .collect()
+}
+
+fn format_studio_response(resp: &StudioResponse) -> Value {
+    let (body, truncated) = truncate_text(&resp.body, MAX_RESPONSE_BODY_BYTES);
+    let data = json!({
+        "status": resp.status,
+        "statusText": resp.status_text,
+        "durationMs": resp.duration_ms,
+        "finalUrl": resp.final_url,
+        "headers": resp.headers,
+        "sizeBytes": resp.size_bytes,
+        "truncated": truncated,
+        "body": body
+    });
+    tool_ok(data)
+}
+
+fn tool_ok(data: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string()) }],
+        "structuredContent": data,
+        "isError": false
+    })
+}
+
+fn tool_error(text: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": true
+    })
+}
+
+fn rpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "name": "list_collections",
+            "description": "List collections and folders in the running PostDove Desktop workspace.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "parentId": { "type": "string", "description": "Optional parent folder ID filter." }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "list_requests",
+            "description": "List or search saved HTTP requests inside PostDove.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "folderId": { "type": "string", "description": "Filter by folder/collection ID." },
+                    "method": { "type": "string", "description": "Filter by HTTP method (GET, POST, PUT, PATCH, DELETE)." },
+                    "query": { "type": "string", "description": "Case-insensitive substring match against request name or URL." }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "get_request",
+            "description": "Inspect full configuration (URL, headers, params, auth, body, scripts) of one saved request.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["requestId"],
+                "additionalProperties": false,
+                "properties": {
+                    "requestId": { "type": "string", "description": "Saved request ID from list_requests." }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "list_environments",
+            "description": "List PostDove environments and their variable keys/values (secret variables are masked when secret protection is enabled).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "includeValues": { "type": "boolean", "default": true }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "send_saved_request",
+            "description": "Execute a saved PostDove request using the active (or specified) environment and collection variables, recording the call in History.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["requestId"],
+                "additionalProperties": false,
+                "properties": {
+                    "requestId": { "type": "string", "description": "Saved request ID to execute." },
+                    "environmentId": { "type": "string", "description": "Optional environment ID or name overriding active environment." },
+                    "overrides": {
+                        "type": "object",
+                        "description": "Optional runtime overrides for method, url, headers, queryParams, or body.",
+                        "additionalProperties": false,
+                        "properties": {
+                            "method": { "type": "string" },
+                            "url": { "type": "string" },
+                            "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                            "queryParams": { "type": "object", "additionalProperties": { "type": "string" } },
+                            "body": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
+        }),
+        json!({
+            "name": "send_http_request",
+            "description": "Send one ad-hoc HTTP, HTTPS, or /api/sandbox request directly through PostDove.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "additionalProperties": false,
+                "properties": {
+                    "url": { "type": "string", "description": "Complete HTTP, HTTPS, or /api/sandbox/... URL." },
+                    "method": { "type": "string", "default": "GET" },
+                    "headers": {
+                        "description": "Either JSON object of header pairs or 'Name: value' lines.",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "object", "additionalProperties": { "type": "string" } }
+                        ]
+                    },
+                    "body": { "type": "string", "description": "Raw request body." },
+                    "bearer": { "type": "string", "description": "Optional Bearer token." }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
+        }),
+    ];
+
+    tools.extend([
+            json!({
+                "name": "create_request",
+                "description": "Create a new saved request in a PostDove collection/folder.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name", "url"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": { "type": "string" },
+                        "url": { "type": "string" },
+                        "method": { "type": "string", "default": "GET" },
+                        "folderId": { "type": "string" },
+                        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "bodyMode": { "type": "string", "enum": ["none", "json", "xml", "raw"] },
+                        "body": { "type": "string" }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "update_request",
+                "description": "Update an existing saved request in PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["requestId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "requestId": { "type": "string" },
+                        "name": { "type": "string" },
+                        "method": { "type": "string" },
+                        "url": { "type": "string" },
+                        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "bodyMode": { "type": "string", "enum": ["none", "json", "xml", "raw"] },
+                        "body": { "type": "string" }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "set_environment_variable",
+                "description": "Set or update a variable in the active or target environment.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["key", "value"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "key": { "type": "string" },
+                        "value": { "type": "string" },
+                        "environmentId": { "type": "string" },
+                        "isSecret": { "type": "boolean", "default": false }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+        ]);
+    tools
+        .into_iter()
+        .filter(|t| {
+            t["name"]
+                .as_str()
+                .is_none_or(|name| !disabled_tools.iter().any(|d| d == name))
+        })
+        .collect()
+}
+
+struct HttpRequest {
+    method: String,
+    target: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<HttpRequest>, String> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut temp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err("HTTP headers exceed maximum limit.".into());
+        }
+        let n = stream.read(&mut temp).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err("Unexpected EOF while reading HTTP headers.".into());
+        }
+        buf.extend_from_slice(&temp[..n]);
+    };
+
+    let head_text = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| "HTTP headers must be valid UTF-8.".to_owned())?;
+    let mut lines = head_text.split("\r\n");
+    let request_line = lines.next().ok_or("Missing HTTP request line.")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or("Missing HTTP method.")?
+        .to_ascii_uppercase();
+    let target = parts.next().ok_or("Missing HTTP target.")?.to_owned();
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+
+    if is_chunked {
+        while decode_chunked(&body)?.is_none() {
+            if body.len() >= MAX_BODY_BYTES {
+                return Err("Chunked request body exceeds maximum size.".into());
+            }
+            let n = stream.read(&mut temp).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("Unexpected EOF in chunked request body.".into());
+            }
+            body.extend_from_slice(&temp[..n]);
+        }
+        body = decode_chunked(&body)?.unwrap_or_default();
+    } else if let Some(len_str) = headers.get("content-length") {
+        let content_len: usize = len_str
+            .parse()
+            .map_err(|_| "Invalid Content-Length header.".to_owned())?;
+        if content_len > MAX_BODY_BYTES {
+            return Err("Request body exceeds 4 MiB limit.".into());
+        }
+        while body.len() < content_len {
+            let n = stream.read(&mut temp).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("Unexpected EOF before Content-Length satisfied.".into());
+            }
+            body.extend_from_slice(&temp[..n]);
+        }
+        body.truncate(content_len);
+    }
+
+    Ok(Some(HttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    }))
+}
+
+fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let Some(line_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + line_rel])
+            .map_err(|_| "Invalid chunk size encoding.")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_line, 16)
+            .map_err(|_| "Invalid hex chunk size.".to_owned())?;
+        pos += line_rel + 2;
+        if size == 0 {
+            if raw.len() < pos + 2 {
+                return Ok(None);
+            }
+            return Ok(Some(out));
+        }
+        if out.len() + size > MAX_BODY_BYTES {
+            return Err("Chunked payload exceeds 4 MiB limit.".into());
+        }
+        if raw.len() < pos + size + 2 {
+            return Ok(None);
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        if &raw[pos + size..pos + size + 2] != b"\r\n" {
+            return Err("Malformed chunk delimiter.".into());
+        }
+        pos += size + 2;
+    }
+}
+
+async fn write_http_json(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+    body: &Value,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        bytes.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.write_all(&bytes).await.map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())
+}
+
+async fn write_empty(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n"
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn mcp_status(mcp: State<'_, Arc<Mcp>>) -> Result<McpStatus, String> {
+    Ok(mcp.status().await)
+}
+
+#[tauri::command]
+pub async fn mcp_start(mcp: State<'_, Arc<Mcp>>) -> Result<McpStatus, String> {
+    mcp.start().await
+}
+
+#[tauri::command]
+pub async fn mcp_stop(mcp: State<'_, Arc<Mcp>>) -> Result<McpStatus, String> {
+    Ok(mcp.stop().await)
+}
+
+#[tauri::command]
+pub async fn mcp_update_config(
+    mcp: State<'_, Arc<Mcp>>,
+    patch: McpConfigPatch,
+) -> Result<McpStatus, String> {
+    mcp.update_config(patch).await
+}
+
+#[tauri::command]
+pub async fn mcp_regenerate_token(mcp: State<'_, Arc<Mcp>>) -> Result<McpStatus, String> {
+    mcp.regenerate_token().await
+}
+
+#[tauri::command]
+pub fn mcp_sync_workspace(
+    mcp: State<'_, Arc<Mcp>>,
+    snapshot: WorkspaceSnapshot,
+) -> Result<(), String> {
+    mcp.set_workspace(snapshot);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mcp_clear_logs(mcp: State<'_, Arc<Mcp>>) -> Result<McpStatus, String> {
+    Ok(mcp.clear_logs().await)
+}
+
+#[tauri::command]
+pub async fn mcp_self_test(mcp: State<'_, Arc<Mcp>>) -> Result<McpSelfTestResult, String> {
+    mcp.self_test().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[tokio::test]
+    async fn mcp_http_auth_tools_and_saved_request_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = Mcp::load(dir.path().to_path_buf(), Sandbox::default()).unwrap();
+
+        // Start a mock target API server to prove send_saved_request executes real HTTP requests.
+        let mock_target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = mock_target.local_addr().unwrap().port();
+        let target_thread = std::thread::spawn(move || {
+            let (mut sock, _) = mock_target.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(raw.starts_with("get /items?filter=ok http/1.1"));
+            assert!(raw.contains("authorization: bearer super_secret_val"));
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"count\": 42}",
+            )
+            .unwrap();
+        });
+
+        mcp.set_workspace(WorkspaceSnapshot {
+            folders: vec![json!({"id": "f1", "name": "Demo API", "description": "Test"})],
+            requests: vec![json!({
+                "id": "r1",
+                "folderId": "f1",
+                "name": "Get Items",
+                "method": "GET",
+                "url": "{{baseUrl}}/items",
+                "params": [{"id": "p1", "key": "filter", "value": "ok", "enabled": true}],
+                "headers": [],
+                "auth": {"type": "bearer", "bearerToken": "{{apiToken}}"},
+                "bodyMode": "none",
+                "bodyContent": ""
+            })],
+            environments: vec![json!({
+                "id": "env1",
+                "name": "Dev",
+                "variables": [
+                    {"id": "v1", "key": "baseUrl", "currentValue": format!("http://127.0.0.1:{target_port}"), "enabled": true, "isSecret": false},
+                    {"id": "v2", "key": "apiToken", "currentValue": "super_secret_val", "enabled": true, "isSecret": true}
+                ]
+            })],
+            active_env_id: "env1".into(),
+            active_request_id: Some("r1".into()),
+        });
+
+        let status = mcp.start_on_port(Some(0)).await.unwrap();
+        assert!(status.running);
+        let endpoint = status.endpoint_url.clone().unwrap();
+        let health = status.health_url.clone().unwrap();
+        let sse_url = status.sse_url.clone().unwrap();
+        let port = status.port.unwrap();
+        let token = status.token.clone();
+
+        let client = reqwest::Client::new();
+
+        // Health check succeeds without leaking workspace data.
+        let health_res: Value = client.get(&health).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health_res["ok"], true);
+        assert_eq!(health_res["port"], port);
+
+        // Unauthorized request returns 401.
+        let unauth = client
+            .post(&endpoint)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // Disallowed Origin returns 403.
+        let bad_origin = client
+            .post(&endpoint)
+            .header("Origin", "https://evil.example")
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status().as_u16(), 403);
+
+        // Self-test performs initialize + tools/list with auth.
+        let self_test = mcp.self_test().await.unwrap();
+        assert!(self_test.ok);
+        assert_eq!(self_test.tool_count, 6);
+
+        // list_environments masks secret variables by default.
+        let env_call = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "list_environments", "arguments": {}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            env_call["result"]["structuredContent"]["environments"][0]["variables"][1]["value"],
+            "********"
+        );
+
+        // send_saved_request resolves {{baseUrl}} and {{apiToken}} and hits mock server.
+        let exec_call = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "send_saved_request", "arguments": {"requestId": "r1"}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(exec_call["result"]["isError"], false, "exec_call={exec_call}");
+        assert_eq!(exec_call["result"]["structuredContent"]["status"], 200);
+        assert!(
+            exec_call["result"]["structuredContent"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("42")
+        );
+        target_thread.join().unwrap();
+
+        // create_request rejected when allow_write = false, then succeeds when enabled.
+        let deny_write = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_request",
+                    "arguments": {"name": "Created", "url": "https://example.com"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(deny_write["result"]["isError"], true);
+
+        mcp.update_config(McpConfigPatch {
+            port: None,
+            auto_start: None,
+            auto_fallback_port: None,
+            require_auth: None,
+            allow_write: Some(true),
+            mask_secrets: None,
+            disabled_tools: None,
+        })
+        .await
+        .unwrap();
+
+        let ok_write = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_request",
+                    "arguments": {"name": "Created", "url": "https://example.com", "folderId": "f1"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(ok_write["result"]["isError"], false);
+        assert_eq!(mcp.workspace.read().unwrap().requests.len(), 2);
+
+        // Per-tool toggle: disable send_http_request individually while keeping others active.
+        let toggled = mcp
+            .update_config(McpConfigPatch {
+                port: None,
+                auto_start: None,
+                auto_fallback_port: None,
+                require_auth: None,
+                allow_write: None,
+                mask_secrets: None,
+                disabled_tools: Some(vec!["send_http_request".into()]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(toggled.disabled_tools, vec!["send_http_request".to_string()]);
+        assert!(toggled.allow_write);
+
+        let after_toggle_test = mcp.self_test().await.unwrap();
+        assert_eq!(after_toggle_test.tool_count, 8);
+
+        let disabled_call = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "send_http_request",
+                    "arguments": {"url": "https://example.com"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(disabled_call["result"]["isError"], true);
+
+        // Legacy SSE handshake emits endpoint event and delivers JSON-RPC reply.
+        let mut sse_res = client
+            .get(&sse_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_res.status().as_u16(), 200);
+        let first_chunk = sse_res.chunk().await.unwrap().unwrap();
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        let msg_path = first_text
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let msg_res = client
+            .post(format!("http://127.0.0.1:{port}{msg_path}"))
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc": "2.0", "id": 99, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(msg_res.status().as_u16(), 202);
+        let second_chunk = sse_res.chunk().await.unwrap().unwrap();
+        let second_text = String::from_utf8_lossy(&second_chunk);
+        assert!(second_text.contains(r#""id":99"#));
+
+        drop(sse_res);
+        let stopped = mcp.stop().await;
+        assert!(!stopped.running);
+    }
+}

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod lan;
+mod mcp;
 mod drive;
 mod firebase;
 mod online;
@@ -252,11 +253,15 @@ async fn execute_studio(
 }
 
 fn main() {
+    let sandbox = Sandbox::default();
+    let mcp_sandbox = sandbox.clone();
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         load_legacy_migration, drive::drive_load_workspace, drive::drive_save_workspace, execute_studio, pick_file,
         send_request, import_collection, export_collection, collection_json,
         lan::lan_status, lan::lan_host_start, lan::lan_host_stop, lan::lan_revoke,
         lan::lan_invite_info, lan::lan_pair, lan::lan_read, lan::lan_forget,
+        mcp::mcp_status, mcp::mcp_start, mcp::mcp_stop, mcp::mcp_update_config,
+        mcp::mcp_regenerate_token, mcp::mcp_sync_workspace, mcp::mcp_clear_logs, mcp::mcp_self_test,
         drive::drive_pairings, drive::drive_outgoing_edits, drive::drive_share_enabled, drive::drive_disconnect_pairing, drive::drive_read, drive::drive_save_request,
         drive::drive_pick, drive::drive_picker_configured, drive::drive_import,
         drive::drive_open_in_browser, online::google_drive_connected, online::google_login,
@@ -266,15 +271,24 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .manage(Sandbox::default())
+        .manage(sandbox)
         .manage(firebase::Firebase::default())
         .manage(online::GoogleLogin::default())
         .manage(drive::DriveWrites::default())
         .manage(drive::CloudWorkspace::default())
-        .setup(|app| {
+        .setup(move |app| {
             let directory = app.path().app_data_dir()?.join("lan");
             let lan = lan::Lan::load(directory).map_err(std::io::Error::other)?;
             app.manage(lan);
+            let mcp_directory = app.path().app_data_dir()?.join("mcp");
+            let mcp_server = mcp::Mcp::load(mcp_directory, mcp_sandbox.clone())
+                .map_err(std::io::Error::other)?;
+            mcp_server.attach_app(app.handle().clone());
+            let mcp_boot = mcp_server.clone();
+            tauri::async_runtime::spawn(async move {
+                mcp_boot.maybe_auto_start().await;
+            });
+            app.manage(mcp_server);
             Ok(())
         })
         .invoke_handler(move |call| {

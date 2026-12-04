@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlignLeft, AlertCircle, CheckCircle2, Minimize2 } from 'lucide-react';
 import { extractTemplateVariables } from '../utils/httpUtils';
 import { VariableText, type VariableActions } from './VariableEditor';
+import { highlightCode } from './ScriptCodeEditor';
 
 interface JsonCodeEditorProps {
   value: string;
@@ -21,6 +22,7 @@ export function JsonCodeEditor({
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
+  const highlightRef = useRef<HTMLPreElement>(null);
   const scroll = useRef({ left: 0, top: 0 });
   const [editing, setEditing] = useState(false);
   const hasVariables = Boolean(variableActions) && extractTemplateVariables(value).length > 0;
@@ -31,6 +33,10 @@ export function JsonCodeEditor({
     if (!field) return;
     field.scrollLeft = scroll.current.left;
     field.scrollTop = scroll.current.top;
+    if (!showPreview && highlightRef.current) {
+      highlightRef.current.scrollLeft = scroll.current.left;
+      highlightRef.current.scrollTop = scroll.current.top;
+    }
   }, [showPreview]);
 
   const lines = useMemo(() => {
@@ -59,6 +65,10 @@ export function JsonCodeEditor({
     scroll.current = { left: field.scrollLeft, top: field.scrollTop };
     if (gutterRef.current) {
       gutterRef.current.scrollTop = field.scrollTop;
+    }
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = field.scrollTop;
+      highlightRef.current.scrollLeft = field.scrollLeft;
     }
   };
 
@@ -168,22 +178,41 @@ export function JsonCodeEditor({
             <VariableText value={value} actions={variableActions} onEditText={() => setEditing(true)} />
             {'\u200b'}
           </div>
-        ) : <textarea
-          ref={textareaRef}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onScroll={event => handleScroll(event.currentTarget)}
-          onFocus={() => setEditing(true)}
-          onBlur={() => setEditing(false)}
-          onKeyDown={handleKeyDown}
-          placeholder={placeholder}
-          spellCheck={false}
-          autoCapitalize="off"
-          autoComplete="off"
-          autoCorrect="off"
-          autoFocus={editing}
-          className="flex-1 w-full h-full resize-none bg-ui-canvas px-3 py-2.5 font-mono text-[13px] leading-[20px] text-ui-ink placeholder-ui-muted focus:outline-none overflow-auto whitespace-pre"
-        />}
+        ) : (
+          <div className="relative flex-1 min-w-0 h-full overflow-hidden">
+            {mode === 'json' && (
+              <pre
+                ref={highlightRef}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 m-0 px-3 py-2.5 font-mono text-[13px] leading-[20px] text-ui-ink whitespace-pre overflow-hidden"
+              >
+                {highlightCode(value, 'json')}
+                {'\n'}
+              </pre>
+            )}
+            <textarea
+              ref={textareaRef}
+              value={value}
+              onChange={(e) => onChange(e.target.value)}
+              onScroll={event => handleScroll(event.currentTarget)}
+              onFocus={() => setEditing(true)}
+              onBlur={() => setEditing(false)}
+              onKeyDown={handleKeyDown}
+              placeholder={placeholder}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              autoCorrect="off"
+              autoFocus={editing}
+              style={mode === 'json' ? { WebkitTextFillColor: 'transparent' } : undefined}
+              className={`relative z-10 w-full h-full resize-none px-3 py-2.5 font-mono text-[13px] leading-[20px] placeholder-ui-muted focus:outline-none overflow-auto whitespace-pre ${
+                mode === 'json'
+                  ? 'bg-transparent text-transparent caret-ui-ink selection:bg-ui-accent/30'
+                  : 'bg-ui-canvas text-ui-ink'
+              }`}
+            />
+          </div>
+        )}
       </div>
     </div>
   );
