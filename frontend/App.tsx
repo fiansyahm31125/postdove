@@ -1,4 +1,4 @@
-import { isWriteMethod, OperationResultDialog, type OperationResult } from './components/OperationResultDialog';
+import { OperationResultDialog, type OperationResult } from './components/OperationResultDialog';
 import { CollectionVariablesDialog } from './components/CollectionVariablesDialog';
 import { VariableEditor, VariableValue } from './components/VariableEditor';
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -54,7 +54,7 @@ import {
 import { METHOD_STYLES, MethodBadge } from './components/MethodBadge';
 import { executeDesktop, exportDesktopCollection, importDesktopCollection, localProfiles, requestProfile, saveDesktopWorkspace, type StudioWorkspace } from './main';
 import { COLOR_MODES, resolveAppearance, STYLES } from './themes';
-import { runRequestScript } from './utils/requestScript';
+import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT, runRequestScript } from './utils/requestScript';
 import { Sidebar } from './components/Sidebar';
 import { RequestPane } from './components/RequestPane';
 import { ResponsePane } from './components/ResponsePane';
@@ -87,7 +87,15 @@ function onlineRequestConfig(source: SharedSnapshot['requests'][number]): Requir
   };
 }
 
-export default function App({ initial, onLogout }: { initial: StudioWorkspace; onLogout: () => void }) {
+export default function App({
+  initial,
+  onLogout,
+  updateControl,
+}: {
+  initial: StudioWorkspace;
+  onLogout: () => void;
+  updateControl?: React.ReactNode;
+}) {
   const [appearance, setAppearance] = useState(() => resolveAppearance(initial.appearance, initial.theme));
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsDialog = useRef<HTMLDialogElement>(null);
@@ -709,6 +717,8 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
         bodyMode: 'none',
         bodyContent: '{\n  \n}',
         formBody: [],
+        preRequestScript: DEFAULT_PRE_REQUEST_SCRIPT,
+        postRequestScript: DEFAULT_POST_REQUEST_SCRIPT,
         assertions: [
           {
             id: uid('asr'),
@@ -924,34 +934,90 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
       abortControllerRef.current = controller;
 
       setLoadingRequestId(reqToRun.id);
-      const action = `${reqToRun.method} · ${reqToRun.name}`;
-      const write = isWriteMethod(reqToRun.method);
       const clientStart = performance.now();
 
       try {
-        const applyScriptChanges = (changes: Map<string, string>, base: ApiEnvironment | undefined) => {
-          if (!changes.size) return base;
-          if (!base) throw new Error('Select an active environment before setting variables.');
-          const variables = [...base.variables];
-          for (const [key, value] of changes) {
+        const applyScriptChanges = (
+          changes: Map<string, string>,
+          currentRequest: ApiRequest,
+          baseEnv: ApiEnvironment | undefined
+        ): { request: ApiRequest; env: ApiEnvironment | undefined } => {
+          if (!changes.size) return { request: currentRequest, env: baseEnv };
+          for (const [key] of changes) {
             if (!key.trim()) throw new Error('Environment variable names cannot be empty.');
+          }
+          if (currentRequest.collectionProfile) {
+            const rootId = collectionRoot(currentRequest.folderId);
+            const profiles = profilesForCollection(rootId);
+            const activeProfileName = currentRequest.collectionProfile;
+            const variables = [...(currentRequest.desktopVariables ?? profiles[activeProfileName] ?? [])];
+            for (const [key, value] of changes) {
+              const index = variables.findIndex((variable) => variable.key === key && variable.enabled);
+              if (index >= 0) variables[index] = { ...variables[index], currentValue: value };
+              else variables.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
+            }
+            const nextProfiles: CollectionVariableProfiles = {
+              ...profiles,
+              active: activeProfileName,
+              [activeProfileName]: variables,
+            };
+            saveCollectionProfiles(rootId, nextProfiles, 'Update collection variables from script');
+            return {
+              request: { ...currentRequest, desktopVariables: variables },
+              env: baseEnv,
+            };
+          }
+          if (!baseEnv) throw new Error('Select an active environment before setting variables.');
+          const variables = [...baseEnv.variables];
+          for (const [key, value] of changes) {
             const index = variables.findIndex(variable => variable.key === key && variable.enabled);
             if (index >= 0) variables[index] = { ...variables[index], currentValue: value };
             else variables.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
           }
           markChange('Update environment from script');
-          setEnvironments(current => current.map(environment => environment.id === base.id ? { ...environment, variables } : environment));
-          return { ...base, variables };
+          setEnvironments(current => current.map(environment => environment.id === baseEnv.id ? { ...environment, variables } : environment));
+          return { request: currentRequest, env: { ...baseEnv, variables } };
         };
-        const preChanges = await runRequestScript(reqToRun.preRequestScript, activeEnv);
-        const requestEnv = applyScriptChanges(preChanges, activeEnv);
-        const resolved = resolveRequestPayload(reqToRun, requestEnv);
+
+        const scriptHttpBridge = async (httpReq: { method: string; url: string; headers: Record<string, string>; body: string }) => {
+          const res = await executeDesktop(httpReq, controller.signal);
+          return {
+            status: res.data.status,
+            statusText: res.data.statusText,
+            headers: res.data.headers,
+            body: res.data.body,
+            error: res.data.error,
+          };
+        };
+        const preScriptSource = reqToRun.preRequestScript === undefined ? DEFAULT_PRE_REQUEST_SCRIPT : reqToRun.preRequestScript;
+        const preEffectiveEnv = environmentForRequest(reqToRun, activeEnv);
+        const preResult = await runRequestScript(preScriptSource, preEffectiveEnv, undefined, {
+          hasScope: Boolean(reqToRun.collectionProfile || activeEnv),
+          request: {
+            method: reqToRun.method,
+            url: reqToRun.url,
+            headers: Object.fromEntries(reqToRun.headers.filter((h) => h.enabled && h.key.trim()).map((h) => [h.key.trim(), h.value])),
+            body: reqToRun.bodyContent,
+          },
+          onHttpRequest: scriptHttpBridge,
+        });
+        const afterPre = applyScriptChanges(preResult.changes, reqToRun, activeEnv);
+        const resolved = resolveRequestPayload(afterPre.request, afterPre.env);
         const { ok, status, data } = await executeDesktop(resolved, controller.signal);
         if (ok && !data.error) {
-          const postChanges = await runRequestScript(reqToRun.postRequestScript, requestEnv, {
-            body: data.body ?? '', status: data.status, headers: data.headers ?? {},
-          });
-          applyScriptChanges(postChanges, requestEnv);
+          const postScriptSource = afterPre.request.postRequestScript === undefined ? DEFAULT_POST_REQUEST_SCRIPT : afterPre.request.postRequestScript;
+          const postEffectiveEnv = environmentForRequest(afterPre.request, afterPre.env);
+          const postResult = await runRequestScript(
+            postScriptSource,
+            postEffectiveEnv,
+            { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
+            {
+              hasScope: Boolean(afterPre.request.collectionProfile || afterPre.env),
+              request: { method: resolved.method, url: resolved.url, headers: resolved.headers, body: resolved.body },
+              onHttpRequest: scriptHttpBridge,
+            }
+          );
+          applyScriptChanges(postResult.changes, afterPre.request, afterPre.env);
         }
 
         let apiResponse: ApiResponse;
@@ -995,11 +1061,6 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
         }
 
         setResponsesById((prev) => ({ ...prev, [reqToRun.id]: apiResponse }));
-        if (write) reportResult({
-          action,
-          ok: !apiResponse.error && apiResponse.status >= 200 && apiResponse.status < 300,
-          detail: apiResponse.error || `${apiResponse.status} ${apiResponse.statusText}`,
-        });
         setHistory((prev) => [
           {
             id: uid('hist'),
@@ -1016,7 +1077,6 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
         ]);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
-          if (write) reportResult({ action, ok: false, detail: 'Stopped waiting for the response. The server outcome is unknown.' });
           return;
         }
         const failResponse: ApiResponse = {
@@ -1034,12 +1094,11 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
           assertionResults: [],
         };
         setResponsesById((prev) => ({ ...prev, [reqToRun.id]: failResponse }));
-        if (write) reportResult({ action, ok: false, detail: failResponse.error });
       } finally {
         if (abortControllerRef.current === controller) setLoadingRequestId(null);
       }
     },
-    [activeEnv, reportResult]
+    [activeEnv]
   );
 
   // Global keyboard shortcuts (Cmd+K, Cmd+Enter, Cmd+S, Escape)
@@ -1632,6 +1691,7 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
                       <RequestPane
                         request={activeRequest}
                         activeEnv={activeEnv}
+                        activeResponse={activeResponse}
                         variableActions={variableActions}
                         onChange={handleDraftChange}
                       />
@@ -1792,8 +1852,8 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
           setInvitations(current => current.filter(invitation => invitation.id !== id));
           forgetInvitationSnapshot(id);
         }} />}
-      <footer className="h-[26px] px-3 bg-ui-surface border-t border-ui-border flex items-center justify-between text-[11px] text-ui-secondary select-none shrink-0">
-        <div className="flex items-center gap-3">
+      <footer className="h-[26px] px-3 bg-ui-surface border-t border-ui-border flex items-center justify-between gap-3 text-[11px] text-ui-secondary select-none shrink-0 overflow-hidden">
+        <div className="flex items-center gap-3 min-w-0 overflow-hidden whitespace-nowrap">
           {isTauri() ? <><button type="button" className="inline-flex shrink-0 items-center gap-1.5 hover:text-ui-ink"
             title={lanSharing === undefined ? 'LAN status unavailable' : lanSharing ? 'LAN sharing is active' : 'LAN sharing is off'}
             onClick={() => setLanOpen(true)}>
@@ -1829,12 +1889,12 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
             <Globe className="w-3 h-3 text-ui-green" />
             <span>{displayedEnv?.name}</span>
           </button>
-          <span className="hidden sm:inline font-mono text-ui-muted tabular-nums">
+          <span className="hidden lg:inline truncate font-mono text-ui-muted tabular-nums">
             {requests.length} endpoints · {folders.filter(folder => !folder.desktopParent).length} collections
           </span>
         </div>
 
-        <div className="flex items-center gap-3 font-mono text-[10px] text-ui-muted">
+        <div className="flex items-center gap-3 shrink-0 font-mono text-[10px] text-ui-muted whitespace-nowrap">
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -1844,6 +1904,11 @@ export default function App({ initial, onLogout }: { initial: StudioWorkspace; o
           </button>
           <span className="hidden sm:inline">⌘↵ Send</span>
           <span className="hidden sm:inline">⌘S Save</span>
+          {updateControl && (
+            <span className="inline-flex items-center border-l border-ui-border pl-2.5">
+              {updateControl}
+            </span>
+          )}
         </div>
       </footer>
 

@@ -102,11 +102,12 @@ fn extract_url(source: &Value) -> Option<String> {
         .as_str()
         .or_else(|| source["url"].as_str())
         .or_else(|| source["url"]["raw"].as_str())
-        .filter(|value| !value.trim().is_empty())
     {
         return Some(raw.to_owned());
     }
-    let url = source["url"].as_object()?;
+    let Some(url) = source["url"].as_object() else {
+        return source.is_object().then(String::new);
+    };
     let host = match url.get("host") {
         Some(Value::String(value)) => value.trim().to_owned(),
         Some(Value::Array(parts)) => parts
@@ -588,5 +589,47 @@ mod tests {
         assert_eq!(collection.folders, vec!["Auth", "Auth (2)"]);
         assert_eq!(requests[0].url, "https://api.example.com/v1/me?expand=roles");
         assert_eq!(requests[0].bearer, "secret123");
+    }
+
+    #[test]
+    fn imports_collection_with_empty_url_request_and_collection_events() {
+        let document = json!({
+            "info": {"name": "voicecustomer", "schema": SCHEMA},
+            "item": [
+                {
+                    "name": "CRUD 1 — CREATE Topic",
+                    "event": [{
+                        "listen": "test",
+                        "script": {
+                            "exec": ["if (pm.response.code === 201) { pm.collectionVariables.set(\"crudTopicUuid\", \"123\"); }"],
+                            "type": "text/javascript"
+                        }
+                    }],
+                    "request": {
+                        "method": "POST",
+                        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+                        "url": "{{baseUrl}}/insight/topics"
+                    }
+                },
+                {
+                    "name": "Untitled Request",
+                    "request": {
+                        "method": "GET",
+                        "url": "",
+                        "header": [{"key": "Accept", "value": "application/json"}]
+                    }
+                }
+            ],
+            "variable": [
+                {"key": "baseUrl", "value": "http://localhost:3430/api/v1"}
+            ]
+        });
+
+        let (collection, requests) = import(&document.to_string()).unwrap();
+        assert_eq!(collection.name, "voicecustomer");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url, "{{baseUrl}}/insight/topics");
+        assert_eq!(requests[1].name, "Untitled Request");
+        assert_eq!(requests[1].url, "");
     }
 }

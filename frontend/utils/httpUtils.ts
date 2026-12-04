@@ -7,6 +7,7 @@ import type {
   KeyValueItem,
   ParsedCookie,
 } from '../types/api';
+import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT } from './requestScript';
 
 export function uid(prefix = 'id'): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
@@ -546,6 +547,8 @@ export function parseCurlCommand(rawCurl: string, folderId: string): ApiRequest 
     bodyMode,
     bodyContent,
     formBody: [],
+    preRequestScript: DEFAULT_PRE_REQUEST_SCRIPT,
+    postRequestScript: DEFAULT_POST_REQUEST_SCRIPT,
     assertions: [
       {
         id: uid('asr'),

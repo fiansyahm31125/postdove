@@ -3,6 +3,7 @@ import { connectWebWorkspace, saveWebWorkspace } from './webDrive';
 import type { ApiEnvironment, ApiRequest, CollectionFolder, CollectionVariableProfiles, EnvironmentVariable, HistoryEntry, KeyValueItem, MultipartFormItem } from './types/api';
 import { INITIAL_ENVIRONMENTS, INITIAL_FOLDERS, INITIAL_REQUESTS } from './data/seedData';
 import { parseParamsFromUrl, uid } from './utils/httpUtils';
+import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT } from './utils/requestScript';
 import { folderAncestors } from './utils/folderTree';
 import type { Appearance } from './themes';
 
@@ -295,6 +296,18 @@ function adaptPostmanRequestExtras(postmanItem: unknown, fallbackBearer: string,
   return { auth, bodyMode, bodyContent, formBody, multipartBody, binaryFilePath };
 }
 
+function postmanScript(postmanItem: unknown, listen: 'prerequest' | 'test'): string | undefined {
+  const events = (postmanItem as { event?: Array<{ listen?: unknown; script?: { exec?: unknown } }> } | undefined)?.event;
+  if (!Array.isArray(events)) return undefined;
+  const match = events.find((event) => event?.listen === listen);
+  const exec = match?.script?.exec;
+  if (Array.isArray(exec)) {
+    const joined = exec.filter((line): line is string => typeof line === 'string').join('\n').trim();
+    return joined || undefined;
+  }
+  return typeof exec === 'string' && exec.trim() ? exec : undefined;
+}
+
 function adaptCollection(collection: LegacyCollection, requests: LegacyRequest[]) {
   const root = uid('col');
   const profiles = localProfiles(variableRows(collection.variables ?? ''));
@@ -335,6 +348,8 @@ function adaptCollection(collection: LegacyCollection, requests: LegacyRequest[]
       bodyMode, bodyContent, formBody,
       ...(multipartBody.length ? { multipartBody } : {}),
       ...(binaryFilePath ? { binaryFilePath } : {}),
+      preRequestScript: postmanScript(request.postman_item, 'prerequest') ?? DEFAULT_PRE_REQUEST_SCRIPT,
+      postRequestScript: postmanScript(request.postman_item, 'test') ?? DEFAULT_POST_REQUEST_SCRIPT,
       assertions: collection.expected_status ? [{
         id: uid('assert'), enabled: true, source: 'status', property: '', operator: 'equals', expected: collection.expected_status,
       }] : [],

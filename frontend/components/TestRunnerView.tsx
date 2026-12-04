@@ -1,4 +1,4 @@
-import { isWriteMethod, type OperationResult } from './OperationResultDialog';
+import { type OperationResult } from './OperationResultDialog';
 import { executeDesktop } from '../main';
 import { useMemo, useState } from 'react';
 import {
@@ -20,10 +20,13 @@ import type {
   RunnerExecutionItem,
 } from '../types/api';
 import {
+  environmentForRequest,
   evaluateAssertions,
   formatBytes,
   resolveRequestPayload,
+  uid,
 } from '../utils/httpUtils';
+import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT, runRequestScript } from '../utils/requestScript';
 import { folderAncestors } from '../utils/folderTree';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 
@@ -90,13 +93,62 @@ export function TestRunnerView({
     setExpandedIds(new Set());
 
     const collected: RunnerExecutionItem[] = [];
+    let runnerEnv = activeEnv ? { ...activeEnv, variables: [...activeEnv.variables] } : undefined;
+    const runnerCollectionVars = new Map<string, ApiEnvironment['variables']>();
 
     for (let i = 0; i < targetRequests.length; i++) {
-      const req = targetRequests[i];
+      let req = targetRequests[i];
+      const rootFolder = folderAncestors(req.folderId, folderById)[0]?.id ?? req.folderId;
+      if (req.collectionProfile && runnerCollectionVars.has(rootFolder)) {
+        req = { ...req, desktopVariables: runnerCollectionVars.get(rootFolder) };
+      }
       setProgressIndex(i + 1);
       try {
-        const resolved = resolveRequestPayload(req, activeEnv);
+        const mergeChanges = (changes: Map<string, string>) => {
+          if (!changes.size) return;
+          if (req.collectionProfile) {
+            const vars = [...(req.desktopVariables ?? [])];
+            for (const [key, value] of changes) {
+              if (!key.trim()) continue;
+              const idx = vars.findIndex((v) => v.key === key && v.enabled);
+              if (idx >= 0) vars[idx] = { ...vars[idx], currentValue: value };
+              else vars.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
+            }
+            req = { ...req, desktopVariables: vars };
+            runnerCollectionVars.set(rootFolder, vars);
+          } else if (runnerEnv) {
+            const vars = [...runnerEnv.variables];
+            for (const [key, value] of changes) {
+              if (!key.trim()) continue;
+              const idx = vars.findIndex((v) => v.key === key && v.enabled);
+              if (idx >= 0) vars[idx] = { ...vars[idx], currentValue: value };
+              else vars.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
+            }
+            runnerEnv = { ...runnerEnv, variables: vars };
+          }
+        };
+        const preScript = req.preRequestScript === undefined ? DEFAULT_PRE_REQUEST_SCRIPT : req.preRequestScript;
+        const preRes = await runRequestScript(preScript, environmentForRequest(req, runnerEnv), undefined, {
+          hasScope: Boolean(req.collectionProfile || runnerEnv),
+          onHttpRequest: async (httpReq) => {
+            const res = await executeDesktop(httpReq);
+            return { status: res.data.status, statusText: res.data.statusText, headers: res.data.headers, body: res.data.body, error: res.data.error };
+          },
+        });
+        mergeChanges(preRes.changes);
+
+        const resolved = resolveRequestPayload(req, runnerEnv);
         const { ok, data } = await executeDesktop(resolved);
+        if (ok && !data.error) {
+          const postScript = req.postRequestScript === undefined ? DEFAULT_POST_REQUEST_SCRIPT : req.postRequestScript;
+          const postRes = await runRequestScript(
+            postScript,
+            environmentForRequest(req, runnerEnv),
+            { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
+            { hasScope: Boolean(req.collectionProfile || runnerEnv) }
+          );
+          mergeChanges(postRes.changes);
+        }
 
         if (!ok || data.error) {
           collected.push({
@@ -162,19 +214,6 @@ export function TestRunnerView({
     }
 
     setRunning(false);
-    const writes = collected.filter(result => isWriteMethod(result.method));
-    if (writes.length) {
-      const succeeded = (result: RunnerExecutionItem) => !result.error && result.status !== null
-        && result.status >= 200 && result.status < 300;
-      reportResult({
-        action: 'Run collection · write requests',
-        ok: writes.every(succeeded),
-        detail: writes.map(result => {
-          const status = result.status === null ? result.error ?? 'No HTTP response' : `${result.status} ${result.statusText}`;
-          return `${succeeded(result) ? 'Success' : 'Failed'} · ${result.method} ${result.requestName} · ${status}`;
-        }).join('\n'),
-      });
-    }
   };
 
   const handleExportReport = () => {

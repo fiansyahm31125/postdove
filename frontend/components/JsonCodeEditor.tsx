@@ -43,8 +43,8 @@ export function JsonCodeEditor({
       return { valid: true, message: '' };
     }
     try {
-      // Allow {{variables}} inside JSON values during validation check
-      const sanitized = value.replace(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g, 'placeholder_val');
+      // Replace {{variables}} with 0 so both quoted ("{{a}}") and unquoted ({{utc}}) templates validate as JSON
+      const sanitized = value.replace(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g, '0');
       JSON.parse(sanitized);
       return { valid: true, message: 'Valid JSON' };
     } catch (err) {

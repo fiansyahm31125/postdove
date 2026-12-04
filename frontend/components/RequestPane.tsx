@@ -12,7 +12,10 @@ import {
   File,
   FileText,
   List,
+  Play,
   Plus,
+  RotateCcw,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -20,6 +23,7 @@ import {
 import type {
   ApiEnvironment,
   ApiRequest,
+  ApiResponse,
   AssertionOperator,
   AssertionRule,
   AssertionSource,
@@ -29,8 +33,15 @@ import type {
 import { KeyValueTable } from './KeyValueTable';
 import { MultipartFormTable } from './MultipartFormTable';
 import { JsonCodeEditor } from './JsonCodeEditor';
-import { pickDesktopFile } from '../main';
-import { buildUrlWithParams, generateCodeSnippet, uid } from '../utils/httpUtils';
+import { executeDesktop, pickDesktopFile } from '../main';
+import { buildUrlWithParams, environmentForRequest, generateCodeSnippet, uid } from '../utils/httpUtils';
+import {
+  DEFAULT_POST_REQUEST_SCRIPT,
+  DEFAULT_PRE_REQUEST_SCRIPT,
+  runRequestScript,
+  VOC_POST_REQUEST_EXAMPLE,
+  VOC_PRE_REQUEST_EXAMPLE,
+} from '../utils/requestScript';
 
 const BODY_MODE_GROUPS: Array<{
   group: string;
@@ -72,29 +83,39 @@ const BODY_MODE_LABELS: Record<BodyMode, string> = {
 
 type RequestTab = 'params' | 'headers' | 'auth' | 'body' | 'tests' | 'code' | 'preScript' | 'postScript';
 
-const scriptExamples = {
-  preScript: `// Read or set a variable before sending the request.
-// const token = pw.env.get("TOKEN");
-// pw.env.set("TOKEN", token);`,
-  postScript: `// Read the response and save a value to the active environment.
-// const body = JSON.parse(pw.response.body);
-// pw.env.set("TOKEN", body.data.token);`,
+const scriptDefaults = {
+  preScript: DEFAULT_PRE_REQUEST_SCRIPT,
+  postScript: DEFAULT_POST_REQUEST_SCRIPT,
+};
+
+const scriptVocExamples = {
+  preScript: VOC_PRE_REQUEST_EXAMPLE,
+  postScript: VOC_POST_REQUEST_EXAMPLE,
 };
 
 interface RequestPaneProps {
   request: ApiRequest;
   activeEnv: ApiEnvironment | undefined;
+  activeResponse?: ApiResponse | null;
   onChange: (updated: ApiRequest) => void;
   variableActions?: VariableActions;
 }
 
-export function RequestPane({ request, activeEnv, onChange, variableActions }: RequestPaneProps) {
+export function RequestPane({ request, activeEnv, activeResponse, onChange, variableActions }: RequestPaneProps) {
   const [activeTab, setActiveTab] = useState<RequestTab>('params');
   const [showSecret, setShowSecret] = useState(false);
   const [bodyMenuOpen, setBodyMenuOpen] = useState(false);
   const bodyMenuRef = useRef<HTMLDivElement>(null);
   const [codeLang, setCodeLang] = useState<'curl' | 'fetch' | 'python' | 'go'>('curl');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [scriptTestBusy, setScriptTestBusy] = useState(false);
+  const [scriptTestOutput, setScriptTestOutput] = useState<{
+    tab: 'preScript' | 'postScript';
+    ok: boolean;
+    logs: string[];
+    changes: Array<[string, string]>;
+    error?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!bodyMenuOpen) return;
@@ -157,14 +178,68 @@ export function RequestPane({ request, activeEnv, onChange, variableActions }: R
     setTimeout(() => setCopiedCode(false), 1600);
   };
 
+  const handleTestScript = async (tab: 'preScript' | 'postScript') => {
+    const field = tab === 'preScript' ? 'preRequestScript' : 'postRequestScript';
+    const scriptText = request[field] ?? scriptDefaults[tab];
+    setScriptTestBusy(true);
+    try {
+      const effectiveEnv = environmentForRequest(request, activeEnv);
+      const sampleResponse = tab === 'postScript'
+        ? {
+            status: activeResponse?.status ?? 200,
+            headers: activeResponse?.headers ?? { 'content-type': 'application/json' },
+            body: activeResponse?.body || JSON.stringify({
+              status: 'success',
+              data: { topic_uuid: 'sample-topic-uuid-1234', keyword_uuid: 'sample-kw-uuid-5678' },
+            }),
+          }
+        : undefined;
+      const result = await runRequestScript(scriptText, effectiveEnv, sampleResponse, {
+        hasScope: Boolean(request.collectionProfile || activeEnv),
+        request: {
+          method: request.method,
+          url: request.url,
+          headers: Object.fromEntries(request.headers.filter((h) => h.enabled && h.key.trim()).map((h) => [h.key.trim(), h.value])),
+          body: request.bodyContent,
+        },
+        onHttpRequest: async (httpReq) => {
+          const res = await executeDesktop(httpReq);
+          return {
+            status: res.data.status,
+            statusText: res.data.statusText,
+            headers: res.data.headers,
+            body: res.data.body,
+            error: res.data.error,
+          };
+        },
+      });
+      setScriptTestOutput({
+        tab,
+        ok: true,
+        logs: result.logs,
+        changes: Array.from(result.changes.entries()),
+      });
+    } catch (error) {
+      setScriptTestOutput({
+        tab,
+        ok: false,
+        logs: [],
+        changes: [],
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setScriptTestBusy(false);
+    }
+  };
+
   const tabs: Array<{ id: RequestTab; label: string; count?: number; indicator?: boolean }> = [
     { id: 'params', label: 'Params', count: activeParamsCount },
     { id: 'headers', label: 'Headers', count: activeHeadersCount },
     { id: 'auth', label: 'Auth', indicator: request.auth.type !== 'none' },
     { id: 'body', label: 'Body', indicator: request.bodyMode !== 'none' },
     { id: 'tests', label: 'Assertions', count: activeAssertionsCount },
-    { id: 'preScript', label: 'Pre-request Script', indicator: Boolean(request.preRequestScript?.trim()) },
-    { id: 'postScript', label: 'Post-request Script', indicator: Boolean(request.postRequestScript?.trim()) },
+    { id: 'preScript', label: 'Pre-request Script', indicator: Boolean((request.preRequestScript ?? scriptDefaults.preScript).trim()) },
+    { id: 'postScript', label: 'Post-request Script', indicator: Boolean((request.postRequestScript ?? scriptDefaults.postScript).trim()) },
     { id: 'code', label: 'Code' },
   ];
 
@@ -208,12 +283,117 @@ export function RequestPane({ request, activeEnv, onChange, variableActions }: R
       {/* Tab Content */}
       <div className="flex-1 min-h-0 overflow-y-auto p-3">
         {(activeTab === 'preScript' || activeTab === 'postScript') && (
-          <div className="flex h-full min-h-0 flex-col gap-2 p-3">
-            <label htmlFor="request-script" className="text-xs text-ui-secondary">JavaScript</label>
-            <textarea id="request-script" spellCheck={false}
-              value={(activeTab === 'preScript' ? request.preRequestScript : request.postRequestScript) ?? scriptExamples[activeTab]}
+          <div className="flex h-full min-h-0 flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div>
+                <label htmlFor="request-script" className="text-[12px] font-semibold text-ui-ink">
+                  {activeTab === 'preScript' ? 'Pre-request Script (JavaScript)' : 'Post-request Script (JavaScript)'}
+                </label>
+                <p className="text-[11px] text-ui-muted">
+                  API: <span className="font-mono text-ui-secondary">pw.env.get/set</span>,{' '}
+                  <span className="font-mono text-ui-secondary">pw.sendRequest</span>
+                  {activeTab === 'postScript' && (
+                    <>
+                      , <span className="font-mono text-ui-secondary">pw.response.json()</span>
+                    </>
+                  )}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleTestScript(activeTab)}
+                  disabled={scriptTestBusy}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[4px] bg-ui-accent/15 hover:bg-ui-accent/25 border border-ui-accent/40 text-[11px] font-medium text-ui-accent cursor-pointer disabled:opacity-50"
+                >
+                  <Play className="w-3 h-3" />
+                  {scriptTestBusy ? 'Running…' : 'Test Script'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const field = activeTab === 'preScript' ? 'preRequestScript' : 'postRequestScript';
+                    onChange({ ...request, [field]: scriptVocExamples[activeTab] });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] bg-ui-elevated hover:bg-ui-hover border border-ui-border text-[11px] text-ui-ink cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3 text-ui-accent" />
+                  VoC Example
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const field = activeTab === 'preScript' ? 'preRequestScript' : 'postRequestScript';
+                    onChange({ ...request, [field]: scriptDefaults[activeTab] });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] bg-ui-elevated hover:bg-ui-hover border border-ui-border text-[11px] text-ui-secondary hover:text-ui-ink cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Default
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const field = activeTab === 'preScript' ? 'preRequestScript' : 'postRequestScript';
+                    onChange({ ...request, [field]: '' });
+                    setScriptTestOutput(null);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] bg-ui-elevated hover:bg-ui-hover border border-ui-border text-[11px] text-ui-secondary hover:text-ui-danger cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <textarea
+              id="request-script"
+              spellCheck={false}
+              value={(activeTab === 'preScript' ? request.preRequestScript : request.postRequestScript) ?? scriptDefaults[activeTab]}
               onChange={event => onChange({ ...request, [activeTab === 'preScript' ? 'preRequestScript' : 'postRequestScript']: event.target.value })}
-              className="min-h-[260px] w-full flex-1 resize-none rounded border border-ui-border bg-ui-canvas p-3 font-mono text-xs text-ui-ink focus:outline-ui-accent" />
+              className="min-h-[200px] w-full flex-1 resize-none rounded border border-ui-border bg-ui-canvas p-3 font-mono text-xs text-ui-ink focus:outline-ui-accent"
+            />
+
+            {scriptTestOutput && scriptTestOutput.tab === activeTab && (
+              <div
+                role="status"
+                className={`shrink-0 rounded border p-2.5 font-mono text-[11px] space-y-1 ${
+                  scriptTestOutput.ok
+                    ? 'border-ui-green/40 bg-ui-green/10 text-ui-ink'
+                    : 'border-ui-danger/40 bg-ui-danger/10 text-ui-danger'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">
+                    {scriptTestOutput.ok ? 'Script test passed' : 'Script test failed'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setScriptTestOutput(null)}
+                    className="text-ui-muted hover:text-ui-ink cursor-pointer"
+                    aria-label="Dismiss script test result"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+                {scriptTestOutput.error && <p className="break-words">{scriptTestOutput.error}</p>}
+                {scriptTestOutput.logs.length > 0 && (
+                  <div className="text-ui-secondary whitespace-pre-wrap">
+                    {scriptTestOutput.logs.map((line, i) => (
+                      <div key={i}>{line}</div>
+                    ))}
+                  </div>
+                )}
+                {scriptTestOutput.changes.length > 0 && (
+                  <div className="text-ui-green">
+                    Variables updated ({scriptTestOutput.changes.length}):{' '}
+                    {scriptTestOutput.changes.map(([k, v]) => `${k}=${v}`).join(', ')}
+                  </div>
+                )}
+                {scriptTestOutput.ok && scriptTestOutput.logs.length === 0 && scriptTestOutput.changes.length === 0 && (
+                  <div className="text-ui-muted">Executed cleanly with no logs or variable changes.</div>
+                )}
+              </div>
+            )}
           </div>
         )}
         {activeTab === 'params' && (
