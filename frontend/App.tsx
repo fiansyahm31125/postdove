@@ -89,10 +89,13 @@ import { parseOnlineConflict } from './utils/onlineConflict';
 import {
   addWebSavedInvitation,
   getWebProfile,
-  getWebSavedInvitations,
   isWebDriveConnected,
   reconnectWebDrive,
   webDrivePairings,
+  webFirebaseAccept,
+  webFirebaseConfigured,
+  webFirebaseDismiss,
+  webFirebaseInvitations,
   webOutgoingEdits,
   webPushLocalRequest,
   webReadSharedSnapshot,
@@ -278,6 +281,7 @@ export default function App({
   const [variableEdit, setVariableEdit] = useState<VariableEdit>();
   const [lanOpen, setLanOpen] = useState(false);
   const [onlineOpen, setOnlineOpen] = useState(false);
+  const [notifMenuOpen, setNotifMenuOpen] = useState(false);
   const [pairings, setPairings] = useState<OnlinePairing[]>([]);
   const [pairingError, setPairingError] = useState('');
   const [pairingsLoaded, setPairingsLoaded] = useState(false);
@@ -404,7 +408,7 @@ export default function App({
       await refreshPairings();
       const current = isTauri()
         ? await invoke<OnlineInvitation[]>('firebase_invitations')
-        : getWebSavedInvitations();
+        : await webFirebaseInvitations();
       setInvitations(current);
       setInvitationError('');
       const ids = new Set(current.map(inv => inv.id));
@@ -444,7 +448,7 @@ export default function App({
         if (!document.hidden && (isTauri() || isWebDriveConnected())) {
           const current = isTauri()
             ? await invoke<OnlineInvitation[]>('firebase_invitations')
-            : getWebSavedInvitations();
+            : await webFirebaseInvitations();
           if (active) {
             setInvitations(current);
             setInvitationError('');
@@ -521,8 +525,7 @@ export default function App({
         if (active) setInvitationError(String(error));
       } finally {
         if (active) {
-          const hasAccepted = invitationsRef.current.some(inv => inv.accepted);
-          timer = window.setTimeout(refresh, onlineOpen || hasAccepted ? 12_000 : 45_000);
+          timer = window.setTimeout(refresh, 10_000);
         }
       }
     }
@@ -531,7 +534,7 @@ export default function App({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [onlineOpen]);
+  }, [onlineOpen, notifMenuOpen]);
   const [lanSharing, setLanSharing] = useState<boolean>();
   const [viewerAddress, setViewerAddress] = useState<string | null>(null);
   const [sharedSnapshot, setSharedSnapshot] = useState<SharedSnapshot>();
@@ -671,7 +674,6 @@ export default function App({
   }, [viewerAddress]);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const [notifMenuOpen, setNotifMenuOpen] = useState(false);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notifBusyId, setNotifBusyId] = useState<string | null>(null);
   const [notifToast, setNotifToast] = useState<{ title: string; detail: string } | null>(null);
@@ -2451,6 +2453,7 @@ export default function App({
                               setNotifBusyId(inv.id);
                               try {
                                 if (isTauri()) await invoke('firebase_accept', { id: inv.id });
+                                else await webFirebaseAccept(inv.id);
                                 setInvitations(curr => curr.map(item => (item.id === inv.id ? { ...item, accepted: true } : item)));
                                 setNotifMenuOpen(false);
                                 setActiveScreen('workbench');
@@ -2473,6 +2476,7 @@ export default function App({
                               setNotifBusyId(inv.id);
                               try {
                                 if (isTauri()) await invoke('firebase_dismiss', { id: inv.id });
+                                else await webFirebaseDismiss(inv.id);
                                 setInvitations(curr => curr.filter(item => item.id !== inv.id));
                                 forgetInvitationSnapshot(inv.id);
                               } catch (err) {
@@ -2525,8 +2529,15 @@ export default function App({
                     ))}
 
                     {pendingInvitations === 0 && notifications.length === 0 && (
-                      <div className="px-4 py-6 text-center text-[11.5px] text-ui-muted">
-                        No notifications yet.
+                      <div className="px-4 py-5 text-center space-y-2 text-[11.5px] text-ui-muted">
+                        <p>No notifications yet.</p>
+                        {!isTauri() && !webFirebaseConfigured && (
+                          <p className="text-[11px] leading-relaxed text-ui-secondary">
+                            Live invitation alerts require Firebase Web config or PostDove Desktop. On Web, click{' '}
+                            <span className="font-medium text-ui-ink">Copy link</span> on the sender&apos;s pairing and open it in{' '}
+                            <span className="font-medium text-ui-ink">Online Sharing</span>.
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>

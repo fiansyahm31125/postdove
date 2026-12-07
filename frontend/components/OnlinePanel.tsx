@@ -7,8 +7,10 @@ import { parseOnlineConflict, type OnlineConflictPayload } from '../utils/online
 import {
   getWebProfile,
   isWebDriveConnected,
-  removeWebSavedInvitation,
+  webAuthorizeSharedAccess,
   webDisconnectPairing,
+  webFirebaseAccept,
+  webFirebaseDismiss,
   webReadSharedSnapshot,
   webShareEnabled,
 } from '../webDrive';
@@ -290,7 +292,8 @@ export function OnlinePanel({
         {!invitationError && !invitations.length && <p className="py-2 text-ui-secondary">No invitations yet.</p>}
         {invitations.map(invitation => {
           const load = invitationSnapshots[invitation.id];
-          const needsFileAccess = load?.status === 'failed' && load.error.startsWith('DRIVE_FILE_ACCESS:');
+          const accessIdx = load?.status === 'failed' ? load.error.indexOf('DRIVE_FILE_ACCESS:') : -1;
+          const needsFileAccess = accessIdx !== -1;
           return (
             <div key={invitation.id} className="flex flex-wrap items-center gap-2 border-b border-ui-border pb-2">
               <div className="min-w-[9rem] flex-1">
@@ -299,7 +302,11 @@ export function OnlinePanel({
               </div>
               {!invitation.accepted && <button type="button" className={primaryStyle} disabled={!!busy}
                 onClick={() => void run('Accepting invitation…', async () => {
-                  await invoke('firebase_accept', { id: invitation.id });
+                  if (isTauri()) {
+                    await invoke('firebase_accept', { id: invitation.id });
+                  } else {
+                    await webFirebaseAccept(invitation.id);
+                  }
                   onAccept(invitation.id);
                   setStatus(connected ? 'Invitation accepted.' : 'Invitation accepted. Connect Google Drive to load it.');
                 })}>Accept</button>}
@@ -308,23 +315,32 @@ export function OnlinePanel({
                   if (isTauri()) {
                     await invoke('firebase_dismiss', { id: invitation.id });
                   } else {
-                    removeWebSavedInvitation(invitation.id);
+                    await webFirebaseDismiss(invitation.id);
                   }
                   onDismiss(invitation.id);
                 })}>{invitation.accepted ? 'Remove' : 'Decline'}</button>
               {invitation.accepted && (needsFileAccess || (!connected && !load)) && <div className="w-full">
                 <button type="button" className={primaryStyle} disabled={!!busy}
-                  onClick={() => void run('Waiting for Google Picker in your browser…', async () => {
-                    await invoke('drive_authorize_invitation', { link: invitation.link });
-                    onDriveConnected(true);
-                    onRetryLoad(invitation.id);
-                    setStatus('File access granted. Loading collection…');
-                  })}>Allow access to this file</button>
+                  onClick={() => void run(
+                    isTauri() ? 'Waiting for Google Picker in your browser…' : 'Authorizing Google Drive access…',
+                    async () => {
+                      if (isTauri()) {
+                        await invoke('drive_authorize_invitation', { link: invitation.link });
+                      } else {
+                        await webAuthorizeSharedAccess();
+                      }
+                      onDriveConnected(true);
+                      onRetryLoad(invitation.id);
+                      setStatus('File access granted. Loading collection…');
+                    },
+                  )}>Allow access to this file</button>
               </div>}
               {invitation.accepted && load?.status === 'loading' && <p role="status" className="w-full text-[11px] text-ui-secondary">Loading collection…</p>}
               {invitation.accepted && load?.status === 'ready' && <p className="w-full text-[11px] text-ui-secondary">Available in Collections.</p>}
               {invitation.accepted && load?.status === 'failed' && <div className="w-full space-y-1 text-[11px]">
-                <p className="text-ui-error-text">{needsFileAccess ? load.error.slice('DRIVE_FILE_ACCESS:'.length).trim() : load.error}</p>
+                <p className="text-ui-error-text">
+                  {needsFileAccess ? load.error.slice(accessIdx + 'DRIVE_FILE_ACCESS:'.length).trim() : load.error}
+                </p>
                 <div className="flex flex-wrap gap-2">
                   {connected && <button type="button" className={actionStyle} disabled={!!busy} onClick={() => onRetryLoad(invitation.id)}>Retry loading</button>}
                   <button type="button" className={actionStyle} onClick={() => {

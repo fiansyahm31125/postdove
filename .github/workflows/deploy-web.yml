@@ -30,6 +30,8 @@ jobs:
       - name: Build Workbench
         env:
           VITE_POSTDOVE_GOOGLE_WEB_CLIENT_ID: ${{ vars.POSTDOVE_GOOGLE_WEB_CLIENT_ID }}
+          VITE_POSTDOVE_FIREBASE_API_KEY: ${{ secrets.POSTDOVE_FIREBASE_API_KEY }}
+          VITE_POSTDOVE_FIREBASE_PROJECT_ID: ${{ secrets.POSTDOVE_FIREBASE_PROJECT_ID }}
           WEB_BASE: ${{ steps.pages.outputs.base_path }}/app/
         run: |
           if [[ -z "$VITE_POSTDOVE_GOOGLE_WEB_CLIENT_ID" ]]; then

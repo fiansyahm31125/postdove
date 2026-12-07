@@ -4,13 +4,19 @@ import type { StudioWorkspace } from './main';
 import type { ApiRequest, CollectionFolder, GoogleAccountProfile } from './types/api';
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const SHARED_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 const OAUTH_SCOPES = `${DRIVE_SCOPE} openid email profile`;
+const SHARED_OAUTH_SCOPES = `${SHARED_DRIVE_SCOPE} openid email profile`;
 const FILES = 'https://www.googleapis.com/drive/v3/files';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
 const clientId = import.meta.env.VITE_POSTDOVE_GOOGLE_WEB_CLIENT_ID?.trim();
+const firebaseApiKey = import.meta.env.VITE_POSTDOVE_FIREBASE_API_KEY?.trim();
+const firebaseProjectId = import.meta.env.VITE_POSTDOVE_FIREBASE_PROJECT_ID?.trim();
 const owned = "trashed = false and 'me' in owners";
 const MAX_SNAPSHOT_BYTES = 750_000;
 const EDITABLE_FIELDS = ['name', 'method', 'url', 'headers', 'parameters'] as const;
+
+export const webFirebaseConfigured = Boolean(firebaseApiKey && firebaseProjectId);
 
 type TokenResponse = { access_token?: string; scope?: string; error?: string };
 type TokenClient = { requestAccessToken(options: { prompt: string }): void };
@@ -21,12 +27,21 @@ type OAuth = {
   }): TokenClient;
 };
 
+interface WebFirebaseSession {
+  uid: string;
+  email: string;
+  idToken: string;
+  refreshToken: string;
+  expiresAt: number;
+}
+
 interface WebSession {
   token: string;
   id?: string;
   nonce: string;
   baseline: string;
   profile: GoogleAccountProfile | null;
+  firebase?: WebFirebaseSession | null;
 }
 
 let oauth: OAuth | undefined;
@@ -58,24 +73,42 @@ export function prepareWebSignIn(): Promise<void> {
   });
 }
 
-function authorize(): Promise<string> {
+function authorize(requiredScope = DRIVE_SCOPE, scopes = OAUTH_SCOPES, prompt = 'select_account'): Promise<string> {
   if (!oauth || !clientId) return Promise.reject(new Error('Google Web OAuth is not ready.'));
   const identity = oauth;
   return new Promise((resolve, reject) => {
     identity.initTokenClient({
       client_id: clientId,
-      scope: OAUTH_SCOPES,
-      include_granted_scopes: false,
+      scope: scopes,
+      include_granted_scopes: true,
       callback: response => {
-        if (response.access_token && response.scope?.split(' ').includes(DRIVE_SCOPE)) {
+        const granted = response.scope?.split(' ') ?? [];
+        if (response.access_token && (granted.includes(requiredScope) || granted.includes(SHARED_DRIVE_SCOPE))) {
           resolve(response.access_token);
         } else {
           reject(new Error(response.error ?? 'Google Drive access was not granted.'));
         }
       },
       error_callback: () => reject(new Error('Google sign-in was closed or blocked.')),
-    }).requestAccessToken({ prompt: 'select_account' });
+    }).requestAccessToken({ prompt });
   });
+}
+
+export async function webAuthorizeSharedAccess(): Promise<GoogleAccountProfile | null> {
+  await prepareWebSignIn();
+  const token = await authorize(SHARED_DRIVE_SCOPE, SHARED_OAUTH_SCOPES, 'consent');
+  const [profile, firebase] = await Promise.all([
+    fetchUserProfile(token),
+    authenticateWebFirebase(token),
+  ]);
+  if (session) {
+    session.token = token;
+    if (profile) session.profile = profile;
+    if (firebase) session.firebase = firebase;
+  } else {
+    session = { token, nonce: crypto.randomUUID(), baseline: '', profile, firebase };
+  }
+  return session.profile;
 }
 
 async function driveFetch(token: string, url: string, options?: RequestInit) {
@@ -188,10 +221,220 @@ async function uploadMultipartJson(
   return parsed.id;
 }
 
+async function authenticateWebFirebase(googleAccessToken: string): Promise<WebFirebaseSession | null> {
+  if (!firebaseApiKey || !firebaseProjectId) return null;
+  try {
+    const postBody = new URLSearchParams({
+      access_token: googleAccessToken,
+      providerId: 'google.com',
+    }).toString();
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=${encodeURIComponent(firebaseApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          postBody,
+          requestUri: 'http://localhost',
+          returnSecureToken: true,
+        }),
+      },
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      localId?: string;
+      email?: string;
+      emailVerified?: boolean;
+      idToken?: string;
+      refreshToken?: string;
+      expiresIn?: string;
+    };
+    if (!data.localId || !data.email || !data.idToken || !data.refreshToken) return null;
+    const secs = Math.max(60, Math.min(3600, Number(data.expiresIn ?? '3600') || 3600) - 60);
+    return {
+      uid: data.localId,
+      email: data.email.toLowerCase(),
+      idToken: data.idToken,
+      refreshToken: data.refreshToken,
+      expiresAt: Date.now() + secs * 1000,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getWebFirebaseCredentials(): Promise<WebFirebaseSession | null> {
+  const current = session;
+  if (!current || !firebaseApiKey || !firebaseProjectId) return null;
+  if (!current.firebase) {
+    current.firebase = await authenticateWebFirebase(current.token);
+  }
+  const fb = current.firebase;
+  if (!fb) return null;
+  if (Date.now() >= fb.expiresAt) {
+    try {
+      const resp = await fetch(
+        `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(firebaseApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: fb.refreshToken,
+          }),
+        },
+      );
+      if (!resp.ok) return null;
+      const refreshed = (await resp.json()) as {
+        id_token?: string;
+        refresh_token?: string;
+        expires_in?: string;
+      };
+      if (!refreshed.id_token || !refreshed.refresh_token) return null;
+      const secs = Math.max(60, Math.min(3600, Number(refreshed.expires_in ?? '3600') || 3600) - 60);
+      fb.idToken = refreshed.id_token;
+      fb.refreshToken = refreshed.refresh_token;
+      fb.expiresAt = Date.now() + secs * 1000;
+    } catch {
+      return null;
+    }
+  }
+  return fb;
+}
+
+function firestoreEndpoint(): string | null {
+  if (!firebaseProjectId) return null;
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/(default)/documents`;
+}
+
+export async function webFirebaseNotify(recipient: string, fileId: string): Promise<string | null> {
+  const fb = await getWebFirebaseCredentials();
+  const base = firestoreEndpoint();
+  if (!fb || !base) return null;
+  const target = recipient.trim().toLowerCase();
+  const link = `https://drive.google.com/file/d/${fileId}/view`;
+  const id = await sha256Hex(`${fb.uid}:${target}:${fileId}`);
+  const resp = await fetch(`${base}/invitations?documentId=${encodeURIComponent(id)}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${fb.idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      fields: {
+        senderUid: { stringValue: fb.uid },
+        sender: { stringValue: fb.email },
+        recipient: { stringValue: target },
+        link: { stringValue: link },
+      },
+    }),
+  });
+  if (resp.ok || resp.status === 409) return null;
+  return `Could not send PostDove notification (HTTP ${resp.status}).`;
+}
+
+export async function webFirebaseInvitations(): Promise<OnlineInvitation[]> {
+  const localSaved = getWebSavedInvitations();
+  const fb = await getWebFirebaseCredentials();
+  const base = firestoreEndpoint();
+  if (!fb || !base) return localSaved;
+  try {
+    const resp = await fetch(`${base}:runQuery`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${fb.idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'invitations' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'recipient' },
+              op: 'EQUAL',
+              value: { stringValue: fb.email },
+            },
+          },
+          limit: 50,
+        },
+      }),
+    });
+    if (!resp.ok) return localSaved;
+    const rows = (await resp.json()) as Array<{
+      document?: {
+        name?: string;
+        createTime?: string;
+        fields?: {
+          sender?: { stringValue?: string };
+          link?: { stringValue?: string };
+          accepted?: { booleanValue?: boolean };
+        };
+      };
+    }>;
+    const remote: OnlineInvitation[] = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const doc = row.document;
+      const id = doc?.name?.split('/').pop();
+      const sender = doc?.fields?.sender?.stringValue;
+      const link = doc?.fields?.link?.stringValue;
+      if (!id || !sender || !link) continue;
+      remote.push({
+        id,
+        sender,
+        link,
+        accepted: Boolean(doc.fields?.accepted?.booleanValue),
+      });
+    }
+    const remoteLinks = new Set(remote.map(item => item.link));
+    return [...remote, ...localSaved.filter(item => !remoteLinks.has(item.link))];
+  } catch {
+    return localSaved;
+  }
+}
+
+export async function webFirebaseAccept(id: string): Promise<void> {
+  if (!/^[a-f0-9]{64}$/.test(id)) return;
+  const fb = await getWebFirebaseCredentials();
+  const base = firestoreEndpoint();
+  if (!fb || !base) throw new Error('Firebase Web session is not active.');
+  const resp = await fetch(
+    `${base}/invitations/${encodeURIComponent(id)}?updateMask.fieldPaths=accepted&currentDocument.exists=true`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${fb.idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ fields: { accepted: { booleanValue: true } } }),
+    },
+  );
+  if (!resp.ok) throw new Error(`Could not accept invitation (HTTP ${resp.status}).`);
+}
+
+export async function webFirebaseDismiss(id: string): Promise<void> {
+  if (!/^[a-f0-9]{64}$/.test(id)) {
+    removeWebSavedInvitation(id);
+    return;
+  }
+  const fb = await getWebFirebaseCredentials();
+  const base = firestoreEndpoint();
+  if (!fb || !base) throw new Error('Firebase Web session is not active.');
+  const resp = await fetch(`${base}/invitations/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${fb.idToken}` },
+  });
+  if (!resp.ok && resp.status !== 404) {
+    throw new Error(`Could not dismiss invitation (HTTP ${resp.status}).`);
+  }
+}
+
 export async function connectWebWorkspace(): Promise<StudioWorkspace> {
   await prepareWebSignIn();
   const token = await authorize();
-  const profile = await fetchUserProfile(token);
+  const [profile, firebase] = await Promise.all([
+    fetchUserProfile(token),
+    authenticateWebFirebase(token),
+  ]);
   const id = await findPrivateFileId(token, 'workspace-v1');
   const nonce = crypto.randomUUID();
   if (!id) {
@@ -202,7 +445,7 @@ export async function connectWebWorkspace(): Promise<StudioWorkspace> {
       activeEnvId: '',
       history: [],
     };
-    session = { token, nonce, baseline: '', profile };
+    session = { token, nonce, baseline: '', profile, firebase };
     return { ...empty, driveSession: nonce };
   }
   const baseline = await (await driveFetch(token, `${FILES}/${encodeURIComponent(id)}?alt=media`)).text();
@@ -214,19 +457,23 @@ export async function connectWebWorkspace(): Promise<StudioWorkspace> {
   ) {
     throw new Error('Unsupported PostDove workspace format.');
   }
-  session = { token, id, nonce, baseline, profile };
+  session = { token, id, nonce, baseline, profile, firebase };
   return { ...workspace, driveSession: nonce };
 }
 
 export async function reconnectWebDrive(): Promise<GoogleAccountProfile | null> {
   await prepareWebSignIn();
   const token = await authorize();
-  const profile = await fetchUserProfile(token);
+  const [profile, firebase] = await Promise.all([
+    fetchUserProfile(token),
+    authenticateWebFirebase(token),
+  ]);
   if (session) {
     session.token = token;
     session.profile = profile;
+    session.firebase = firebase;
   } else {
-    session = { token, nonce: crypto.randomUUID(), baseline: '', profile };
+    session = { token, nonce: crypto.randomUUID(), baseline: '', profile, firebase };
   }
   return profile;
 }
@@ -830,7 +1077,7 @@ export async function webShareEnabled(args: {
       encodedPairings,
     );
   }
-  return null;
+  return webFirebaseNotify(targetEmail, sharedFileId);
 }
 
 export async function webDisconnectPairing(email: string): Promise<void> {

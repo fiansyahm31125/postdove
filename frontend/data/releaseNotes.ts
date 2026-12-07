@@ -14,6 +14,30 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.7',
+    title: 'Web Firestore Invitations & Shared Drive Access',
+    date: '2026-12-07',
+    summary: 'Live Firestore invitation notifications on PostDove Web, faster 10s polling, and Web shared Drive file authorization.',
+    items: [
+      {
+        category: 'new',
+        text: 'Live Firebase/Firestore invitation notifications, Accept/Decline, and outgoing invite alerts now work on PostDove Web.',
+      },
+      {
+        category: 'new',
+        text: 'Added "Allow access to this file" Google Drive shared-file authorization flow for PostDove Web recipients.',
+      },
+      {
+        category: 'improved',
+        text: 'Faster 10-second invitation polling and instant refresh when opening the header Notifications bell.',
+      },
+      {
+        category: 'fixed',
+        text: 'Fixed DRIVE_FILE_ACCESS detection on Web errors so the authorization button appears reliably.',
+      },
+    ],
+  },
+  {
     version: '0.2.6',
     title: 'Header Notifications & Invite Reliability Fix',
     date: '2026-12-07',
