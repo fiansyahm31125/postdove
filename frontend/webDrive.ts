@@ -84,7 +84,16 @@ async function driveFetch(token: string, url: string, options?: RequestInit) {
   const response = await fetch(url, { ...options, headers, redirect: 'error' });
   if (response.status === 401) throw new Error('Google Drive session expired. Sign in again.');
   if (response.status === 412) throw new Error('The workspace changed in Drive. Reopen it before saving.');
-  if (!response.ok) throw new Error(`Google Drive returned HTTP ${response.status}.`);
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const errJson = (await response.json()) as { error?: { message?: string } };
+      if (errJson?.error?.message) detail = `: ${errJson.error.message}`;
+    } catch {
+      // ignore body parse failure
+    }
+    throw new Error(`Google Drive returned HTTP ${response.status}${detail}`);
+  }
   return response;
 }
 
@@ -761,15 +770,35 @@ export async function webShareEnabled(args: {
     const folder = await rootFolderId(token, true);
     metadata.parents = folder ? [folder] : ['root'];
     sharedFileId = await uploadMultipartJson(token, 'POST', UPLOAD, metadata, encodedSnap);
-    await driveFetch(
-      token,
+    const permBody = JSON.stringify({ type: 'user', role: 'writer', emailAddress: targetEmail });
+    const permResp = await fetch(
       `${FILES}/${encodeURIComponent(sharedFileId)}/permissions?fields=id&sendNotificationEmail=false`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'user', role: 'writer', emailAddress: targetEmail }),
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: permBody,
       },
     );
+    if (permResp.status === 400) {
+      await driveFetch(
+        token,
+        `${FILES}/${encodeURIComponent(sharedFileId)}/permissions?fields=id&sendNotificationEmail=true`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: permBody,
+        },
+      );
+    } else if (!permResp.ok) {
+      let detail = '';
+      try {
+        const errJson = (await permResp.json()) as { error?: { message?: string } };
+        if (errJson?.error?.message) detail = `: ${errJson.error.message}`;
+      } catch {
+        // ignore
+      }
+      throw new Error(`Google Drive returned HTTP ${permResp.status}${detail}`);
+    }
   }
 
   const nextPairings = [

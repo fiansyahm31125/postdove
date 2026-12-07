@@ -28,10 +28,33 @@ pub(crate) fn client() -> Result<Client, String> {
 
 pub(crate) async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, String> {
     if !response.status().is_success() {
-        return Err(format!(
-            "The service returned HTTP {}.",
-            response.status().as_u16()
-        ));
+        let code = response.status().as_u16();
+        let mut err_bytes = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let remaining = 4096usize.saturating_sub(err_bytes.len());
+            if remaining == 0 {
+                break;
+            }
+            err_bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        }
+        if let Ok(json_err) = serde_json::from_slice::<Value>(&err_bytes) {
+            if let Some(msg) = json_err["error"]["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                let short = if msg.len() > 220 { &msg[..220] } else { msg };
+                return Err(format!("HTTP {code}: {short}"));
+            }
+        }
+        if let Ok(raw_text) = std::str::from_utf8(&err_bytes) {
+            let trimmed = raw_text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('<') {
+                let short = if trimmed.len() > 160 { &trimmed[..160] } else { trimmed };
+                return Err(format!("HTTP {code}: {short}"));
+            }
+        }
+        return Err(format!("The service returned HTTP {code}."));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response

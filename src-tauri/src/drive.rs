@@ -365,11 +365,9 @@ async fn publish_pairing(
     fallback_email: Option<&str>,
 ) -> Result<String, String> {
     let timestamp = now_epoch_ms()?;
-    let mut etag = None;
     if let Some(id) = previous {
-        let (prior, prior_etag, meta) =
+        let (prior, _, meta) =
             read_snapshot_file_with_meta(token, &file_id(id)?).await?;
-        etag = prior_etag;
         if !force {
             if let Some(conflict) = find_pairing_conflict(
                 &prior,
@@ -457,7 +455,7 @@ async fn publish_pairing(
         &endpoint,
         &metadata,
         &content,
-        if force { None } else { etag },
+        None,
     )
     .await
 }
@@ -994,15 +992,6 @@ pub async fn drive_share_enabled(
         Some(&email),
     )
     .await?;
-    pairings.retain(|pairing| pairing.email != email);
-    pairings.push(OnlinePairing {
-        email: email.clone(),
-        folder_ids: enabled,
-        file_id: id.clone(),
-    });
-    pairings.sort_by(|a, b| a.email.cmp(&b.email));
-    save_drive_pairings(&http, &token, file, &pairings).await?;
-
     let permissions = recipient_permissions(&http, &token, &id, &email).await?;
     if permissions.is_empty() {
         let response = http
@@ -1013,6 +1002,19 @@ pub async fn drive_share_enabled(
             .send()
             .await
             .map_err(|_| "Could not grant Editor access.")?;
+        let response = if response.status() == StatusCode::BAD_REQUEST {
+            // Google Drive returns HTTP 400 with sendNotificationEmail=false for accounts
+            // that require an invite notification email; retry with notification enabled.
+            http.post(format!("{FILES}/{id}/permissions"))
+                .bearer_auth(&token)
+                .query(&[("fields", "id"), ("sendNotificationEmail", "true")])
+                .json(&json!({"type":"user","role":"writer","emailAddress":email}))
+                .send()
+                .await
+                .map_err(|_| "Could not grant Editor access.")?
+        } else {
+            response
+        };
         let _: Value = read_json(response, 32_000).await?;
     } else {
         for (permission, role) in permissions {
@@ -1034,6 +1036,14 @@ pub async fn drive_share_enabled(
             let _: Value = read_json(response, 32_000).await?;
         }
     }
+    pairings.retain(|pairing| pairing.email != email);
+    pairings.push(OnlinePairing {
+        email: email.clone(),
+        folder_ids: enabled,
+        file_id: id.clone(),
+    });
+    pairings.sort_by(|a, b| a.email.cmp(&b.email));
+    save_drive_pairings(&http, &token, file, &pairings).await?;
     Ok(crate::firebase::notify(&firebase, &email, &id).await.err())
 }
 

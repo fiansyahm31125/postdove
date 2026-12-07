@@ -106,6 +106,17 @@ type VariableEdit = {
   scope: { environment: string } | { folder: string };
 };
 
+type AppNotification = {
+  id: string;
+  kind: 'conflict' | 'sync' | 'info';
+  title: string;
+  detail: string;
+  email?: string;
+  timestamp: number;
+  read: boolean;
+  requestId?: string;
+};
+
 function enabledVariable(variables: EnvironmentVariable[] | undefined, name: string) {
   return variables?.findLast(variable => variable.enabled && variable.key.trim() === name);
 }
@@ -660,9 +671,54 @@ export default function App({
   }, [viewerAddress]);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [notifMenuOpen, setNotifMenuOpen] = useState(false);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [notifBusyId, setNotifBusyId] = useState<string | null>(null);
+  const [notifToast, setNotifToast] = useState<{ title: string; detail: string } | null>(null);
+  const seenInvitationIds = useRef<Set<string>>(new Set());
+  const invitationsInitialized = useRef(false);
   const [accountProfile, setAccountProfile] = useState<GoogleAccountProfile | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
   const [sharingMenuOpen, setSharingMenuOpen] = useState(false);
+  const pushNotification = useCallback((item: Omit<AppNotification, 'id' | 'timestamp' | 'read'>) => {
+    setNotifications(prev => [
+      { ...item, id: uid('notif'), timestamp: Date.now(), read: false },
+      ...prev,
+    ].slice(0, 30));
+    setNotifToast({ title: item.title, detail: item.email ? `${item.email} · ${item.detail}` : item.detail });
+  }, []);
+  const unreadNotifCount = pendingInvitations + notifications.filter(item => !item.read).length;
+
+  useEffect(() => {
+    if (!notifToast) return;
+    const t = window.setTimeout(() => setNotifToast(null), 6000);
+    return () => window.clearTimeout(t);
+  }, [notifToast]);
+
+  useEffect(() => {
+    const pendingList = invitations.filter(inv => !inv.accepted);
+    if (!invitationsInitialized.current) {
+      if (invitations.length > 0) {
+        invitationsInitialized.current = true;
+        for (const inv of invitations) seenInvitationIds.current.add(inv.id);
+        if (pendingList.length > 0) {
+          setNotifToast({
+            title: 'New Online Sharing invitation',
+            detail: `${pendingList[0].sender} invited you to collaborate.`,
+          });
+        }
+      }
+      return;
+    }
+    const newlyArrived = pendingList.filter(inv => !seenInvitationIds.current.has(inv.id));
+    for (const inv of invitations) seenInvitationIds.current.add(inv.id);
+    if (newlyArrived.length > 0) {
+      setNotifToast({
+        title: 'New Online Sharing invitation',
+        detail: `${newlyArrived[0].sender} invited you to collaborate.`,
+      });
+    }
+  }, [invitations]);
   const [cookiesOpen, setCookiesOpen] = useState(false);
   const [cookies, setCookies] = useState<StoredCookie[]>(() => initial.cookies ?? []);
   const [autoCookies, setAutoCookies] = useState<boolean>(() => initial.autoCookies ?? true);
@@ -747,7 +803,7 @@ export default function App({
         });
       }
     });
-  }, [reportResult]);
+  }, [pushNotification, reportResult]);
 
   const workspaceOpened = useRef(false);
   useEffect(() => {
@@ -862,13 +918,30 @@ export default function App({
         }
         setRequests(current => {
           let changed = false;
+          const syncedNotices: Array<{ email: string; detail: string; requestId: string }> = [];
           const next = current.map(request => {
             const edit = latest.get(request.id);
             if (!edit || request.folderId !== edit.request.folderId || draftsForSync.current[request.id]
                 || (request.appliedOnlineRevision ?? '') >= edit.revision) return request;
             changed = true;
+            if (edit.clientId !== onlineClientId.current) {
+              syncedNotices.push({
+                email: edit.email ?? edit.pairingEmail ?? 'Collaborator',
+                detail: edit.action ?? `Edited ${edit.request.method} "${edit.request.name}"`,
+                requestId: request.id,
+              });
+            }
             return applyOutgoingEditToRequest(request, edit);
           });
+          for (const notice of syncedNotices) {
+            pushNotification({
+              kind: 'sync',
+              title: 'Shared request updated',
+              email: notice.email,
+              detail: notice.detail,
+              requestId: notice.requestId,
+            });
+          }
           return changed ? next : current;
         });
       } catch {
@@ -1118,6 +1191,12 @@ export default function App({
     onOverwrite?: () => void;
     onLoadLatest?: () => void;
   }) => {
+    pushNotification({
+      kind: 'conflict',
+      title: 'Conflict from another computer',
+      email: opts.email,
+      detail: opts.userAction,
+    });
     reportResult({
       action: opts.action,
       ok: false,
@@ -1141,7 +1220,7 @@ export default function App({
           }
         : undefined,
     });
-  }, [reportResult]);
+  }, [pushNotification, reportResult]);
   openConflictAlertRef.current = openConflictAlert;
 
   const pushLocalRequestToDrive = useCallback(async (
@@ -1825,6 +1904,7 @@ export default function App({
         setImportCurlOpen(false);
         setEnvMenuOpen(false);
         setAccountMenuOpen(false);
+        setNotifMenuOpen(false);
         setSharingMenuOpen(false);
       }
     };
@@ -2136,7 +2216,10 @@ export default function App({
               aria-haspopup="menu"
               aria-expanded={accountMenuOpen}
               title={accountProfile?.email ? `Account: ${accountProfile.email}` : 'Account'}
-              onClick={() => setAccountMenuOpen((o) => !o)}
+              onClick={() => {
+                setNotifMenuOpen(false);
+                setAccountMenuOpen((o) => !o);
+              }}
               className="inline-flex items-center gap-1.5 h-[28px] px-2 bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-[12px] font-medium text-ui-ink transition-colors cursor-pointer whitespace-nowrap"
             >
               <span className="relative inline-flex items-center justify-center w-4 h-4 rounded-full bg-ui-accent/20 text-ui-accent text-[10px] font-bold">
@@ -2250,6 +2333,216 @@ export default function App({
                     <LogOut className="w-3.5 h-3.5" />
                     <span>{accountBusy ? 'Signing out...' : 'Sign out'}</span>
                   </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Notifications Bell (right of Account) */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-label={unreadNotifCount > 0 ? `Notifications (${unreadNotifCount} unread)` : 'Notifications'}
+              aria-haspopup="menu"
+              aria-expanded={notifMenuOpen}
+              title="Notifications & Invitations"
+              onClick={() => {
+                setAccountMenuOpen(false);
+                setEnvMenuOpen(false);
+                setNotifMenuOpen((o) => !o);
+              }}
+              className="relative inline-flex items-center justify-center h-[28px] w-[28px] bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-ui-secondary hover:text-ui-ink transition-colors cursor-pointer"
+            >
+              <Bell className={`w-3.5 h-3.5 ${unreadNotifCount > 0 ? 'text-ui-accent' : ''}`} aria-hidden="true" />
+              {unreadNotifCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-ui-accent text-[9.5px] font-bold leading-[15px] text-ui-on-accent text-center tabular-nums animate-pulse">
+                  {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+                </span>
+              )}
+            </button>
+
+            {notifToast && !notifMenuOpen && (
+              <div
+                role="status"
+                className="absolute right-0 mt-2 w-[290px] rounded-[7px] border border-ui-accent/45 bg-ui-surface p-2.5 text-[11.5px] text-ui-ink shadow-2xl z-50"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotifToast(null);
+                      setNotifMenuOpen(true);
+                    }}
+                    className="min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <p className="font-semibold text-ui-accent">{notifToast.title}</p>
+                    <p className="mt-0.5 text-ui-secondary line-clamp-2 break-words">{notifToast.detail}</p>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss notification"
+                    onClick={() => setNotifToast(null)}
+                    className="shrink-0 cursor-pointer rounded p-0.5 text-ui-muted hover:bg-ui-hover hover:text-ui-ink"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {notifMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setNotifMenuOpen(false)}
+                />
+                <div
+                  role="menu"
+                  aria-label="Notifications"
+                  className="absolute right-0 mt-1.5 w-[320px] max-h-[70vh] flex flex-col rounded-[7px] bg-ui-elevated border border-ui-border ide-shadow z-50 text-[12px] overflow-hidden"
+                >
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-ui-border bg-ui-surface/60">
+                    <div className="flex items-center gap-1.5 font-semibold text-ui-ink">
+                      <Bell className="w-3.5 h-3.5 text-ui-accent" aria-hidden="true" />
+                      <span>Notifications</span>
+                      {unreadNotifCount > 0 && (
+                        <span className="rounded-full bg-ui-accent/15 px-1.5 py-0.2 font-mono text-[10px] text-ui-accent">
+                          {unreadNotifCount}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      {notifications.some(n => !n.read) && (
+                        <button
+                          type="button"
+                          onClick={() => setNotifications(prev => prev.map(n => ({ ...n, read: true })))}
+                          className="cursor-pointer rounded px-1.5 py-0.5 text-ui-secondary hover:bg-ui-hover hover:text-ui-ink"
+                        >
+                          Mark read
+                        </button>
+                      )}
+                      {notifications.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setNotifications([])}
+                          className="cursor-pointer rounded px-1.5 py-0.5 text-ui-secondary hover:bg-ui-hover hover:text-ui-ink"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto divide-y divide-ui-border/70">
+                    {invitations.filter(inv => !inv.accepted).map(inv => (
+                      <div key={inv.id} className="p-2.5 space-y-2 bg-ui-accent/5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-semibold text-ui-accent">Online Sharing Invitation</p>
+                            <p className="font-mono text-[11px] text-ui-ink break-all mt-0.5">{inv.sender}</p>
+                            <p className="text-[11px] text-ui-secondary">Invited you to collaborate on a shared collection.</p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={notifBusyId === inv.id}
+                            onClick={async () => {
+                              setNotifBusyId(inv.id);
+                              try {
+                                if (isTauri()) await invoke('firebase_accept', { id: inv.id });
+                                setInvitations(curr => curr.map(item => (item.id === inv.id ? { ...item, accepted: true } : item)));
+                                setNotifMenuOpen(false);
+                                setActiveScreen('workbench');
+                                if (isCompactViewport) setMobileDrawerOpen(true);
+                                else setSidebarOpen(true);
+                              } catch (err) {
+                                reportResult({ action: 'Accept invitation', ok: false, detail: String(err) });
+                              } finally {
+                                setNotifBusyId(null);
+                              }
+                            }}
+                            className="cursor-pointer rounded bg-ui-accent px-2.5 py-1 text-[11px] font-semibold text-ui-on-accent hover:bg-ui-accent-hover disabled:opacity-50"
+                          >
+                            {notifBusyId === inv.id ? 'Accepting…' : 'Accept'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={notifBusyId === inv.id}
+                            onClick={async () => {
+                              setNotifBusyId(inv.id);
+                              try {
+                                if (isTauri()) await invoke('firebase_dismiss', { id: inv.id });
+                                setInvitations(curr => curr.filter(item => item.id !== inv.id));
+                                forgetInvitationSnapshot(inv.id);
+                              } catch (err) {
+                                reportResult({ action: 'Decline invitation', ok: false, detail: String(err) });
+                              } finally {
+                                setNotifBusyId(null);
+                              }
+                            }}
+                            className="cursor-pointer rounded border border-ui-border bg-ui-surface px-2.5 py-1 text-[11px] text-ui-secondary hover:bg-ui-hover hover:text-ui-ink disabled:opacity-50"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {notifications.map(notif => (
+                      <button
+                        key={notif.id}
+                        type="button"
+                        onClick={() => {
+                          setNotifications(prev => prev.map(n => (n.id === notif.id ? { ...n, read: true } : n)));
+                          if (notif.requestId && requestsById.has(notif.requestId)) {
+                            handleSelectRequest(notif.requestId);
+                            setActiveScreen('workbench');
+                          } else {
+                            setOnlineOpen(true);
+                          }
+                          setNotifMenuOpen(false);
+                        }}
+                        className={`w-full text-left p-2.5 hover:bg-ui-hover/70 transition-colors cursor-pointer ${
+                          notif.read ? 'opacity-75' : 'bg-ui-surface/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-[11px] font-semibold ${
+                            notif.kind === 'conflict' ? 'text-ui-amber' : 'text-ui-sky'
+                          }`}>
+                            {notif.title}
+                          </span>
+                          <span className="font-mono text-[10px] text-ui-muted shrink-0">
+                            {new Date(notif.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </div>
+                        {notif.email && (
+                          <p className="font-mono text-[10.5px] text-ui-ink truncate mt-0.5">{notif.email}</p>
+                        )}
+                        <p className="text-[11px] text-ui-secondary line-clamp-2 mt-0.5">{notif.detail}</p>
+                      </button>
+                    ))}
+
+                    {pendingInvitations === 0 && notifications.length === 0 && (
+                      <div className="px-4 py-6 text-center text-[11.5px] text-ui-muted">
+                        No notifications yet.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="border-t border-ui-border bg-ui-surface/60 px-2.5 py-1.5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifMenuOpen(false);
+                        setOnlineOpen(true);
+                      }}
+                      className="cursor-pointer text-[11px] font-medium text-ui-accent hover:underline"
+                    >
+                      Open Online Sharing
+                    </button>
+                  </div>
                 </div>
               </>
             )}

@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.6',
+    title: 'Header Notifications & Invite Reliability Fix',
+    date: '2026-12-07',
+    summary: 'Notification bell next to Account with live invitation toasts, plus Google Drive invite HTTP 400 fix.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added Notification bell button right next to Account with unread badge, live toast popups, inline Accept/Decline for incoming invitations, and collaborative update activity feed.',
+      },
+      {
+        category: 'fixed',
+        text: 'Fixed HTTP 400 error when inviting collaborators on Google Drive by removing incompatible multipart If-Match on shared pairing updates and auto-retrying permission creation with notification email enabled.',
+      },
+      {
+        category: 'improved',
+        text: 'Surfaced exact Google Drive / Firebase API error messages instead of generic HTTP status codes, and deferred saving pairing metadata until permission grant succeeds.',
+      },
+    ],
+  },
+  {
     version: '0.2.5',
     title: 'Web Parity & Online Sharing UX Improvements',
     date: '2026-12-07',
