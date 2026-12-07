@@ -14,6 +14,30 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.8',
+    title: 'Body // Line Comments & Compact Header',
+    date: '2026-12-07',
+    summary: 'Full-line and trailing // comment support across JSON, RAW/TEXT, and XML bodies, plus a cleaner, non-scrolling header.',
+    items: [
+      {
+        category: 'new',
+        text: 'Support for // full-line and trailing inline comments across JSON, RAW/TEXT, and XML request bodies, with Ctrl+/ toggle shortcut.',
+      },
+      {
+        category: 'improved',
+        text: 'Commented lines and trailing // segments are visually dimmed (with variable pills disabled inside comments) and stripped before sending, validating, formatting, or minifying while preserving // inside quoted strings.',
+      },
+      {
+        category: 'improved',
+        text: 'Header navigation (Workbench through MCP) now displays all items without horizontal scrolling.',
+      },
+      {
+        category: 'improved',
+        text: 'Account button now shows a compact initial avatar icon in the header, with user details and Appearance settings moved inside the Account dropdown.',
+      },
+    ],
+  },
+  {
     version: '0.2.7',
     title: 'Web Firestore Invitations & Shared Drive Access',
     date: '2026-12-07',

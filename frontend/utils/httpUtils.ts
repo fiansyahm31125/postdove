@@ -98,6 +98,87 @@ export function environmentForRequest(request: ApiRequest, env: ApiEnvironment |
   };
 }
 
+export function findLineCommentIndex(line: string): number {
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < line.length - 1; i++) {
+    const ch = line[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '/' && line[i + 1] === '/') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function stripTrailingCommasOutsideStrings(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j])) j++;
+      if (j < input.length && (input[j] === '}' || input[j] === ']')) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function stripLineComments(text: string, cleanTrailingCommas = false): string {
+  const lines = text.split('\n');
+  const kept: string[] = [];
+  for (const rawLine of lines) {
+    const hasCR = rawLine.endsWith('\r');
+    const line = hasCR ? rawLine.slice(0, -1) : rawLine;
+    const idx = findLineCommentIndex(line);
+    if (idx === -1) {
+      kept.push(rawLine);
+      continue;
+    }
+    const before = line.slice(0, idx);
+    if (!before.trim()) {
+      // Whole line is commented out -> drop the entire line
+      continue;
+    }
+    kept.push(before.trimEnd() + (hasCR ? '\r' : ''));
+  }
+  const joined = kept.join('\n');
+  if (!cleanTrailingCommas) return joined;
+  return stripTrailingCommasOutsideStrings(joined);
+}
+
 export function resolveRequestPayload(request: ApiRequest, env: ApiEnvironment | undefined) {
   env = environmentForRequest(request, env);
   const interpolatedUrl = interpolateVariables(request.url.trim(), env);
@@ -154,17 +235,19 @@ export function resolveRequestPayload(request: ApiRequest, env: ApiEnvironment |
   let binaryFile: string | undefined;
 
   if (request.bodyMode === 'json') {
-    body = interpolateVariables(request.bodyContent, env);
+    body = interpolateVariables(stripLineComments(request.bodyContent, true), env);
     if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
       headers['Content-Type'] = 'application/json';
     }
   } else if (request.bodyMode === 'xml') {
-    body = interpolateVariables(request.bodyContent, env);
+    body = interpolateVariables(stripLineComments(request.bodyContent, false), env);
     if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
       headers['Content-Type'] = 'application/xml';
     }
   } else if (request.bodyMode === 'raw') {
-    body = interpolateVariables(request.bodyContent, env);
+    const trimmed = request.bodyContent.trimStart();
+    const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
+    body = interpolateVariables(stripLineComments(request.bodyContent, looksLikeJson), env);
   } else if (request.bodyMode === 'form') {
     const activeForm = request.formBody.filter((f) => f.enabled && f.key.trim());
     body = activeForm

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlignLeft, AlertCircle, CheckCircle2, Minimize2 } from 'lucide-react';
-import { extractTemplateVariables } from '../utils/httpUtils';
+import { extractTemplateVariables, findLineCommentIndex, stripLineComments } from '../utils/httpUtils';
 import { VariableText, type VariableActions } from './VariableEditor';
 import { highlightCode } from './ScriptCodeEditor';
 
@@ -49,8 +49,9 @@ export function JsonCodeEditor({
       return { valid: true, message: '' };
     }
     try {
-      // Replace {{variables}} with 0 so both quoted ("{{a}}") and unquoted ({{utc}}) templates validate as JSON
-      const sanitized = value.replace(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g, '0');
+      // Strip // comments & dangling commas, then replace {{variables}} with 0 so JSON validates cleanly
+      const uncommented = stripLineComments(value, true);
+      const sanitized = uncommented.replace(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g, '0');
       JSON.parse(sanitized);
       return { valid: true, message: 'Valid JSON' };
     } catch (err) {
@@ -83,13 +84,34 @@ export function JsonCodeEditor({
       requestAnimationFrame(() => {
         target.selectionStart = target.selectionEnd = start + 2;
       });
+    } else if ((e.metaKey || e.ctrlKey) && (e.key === '/' || e.code === 'Slash' || e.code === 'NumpadDivide')) {
+      e.preventDefault();
+      const target = e.currentTarget;
+      const start = target.selectionStart;
+      const end = target.selectionEnd;
+      const lineStart = start === 0 ? 0 : value.lastIndexOf('\n', start - 1) + 1;
+      const lineEndIdx = value.indexOf('\n', end);
+      const lineEnd = lineEndIdx === -1 ? value.length : lineEndIdx;
+      const block = value.slice(lineStart, lineEnd);
+      const blockLines = block.split('\n');
+      const allCommented = blockLines.every(l => !l.trim() || /^\s*\/\//.test(l));
+      const toggled = blockLines.map(l => {
+        if (!l.trim()) return l;
+        return allCommented ? l.replace(/^(\s*)\/\/\s?/, '$1') : l.replace(/^(\s*)/, '$1//');
+      }).join('\n');
+      const nextValue = value.slice(0, lineStart) + toggled + value.slice(lineEnd);
+      onChange(nextValue);
+      requestAnimationFrame(() => {
+        target.selectionStart = lineStart;
+        target.selectionEnd = lineStart + toggled.length;
+      });
     }
   };
 
   const handleFormat = () => {
     if (!value.trim()) return;
     try {
-      const parsed = JSON.parse(value);
+      const parsed = JSON.parse(stripLineComments(value, true));
       onChange(JSON.stringify(parsed, null, 2));
     } catch {
       // Keep current value if invalid JSON
@@ -99,7 +121,7 @@ export function JsonCodeEditor({
   const handleMinify = () => {
     if (!value.trim()) return;
     try {
-      const parsed = JSON.parse(value);
+      const parsed = JSON.parse(stripLineComments(value, true));
       onChange(JSON.stringify(parsed));
     } catch {
       // Keep current value if invalid JSON
@@ -175,21 +197,46 @@ export function JsonCodeEditor({
         {showPreview && variableActions ? (
           <div ref={previewRef} onScroll={event => handleScroll(event.currentTarget)}
             className="min-w-0 flex-1 overflow-auto whitespace-pre bg-ui-canvas px-3 py-2.5 font-mono text-[13px] leading-[20px] text-ui-ink">
-            <VariableText value={value} actions={variableActions} onEditText={() => setEditing(true)} />
+            {value.split('\n').map((line, lineIdx, arr) => {
+              const commentIdx = findLineCommentIndex(line);
+              const nl = lineIdx < arr.length - 1 ? '\n' : '';
+              if (commentIdx === -1) {
+                return (
+                  <span key={lineIdx}>
+                    <VariableText value={line} actions={variableActions} onEditText={() => setEditing(true)} />
+                    {nl}
+                  </span>
+                );
+              }
+              const before = line.slice(0, commentIdx);
+              const comment = line.slice(commentIdx);
+              return (
+                <span key={lineIdx}>
+                  {before && (
+                    <VariableText value={before} actions={variableActions} onEditText={() => setEditing(true)} />
+                  )}
+                  <span
+                    className="text-ui-muted opacity-55 italic"
+                    onClick={() => setEditing(true)}
+                  >
+                    {comment}
+                  </span>
+                  {nl}
+                </span>
+              );
+            })}
             {'\u200b'}
           </div>
         ) : (
           <div className="relative flex-1 min-w-0 h-full overflow-hidden">
-            {mode === 'json' && (
-              <pre
-                ref={highlightRef}
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 m-0 px-3 py-2.5 font-mono text-[13px] leading-[20px] text-ui-ink whitespace-pre overflow-hidden"
-              >
-                {highlightCode(value, 'json')}
-                {'\n'}
-              </pre>
-            )}
+            <pre
+              ref={highlightRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 m-0 px-3 py-2.5 font-mono text-[13px] leading-[20px] text-ui-ink whitespace-pre overflow-hidden"
+            >
+              {highlightCode(value, mode)}
+              {'\n'}
+            </pre>
             <textarea
               ref={textareaRef}
               value={value}
@@ -204,12 +251,8 @@ export function JsonCodeEditor({
               autoComplete="off"
               autoCorrect="off"
               autoFocus={editing}
-              style={mode === 'json' ? { WebkitTextFillColor: 'transparent' } : undefined}
-              className={`relative z-10 w-full h-full resize-none px-3 py-2.5 font-mono text-[13px] leading-[20px] placeholder-ui-muted focus:outline-none overflow-auto whitespace-pre ${
-                mode === 'json'
-                  ? 'bg-transparent text-transparent caret-ui-ink selection:bg-ui-accent/30'
-                  : 'bg-ui-canvas text-ui-ink'
-              }`}
+              style={{ WebkitTextFillColor: 'transparent' }}
+              className="relative z-10 w-full h-full resize-none px-3 py-2.5 font-mono text-[13px] leading-[20px] placeholder-ui-muted focus:outline-none overflow-auto whitespace-pre bg-transparent text-transparent caret-ui-ink selection:bg-ui-accent/30"
             />
           </div>
         )}

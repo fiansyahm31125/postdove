@@ -1,6 +1,6 @@
 import { useMemo, useRef } from 'react';
 
-export type HighlightLanguage = 'javascript' | 'curl' | 'python' | 'go' | 'json';
+export type HighlightLanguage = 'javascript' | 'curl' | 'python' | 'go' | 'json' | 'raw';
 
 const JS_KEYWORDS = new Set([
   'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
@@ -32,7 +32,10 @@ const LITERALS = new Set(['true', 'false', 'null', 'undefined', 'True', 'False',
 
 function tokenRegexFor(lang: HighlightLanguage): RegExp {
   if (lang === 'json') {
-    return /("(?:\\.|[^"\\])*"(?=\s*:)|"(?:\\.|[^"\\])*"|\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+    return /("(?:\\.|[^"\\])*"(?=\s*:)|"(?:\\.|[^"\\])*"|\/\/[^\n]*|\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+  }
+  if (lang === 'raw') {
+    return /("(?:\\.|[^"\\])*"|\/\/[^\n]*|\{\{\s*[a-zA-Z0-9_.-]+\s*\}\})/g;
   }
   if (lang === 'curl') {
     return /(#[^\n]*|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}|--?[a-zA-Z-]+|\bcurl\b|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b|\b\d+(?:\.\d+)?\b)/g;
@@ -58,11 +61,13 @@ export function highlightCode(code: string, lang: HighlightLanguage): React.Reac
     let cls = 'text-ui-ink';
 
     if (token.startsWith('//') || token.startsWith('/*') || token.startsWith('#')) {
-      cls = 'text-ui-muted italic';
+      cls = 'text-ui-muted opacity-55 italic';
     } else if (token.startsWith('{{')) {
       cls = 'text-ui-accent font-medium';
     } else if (token.startsWith('"') || token.startsWith("'") || token.startsWith('`')) {
-      if (lang === 'json' && /^\s*:/.test(code.slice(regex.lastIndex))) {
+      if (lang === 'raw') {
+        cls = 'text-ui-ink';
+      } else if (lang === 'json' && /^\s*:/.test(code.slice(regex.lastIndex))) {
         cls = 'text-ui-key';
       } else {
         cls = 'text-ui-string';

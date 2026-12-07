@@ -2051,10 +2051,10 @@ export default function App({
       {/* Top IDE Bar */}
       <header
         data-tauri-drag-region
-        className={`h-[42px] ${isTauri() ? 'pl-3 pr-0' : 'px-3'} bg-ui-surface border-b border-ui-border flex items-center justify-between gap-3 shrink-0 z-30 select-none`}
+        className={`h-[42px] ${isTauri() ? 'pl-3 pr-0' : 'px-3'} bg-ui-surface border-b border-ui-border flex items-center justify-between gap-2 shrink-0 z-30 select-none`}
       >
         {/* Left: Brand & Screen Navigation */}
-        <div className="flex items-center gap-4 min-w-0">
+        <div className="flex items-center gap-3 shrink-0">
           <div data-tauri-drag-region className="flex items-center gap-2 shrink-0">
             {isCompactViewport && activeScreen === 'workbench' && (
               <button
@@ -2075,7 +2075,7 @@ export default function App({
             </span>
           </div>
 
-          <nav className="flex items-center gap-1 overflow-x-auto">
+          <nav className="flex items-center gap-0.5 shrink-0">
             {navItems.map((item) => {
               const active = activeScreen === item.id;
               return (
@@ -2083,7 +2083,7 @@ export default function App({
                   key={item.id}
                   type="button"
                   onClick={() => setActiveScreen(item.id)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
                       ? 'bg-ui-elevated text-ui-ink'
                       : 'text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated/50'
@@ -2121,10 +2121,10 @@ export default function App({
         </div>
 
         {/* Flexible Window Drag Area */}
-        <div data-tauri-drag-region className="flex-1 self-stretch min-w-[16px]" />
+        <div data-tauri-drag-region className="flex-1 self-stretch min-w-[8px]" />
 
         {/* Right: Command Palette + Environment Selector + Window Controls */}
-        <div className={`flex items-center gap-2 shrink-0 ${isTauri() ? 'h-full' : ''}`}>
+        <div className={`flex items-center gap-1.5 shrink-0 ${isTauri() ? 'h-full' : ''}`}>
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -2136,19 +2136,6 @@ export default function App({
           </button>
 
           {/* Environment Dropdown */}
-          <button
-            type="button"
-            aria-label="Settings"
-            aria-haspopup="dialog"
-            title="Settings"
-            onClick={() => {
-              settingsDialog.current?.showModal();
-              setSettingsOpen(true);
-            }}
-            className="inline-flex h-[28px] w-[28px] items-center justify-center rounded border border-ui-border bg-ui-elevated text-ui-secondary hover:bg-ui-hover hover:text-ui-ink focus-visible:outline-ui-accent cursor-pointer"
-          >
-            <Settings className="h-3.5 w-3.5" />
-          </button>
           <div className="relative">
             <button
               type="button"
@@ -2220,24 +2207,19 @@ export default function App({
               title={accountProfile?.email ? `Account: ${accountProfile.email}` : 'Account'}
               onClick={() => {
                 setNotifMenuOpen(false);
+                setEnvMenuOpen(false);
                 setAccountMenuOpen((o) => !o);
               }}
-              className="inline-flex items-center gap-1.5 h-[28px] px-2 bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-[12px] font-medium text-ui-ink transition-colors cursor-pointer whitespace-nowrap"
+              className="relative inline-flex items-center justify-center h-[28px] w-[28px] bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-[12px] font-medium text-ui-ink transition-colors cursor-pointer"
             >
-              <span className="relative inline-flex items-center justify-center w-4 h-4 rounded-full bg-ui-accent/20 text-ui-accent text-[10px] font-bold">
-                {accountProfile?.email?.[0]?.toUpperCase() || <User className="w-3 h-3" />}
-                {true && (
-                  <span
-                    className={`absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full ring-1 ring-ui-surface ${
-                      driveConnected ? 'bg-ui-green' : 'bg-ui-amber'
-                    }`}
-                  />
-                )}
+              <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-ui-accent/20 text-ui-accent text-[11px] font-bold">
+                {accountProfile?.email?.[0]?.toUpperCase() || <User className="w-3.5 h-3.5" />}
               </span>
-              <span className="hidden lg:inline max-w-[110px] truncate">
-                {accountProfile?.name || accountProfile?.email?.split('@')[0] || 'Account'}
-              </span>
-              <ChevronDown className="w-3 h-3 text-ui-secondary" />
+              <span
+                className={`absolute bottom-0.5 right-0.5 w-1.5 h-1.5 rounded-full ring-1 ring-ui-surface ${
+                  driveConnected ? 'bg-ui-green' : 'bg-ui-amber'
+                }`}
+              />
             </button>
 
             {accountMenuOpen && (
@@ -2296,6 +2278,20 @@ export default function App({
                   >
                     <Cloud className="w-3.5 h-3.5 text-ui-sky" />
                     <span>{driveConnected ? 'Reconnect Google Drive' : 'Connect Google Drive'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      settingsDialog.current?.showModal();
+                      setSettingsOpen(true);
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-left text-ui-secondary hover:text-ui-ink hover:bg-ui-border/70 cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    <span>Appearance</span>
                   </button>
 
                   {isTauri() && (
