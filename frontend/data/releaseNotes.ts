@@ -14,6 +14,34 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.5',
+    title: 'Web Parity & Online Sharing UX Improvements',
+    date: '2026-12-07',
+    summary: 'Full Web/Desktop Online Sharing parity, inline collection selection in Online Sharing, Copy Share Link, and Google Drive/LAN sharing tooltips.',
+    items: [
+      {
+        category: 'new',
+        text: 'Select collections/folders to share directly inside the Online Sharing modal without leaving the dialog.',
+      },
+      {
+        category: 'new',
+        text: 'Full Online Sharing & conflict alert parity on PostDove Web, plus "What’s new?" changelog modal and Google account profile sync.',
+      },
+      {
+        category: 'new',
+        text: 'Added one-click "Copy link" button on Online Pairings for opening shared collections directly.',
+      },
+      {
+        category: 'improved',
+        text: 'Updated sidebar sharing toggle tooltip to clearly indicate Google Drive & LAN sharing status.',
+      },
+      {
+        category: 'fixed',
+        text: 'Fixed sidebar sharing toggle visibility on Web, false error banner on Web Drive share success, and Online Sharing sync resilience when private workspace baseline differs.',
+      },
+    ],
+  },
+  {
     version: '0.2.4',
     title: 'Collaborative Conflict Guard & What’s New',
     date: '2026-12-07',

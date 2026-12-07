@@ -44,7 +44,7 @@ export type InvitationSnapshot =
 export function OnlinePanel({
   folders, onClose, onRead, invitations, invitationError, onAccept, onDismiss,
   connected, onDriveConnected, invitationSnapshots, onRetryLoad, onSyncDrive,
-  onOpenWebLink, pairings, pairingError, refreshPairings, requests, clientId, knownEditAt,
+  onOpenWebLink, onToggleFolderSharing, lockedFolderIds, pairings, pairingError, refreshPairings, requests, clientId, knownEditAt,
 }: {
   folders: CollectionFolder[];
   onClose: () => void;
@@ -59,6 +59,8 @@ export function OnlinePanel({
   onRetryLoad: (id: string) => void;
   onSyncDrive: () => Promise<void>;
   onOpenWebLink?: (link: string, snapshot: SharedSnapshot) => void;
+  onToggleFolderSharing?: (folder: CollectionFolder) => void;
+  lockedFolderIds?: Set<string>;
   pairings: OnlinePairing[];
   pairingError: string;
   refreshPairings: () => Promise<void>;
@@ -200,14 +202,16 @@ export function OnlinePanel({
           ? await invoke<string | null>('drive_share_enabled', payload)
           : await webShareEnabled(payload);
         if (notificationError) {
-          setStatus(force ? 'Overwrote remote changes and updated Google Drive access.' : 'Google Drive share created.');
+          setStatus(force ? 'Overwrote remote changes and updated Google Drive access.' : 'Editor access was granted. Send the invitation again to retry the notification.');
           setError(notificationError);
         } else {
           setRecipient('');
           setStatus(
             force
               ? 'Overwrote remote changes and updated shared collections.'
-              : 'Enabled collections shared. Invitation available in PostDove.'
+              : isTauri()
+                ? 'Enabled collections shared. Invitation available in PostDove.'
+                : 'Shared on Google Drive! Use "Copy link" below so the recipient can open it directly.'
           );
         }
       } catch (err) {
@@ -371,11 +375,45 @@ export function OnlinePanel({
           event.preventDefault();
           share(recipient);
         }}>
-          <p className="text-ui-secondary">
-            {enabledFolderIds.length
-              ? `${enabledFolderIds.length} enabled ${enabledFolderIds.length === 1 ? 'collection or folder' : 'collections or folders'} will be shared.`
-              : 'Turn on sharing next to a collection or folder in the sidebar.'}
-          </p>
+          <div className="space-y-2">
+            <p className="text-ui-secondary">
+              {enabledFolderIds.length
+                ? `${enabledFolderIds.length} enabled ${enabledFolderIds.length === 1 ? 'collection or folder' : 'collections or folders'} will be shared.`
+                : 'Select at least one collection or folder to share:'}
+            </p>
+            {onToggleFolderSharing && folders.length > 0 && (
+              <div className="max-h-36 space-y-1 overflow-y-auto rounded border border-ui-border bg-ui-canvas/60 p-2">
+                {folders.map(folder => {
+                  const locked = Boolean(lockedFolderIds?.has(folder.id));
+                  const checked = Boolean(folder.lanShared) || locked;
+                  return (
+                    <label
+                      key={folder.id}
+                      className={`flex items-center justify-between gap-2 rounded px-1.5 py-1 text-[12px] ${
+                        locked ? 'opacity-75 cursor-not-allowed' : 'cursor-pointer hover:bg-ui-hover'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={locked || !!busy}
+                          onChange={() => onToggleFolderSharing(folder)}
+                          className="accent-ui-accent"
+                        />
+                        <span className="truncate text-ui-ink">
+                          {folder.desktopParent ? `↳ ${folder.name}` : folder.name}
+                        </span>
+                      </span>
+                      {locked && (
+                        <span className="shrink-0 font-mono text-[10px] text-ui-green">Paired</span>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </div>
           <label className="grid gap-1">Recipient’s Google email
             <input type="email" required className={inputStyle} value={recipient} disabled={!!busy}
               onChange={event => setRecipient(event.target.value)} />

@@ -283,7 +283,15 @@ export function Sidebar({
             aria-label={`Sharing for ${folder.name}`}
             aria-pressed={Boolean(folder.lanShared) || lockedFolderIds.has(folder.id)}
             disabled={lockedFolderIds.has(folder.id) || (Boolean(folder.lanShared) && sharingStatusUnavailable)}
-            title={folder.lanShared ? (lanSharing ? 'Online on LAN · Click to stop sharing' : 'Sharing enabled · Start LAN Sharing to go online') : 'Share this folder over LAN'}
+            title={
+              lockedFolderIds.has(folder.id)
+                ? 'Shared via Google Drive (Online Sharing) — disconnect pairing to disable'
+                : folder.lanShared
+                  ? (lanSharing
+                    ? 'Shared on LAN & ready for Google Drive · Click to disable'
+                    : 'Sharing enabled for Google Drive & LAN · Click to disable')
+                  : 'Enable sharing for Google Drive & LAN'
+            }
             onClick={() => onToggleFolderSharing(folder)}
             className={`shrink-0 cursor-pointer rounded p-0.5 hover:bg-ui-border focus-visible:outline-ui-accent disabled:cursor-not-allowed ${
               (lockedFolderIds.has(folder.id) || (folder.lanShared && lanSharing)) ? 'text-ui-green' : folder.lanShared ? 'text-ui-accent' : 'text-ui-muted hover:text-ui-ink'

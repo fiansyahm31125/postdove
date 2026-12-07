@@ -389,7 +389,7 @@ export default function App({
         }
       }
       setDriveConnected(true);
-      await saveDesktopWorkspace(lastSnapshot.current);
+      await saveDesktopWorkspace(lastSnapshot.current).catch(() => {});
       await refreshPairings();
       const current = isTauri()
         ? await invoke<OnlineInvitation[]>('firebase_invitations')
@@ -2277,7 +2277,7 @@ export default function App({
                   onCreateFolder={handleCreateFolder}
                   onDeleteFolder={handleDeleteFolder}
                   onReorderFolder={handleReorderFolder}
-                  onToggleFolderSharing={isTauri() ? toggleFolderSharing : undefined}
+                  onToggleFolderSharing={toggleFolderSharing}
                   lockedFolderIds={lockedFolderIds}
                   sharingStatusUnavailable={!pairingsLoaded || !!pairingError}
                   lanSharing={Boolean(lanSharing)}
@@ -2321,7 +2321,7 @@ export default function App({
                     onCreateFolder={handleCreateFolder}
                     onDeleteFolder={handleDeleteFolder}
                     onReorderFolder={handleReorderFolder}
-                    onToggleFolderSharing={isTauri() ? toggleFolderSharing : undefined}
+                    onToggleFolderSharing={toggleFolderSharing}
                   lockedFolderIds={lockedFolderIds}
                   sharingStatusUnavailable={!pairingsLoaded || !!pairingError}
                     lanSharing={Boolean(lanSharing)}
@@ -2758,6 +2758,7 @@ export default function App({
       {onlineOpen && <OnlinePanel folders={folders}
         pairings={pairings} pairingError={pairingError} refreshPairings={refreshPairings}
         clientId={onlineClientId.current} knownEditAt={knownEditAt}
+        onToggleFolderSharing={toggleFolderSharing} lockedFolderIds={lockedFolderIds}
         requests={requests} onClose={() => setOnlineOpen(false)} onRead={snapshot => {
         setManualOnlineSnapshot(snapshot);
         if (!snapshot) return;

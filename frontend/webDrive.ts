@@ -801,7 +801,7 @@ export async function webShareEnabled(args: {
       encodedPairings,
     );
   }
-  return 'Share access granted on Google Drive. Use "Copy share link" so the recipient can open it directly from PostDove Web.';
+  return null;
 }
 
 export async function webDisconnectPairing(email: string): Promise<void> {
