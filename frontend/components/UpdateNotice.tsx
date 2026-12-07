@@ -4,6 +4,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { RefreshCw, Sparkles, X } from 'lucide-react';
+import pkg from '../../package.json';
 import {
   RELEASE_NOTES,
   mergeReleaseNotes,
@@ -15,8 +16,10 @@ import {
 
 export interface AppUpdateState {
   supported: boolean;
+  desktop: boolean;
   version: string;
   update?: Update;
+  webLatest?: { version: string; body?: string; date?: string; url?: string };
   status: string;
   busy: boolean;
   open: boolean;
@@ -27,10 +30,36 @@ export interface AppUpdateState {
   install: () => Promise<void>;
 }
 
+async function fetchGitHubReleasesBrowser(): Promise<GitHubReleasePayload[]> {
+  const resp = await fetch('https://api.github.com/repos/fiansyahm31125/postdove/releases?per_page=8', {
+    headers: { Accept: 'application/vnd.github+json' },
+  });
+  if (!resp.ok) return [];
+  const data = (await resp.json()) as Array<{
+    draft?: boolean;
+    tag_name?: string;
+    name?: string;
+    body?: string;
+    published_at?: string;
+    html_url?: string;
+  }>;
+  return (Array.isArray(data) ? data : [])
+    .filter((rel) => !rel.draft)
+    .map((rel) => ({
+      tag: rel.tag_name ?? '',
+      name: rel.name ?? '',
+      body: rel.body ?? '',
+      publishedAt: rel.published_at ?? '',
+      url: rel.html_url ?? '',
+    }));
+}
+
 export function useAppUpdate(): AppUpdateState {
-  const supported = isTauri();
-  const [version, setVersion] = useState('');
+  const desktop = isTauri();
+  const supported = true;
+  const [version, setVersion] = useState(() => (desktop ? '' : pkg.version));
   const [update, setUpdate] = useState<Update>();
+  const [webLatest, setWebLatest] = useState<AppUpdateState['webLatest']>();
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
@@ -40,6 +69,26 @@ export function useAppUpdate(): AppUpdateState {
     setBusy(true);
     setStatus('Checking for updates…');
     try {
+      if (!desktop) {
+        const list = await fetchGitHubReleasesBrowser().catch(() => []);
+        const latest = list[0];
+        const latestVer = normalizeVersion(latest?.tag ?? '');
+        if (latestVer && latestVer.localeCompare(pkg.version, undefined, { numeric: true }) > 0) {
+          setWebLatest({
+            version: latestVer,
+            body: latest?.body,
+            date: latest?.publishedAt,
+            url: latest?.url,
+          });
+          setStatus(`PostDove v${latestVer} is available on GitHub.`);
+          setOpen(true);
+        } else {
+          setWebLatest(undefined);
+          setStatus('PostDove is up to date.');
+          if (showResult) setOpen(true);
+        }
+        return;
+      }
       const result = await check();
       setUpdate(result ?? undefined);
       setStatus(result ? `PostDove ${result.version} is available.` : 'PostDove is up to date.');
@@ -50,13 +99,16 @@ export function useAppUpdate(): AppUpdateState {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [desktop]);
 
   useEffect(() => {
-    if (!supported) return;
-    void getVersion().then(setVersion).catch(() => setVersion('unknown'));
+    if (desktop) {
+      void getVersion().then(setVersion).catch(() => setVersion(pkg.version));
+    } else {
+      setVersion(pkg.version);
+    }
     void checkUpdate(false);
-  }, [supported, checkUpdate]);
+  }, [desktop, checkUpdate]);
 
   const install = useCallback(async () => {
     if (!update) return;
@@ -74,8 +126,10 @@ export function useAppUpdate(): AppUpdateState {
 
   return {
     supported,
+    desktop,
     version,
     update,
+    webLatest,
     status,
     busy,
     open,
@@ -162,7 +216,9 @@ function WhatsNewModal({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const closeBtn = useRef<HTMLButtonElement>(null);
-  const preferredVersion = normalizeVersion(updater.update?.version ?? updater.version ?? notes[0]?.version ?? '');
+  const preferredVersion = normalizeVersion(
+    updater.update?.version ?? updater.webLatest?.version ?? updater.version ?? notes[0]?.version ?? ''
+  );
   const [selectedVersion, setSelectedVersion] = useState(preferredVersion);
 
   useEffect(() => {
@@ -228,9 +284,9 @@ function WhatsNewModal({
             </div>
             <p className="mt-1 text-[12px] text-ui-secondary">
               Installed: <span className="font-mono text-ui-ink">v{updater.version || '…'}</span>
-              {updater.update ? (
+              {(updater.update ?? updater.webLatest) ? (
                 <span className="ml-2 font-mono text-ui-accent">
-                  · Update v{updater.update.version} ready
+                  · Update v{(updater.update ?? updater.webLatest)!.version} ready
                 </span>
               ) : (
                 <span className="ml-2 text-ui-green">· Up to date</span>
@@ -268,8 +324,8 @@ function WhatsNewModal({
             const isSelected = entry.version === activeEntry.version;
             const isCurrent = entry.version === normalizeVersion(updater.version || '');
             const isAvailable =
-              Boolean(updater.update)
-              && entry.version === normalizeVersion(updater.update?.version ?? '');
+              Boolean(updater.update ?? updater.webLatest)
+              && entry.version === normalizeVersion((updater.update ?? updater.webLatest)?.version ?? '');
             return (
               <button
                 key={entry.version}
@@ -374,15 +430,17 @@ export function UpdateDialog({ updater }: { updater: AppUpdateState }) {
   const [loadingNotes, setLoadingNotes] = useState(false);
 
   const loadRemoteNotes = useCallback(() => {
-    if (!updater.supported) return;
     setLoadingNotes(true);
-    void invoke<GitHubReleasePayload[]>('fetch_release_notes')
+    const fetcher = updater.desktop
+      ? invoke<GitHubReleasePayload[]>('fetch_release_notes')
+      : fetchGitHubReleasesBrowser();
+    void fetcher
       .then((list) => {
         if (Array.isArray(list)) setRemoteReleases(list);
       })
       .catch(() => {})
       .finally(() => setLoadingNotes(false));
-  }, [updater.supported]);
+  }, [updater.desktop]);
 
   useEffect(() => {
     if (updater.open || updater.whatsNewOpen) {
@@ -392,26 +450,28 @@ export function UpdateDialog({ updater }: { updater: AppUpdateState }) {
 
   const notes = useMemo(() => {
     const mergedRemote = [...remoteReleases];
-    if (updater.update) {
-      const updateTag = `v${normalizeVersion(updater.update.version)}`;
+    const avail = updater.update ?? updater.webLatest;
+    if (avail) {
+      const updateTag = `v${normalizeVersion(avail.version)}`;
       if (!mergedRemote.some((item) => normalizeVersion(item.tag ?? '') === normalizeVersion(updateTag))) {
         mergedRemote.unshift({
           tag: updateTag,
           name: `Postdove ${updateTag}`,
-          body: updater.update.body ?? '',
-          publishedAt: updater.update.date,
+          body: avail.body ?? '',
+          publishedAt: avail.date,
         });
       }
     }
     return mergeReleaseNotes(mergedRemote, updater.version);
-  }, [remoteReleases, updater.update, updater.version]);
+  }, [remoteReleases, updater.update, updater.webLatest, updater.version]);
 
   const highlightEntry = useMemo(() => {
-    const target = normalizeVersion(updater.update?.version ?? updater.version ?? '');
+    const target = normalizeVersion(updater.update?.version ?? updater.webLatest?.version ?? updater.version ?? '');
     return notes.find((entry) => entry.version === target) ?? notes[0];
-  }, [notes, updater.update, updater.version]);
+  }, [notes, updater.update, updater.webLatest, updater.version]);
 
-  if (!updater.supported) return null;
+  const hasAvailUpdate = Boolean(updater.update ?? updater.webLatest);
+  const availVersion = (updater.update ?? updater.webLatest)?.version;
 
   return (
     <>
@@ -424,12 +484,12 @@ export function UpdateDialog({ updater }: { updater: AppUpdateState }) {
             <p className="font-semibold">PostDove v{updater.version || '…'}</p>
             <span
               className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
-                updater.update
+                hasAvailUpdate
                   ? 'bg-ui-accent/15 text-ui-accent'
                   : 'bg-ui-green/15 text-ui-green'
               }`}
             >
-              {updater.update ? `v${updater.update.version} available` : 'Up to date'}
+              {hasAvailUpdate ? `v${availVersion} available` : 'Up to date'}
             </span>
           </div>
 

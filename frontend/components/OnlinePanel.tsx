@@ -1,9 +1,17 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState } from 'react';
-import { Cloud, CheckCircle2, RefreshCw, AlertTriangle, X } from 'lucide-react';
+import { Cloud, Check, CheckCircle2, Copy, RefreshCw, AlertTriangle, X } from 'lucide-react';
 import type { ApiRequest, CollectionFolder } from '../types/api';
 import type { SharedSnapshot } from './LanPanel';
 import { parseOnlineConflict, type OnlineConflictPayload } from '../utils/onlineConflict';
+import {
+  getWebProfile,
+  isWebDriveConnected,
+  removeWebSavedInvitation,
+  webDisconnectPairing,
+  webReadSharedSnapshot,
+  webShareEnabled,
+} from '../webDrive';
 
 const actionStyle = 'cursor-pointer rounded border border-ui-border bg-ui-elevated px-3 py-1.5 hover:bg-ui-hover disabled:cursor-not-allowed disabled:opacity-50';
 const primaryStyle = 'cursor-pointer rounded border border-transparent bg-ui-accent px-3 py-1.5 font-medium text-ui-on-accent hover:bg-ui-accent-hover disabled:cursor-not-allowed disabled:opacity-50';
@@ -18,6 +26,7 @@ interface GoogleProfile {
 export interface OnlinePairing {
   email: string;
   folderIds: string[];
+  fileId?: string;
 }
 
 export interface OnlineInvitation {
@@ -35,7 +44,7 @@ export type InvitationSnapshot =
 export function OnlinePanel({
   folders, onClose, onRead, invitations, invitationError, onAccept, onDismiss,
   connected, onDriveConnected, invitationSnapshots, onRetryLoad, onSyncDrive,
-  pairings, pairingError, refreshPairings, requests, clientId, knownEditAt,
+  onOpenWebLink, pairings, pairingError, refreshPairings, requests, clientId, knownEditAt,
 }: {
   folders: CollectionFolder[];
   onClose: () => void;
@@ -49,6 +58,7 @@ export function OnlinePanel({
   invitationSnapshots: Record<string, InvitationSnapshot>;
   onRetryLoad: (id: string) => void;
   onSyncDrive: () => Promise<void>;
+  onOpenWebLink?: (link: string, snapshot: SharedSnapshot) => void;
   pairings: OnlinePairing[];
   pairingError: string;
   refreshPairings: () => Promise<void>;
@@ -71,6 +81,7 @@ export function OnlinePanel({
   const options = useRef<HTMLDetailsElement>(null);
   const didAutoSync = useRef(false);
   const [disconnect, setDisconnect] = useState<string>();
+  const [copiedEmail, setCopiedEmail] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<{
     recipientEmail: string;
     conflict: OnlineConflictPayload;
@@ -84,7 +95,9 @@ export function OnlinePanel({
     setStatus('');
     try {
       await onSyncDrive();
-      const nextProfile = await invoke<GoogleProfile | null>('google_profile').catch(() => null);
+      const nextProfile = isTauri()
+        ? await invoke<GoogleProfile | null>('google_profile').catch(() => null)
+        : getWebProfile();
       if (nextProfile) setProfile(nextProfile);
       setSyncState('synced');
       setStatus('Synced with Google Drive.');
@@ -100,8 +113,8 @@ export function OnlinePanel({
     dialog.current?.showModal();
     let active = true;
     Promise.all([
-      invoke<GoogleProfile | null>('google_profile'),
-      invoke<boolean>('drive_picker_configured'),
+      isTauri() ? invoke<GoogleProfile | null>('google_profile') : Promise.resolve(getWebProfile()),
+      isTauri() ? invoke<boolean>('drive_picker_configured') : Promise.resolve(false),
     ])
       .then(([next, picker]) => {
         if (!active) return;
@@ -126,7 +139,9 @@ export function OnlinePanel({
     } catch (error) {
       setError(String(error));
       if (connected) {
-        const stillConnected = await invoke<boolean>('google_drive_connected').catch(() => undefined);
+        const stillConnected = isTauri()
+          ? await invoke<boolean>('google_drive_connected').catch(() => undefined)
+          : isWebDriveConnected();
         if (stillConnected === false) {
           onDriveConnected(false);
           setSyncState('disconnected');
@@ -149,7 +164,15 @@ export function OnlinePanel({
     }
     void run('Opening shared folder…', async () => {
       try {
-        showSnapshot(await invoke<SharedSnapshot>('drive_read', { link }));
+        const snapshot = isTauri()
+          ? await invoke<SharedSnapshot>('drive_read', { link })
+          : await webReadSharedSnapshot(link);
+        if (!isTauri() && onOpenWebLink) {
+          onOpenWebLink(link, snapshot);
+          onClose();
+          return;
+        }
+        showSnapshot(snapshot);
       } catch (error) {
         setOpenLink(link);
         if (options.current) options.current.open = true;
@@ -163,7 +186,7 @@ export function OnlinePanel({
     setPendingConflict(null);
     void run(force ? 'Overwriting remote changes…' : 'Publishing and sending invitation…', async () => {
       try {
-        const notificationError = await invoke<string | null>('drive_share_enabled', {
+        const payload = {
           email,
           workspace: {
             folders: folders.filter(folder => folder.lanShared),
@@ -172,9 +195,12 @@ export function OnlinePanel({
           force,
           clientId,
           knownEditAt,
-        });
+        };
+        const notificationError = isTauri()
+          ? await invoke<string | null>('drive_share_enabled', payload)
+          : await webShareEnabled(payload);
         if (notificationError) {
-          setStatus('Editor access was granted. Send the invitation again to retry the notification.');
+          setStatus(force ? 'Overwrote remote changes and updated Google Drive access.' : 'Google Drive share created.');
           setError(notificationError);
         } else {
           setRecipient('');
@@ -275,7 +301,11 @@ export function OnlinePanel({
                 })}>Accept</button>}
               <button type="button" className="cursor-pointer rounded px-2 py-1.5 text-ui-secondary hover:text-ui-ink disabled:opacity-50" disabled={!!busy}
                 onClick={() => void run(invitation.accepted ? 'Removing invitation…' : 'Declining invitation…', async () => {
-                  await invoke('firebase_dismiss', { id: invitation.id });
+                  if (isTauri()) {
+                    await invoke('firebase_dismiss', { id: invitation.id });
+                  } else {
+                    removeWebSavedInvitation(invitation.id);
+                  }
                   onDismiss(invitation.id);
                 })}>{invitation.accepted ? 'Remove' : 'Decline'}</button>
               {invitation.accepted && (needsFileAccess || (!connected && !load)) && <div className="w-full">
@@ -302,23 +332,33 @@ export function OnlinePanel({
             </div>
           );
         })}
-        <details ref={options} className="text-ui-secondary">
-          <summary className="cursor-pointer py-1 text-[12px]">Open another way</summary>
+        <details ref={options} open={!isTauri() || undefined} className="text-ui-secondary">
+          <summary className="cursor-pointer py-1 text-[12px]">
+            {isTauri() ? 'Open another way' : 'Open shared Google Drive link'}
+          </summary>
           <div className="mt-2 space-y-2">
             <label className="grid gap-1">Drive link or invitation
-              <input className={inputStyle} value={openLink} disabled={!!busy} onChange={event => setOpenLink(event.target.value)} />
+              <input className={inputStyle} placeholder="https://drive.google.com/file/d/..." value={openLink} disabled={!!busy} onChange={event => setOpenLink(event.target.value)} />
             </label>
             <div className="flex flex-wrap gap-2">
               <button type="button" className={actionStyle} disabled={!!busy || !connected || !openLink.trim()}
                 onClick={() => openFolder(openLink)}>Open link</button>
               <button type="button" className={actionStyle} disabled={!!busy || !openLink.trim()}
-                onClick={() => void run('Opening Google Drive…', () => invoke('drive_open_in_browser', { link: openLink }))}>Open in Drive</button>
-              <button type="button" className={actionStyle} disabled={!!busy}
-                onClick={() => void run('Opening a JSON snapshot…', async () => {
-                  const snapshot = await invoke<SharedSnapshot | null>('drive_import');
-                  if (snapshot) showSnapshot(snapshot);
-                })}>Import JSON</button>
-              {pickerConfigured && <button type="button" className={actionStyle} disabled={!!busy || !connected}
+                onClick={() => {
+                  if (isTauri()) {
+                    void run('Opening Google Drive…', () => invoke('drive_open_in_browser', { link: openLink }));
+                  } else {
+                    window.open(openLink, '_blank', 'noopener,noreferrer');
+                  }
+                }}>Open in Drive</button>
+              {isTauri() && (
+                <button type="button" className={actionStyle} disabled={!!busy}
+                  onClick={() => void run('Opening a JSON snapshot…', async () => {
+                    const snapshot = await invoke<SharedSnapshot | null>('drive_import');
+                    if (snapshot) showSnapshot(snapshot);
+                  })}>Import JSON</button>
+              )}
+              {isTauri() && pickerConfigured && <button type="button" className={actionStyle} disabled={!!busy || !connected}
                 onClick={() => void run('Waiting for Google Picker…', async () => {
                   const snapshot = await invoke<SharedSnapshot | null>('drive_pick');
                   if (snapshot) showSnapshot(snapshot);
@@ -353,6 +393,25 @@ export function OnlinePanel({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="min-w-0 break-all">{pairing.email}</span>
                 {disconnect !== pairing.email && <div className="flex flex-wrap gap-2">
+                  {pairing.fileId && (
+                    <button
+                      type="button"
+                      className={actionStyle + ' inline-flex items-center gap-1'}
+                      disabled={!!busy}
+                      title="Copy Google Drive share link for PostDove Web or direct open"
+                      onClick={() => {
+                        const shareUrl = `https://drive.google.com/file/d/${pairing.fileId}/view`;
+                        void navigator.clipboard.writeText(shareUrl).then(() => {
+                          setCopiedEmail(pairing.email);
+                          setStatus(`Copied share link for ${pairing.email}.`);
+                          window.setTimeout(() => setCopiedEmail(c => (c === pairing.email ? null : c)), 2000);
+                        }).catch(() => {});
+                      }}
+                    >
+                      {copiedEmail === pairing.email ? <Check size={12} className="text-ui-green" /> : <Copy size={12} />}
+                      <span>{copiedEmail === pairing.email ? 'Copied' : 'Copy link'}</span>
+                    </button>
+                  )}
                   <button type="button" className={actionStyle}
                     disabled={!!busy || !!pairingError || !connected || !enabledFolderIds.length}
                     onClick={() => share(pairing.email)}>Update collections</button>
@@ -367,7 +426,11 @@ export function OnlinePanel({
                   <button type="button" className={primaryStyle} disabled={!!busy || !connected}
                     onClick={() => void run('Disconnecting online pairing…', async () => {
                       try {
-                        await invoke('drive_disconnect_pairing', { email: pairing.email });
+                        if (isTauri()) {
+                          await invoke('drive_disconnect_pairing', { email: pairing.email });
+                        } else {
+                          await webDisconnectPairing(pairing.email);
+                        }
                         setDisconnect(undefined);
                         setStatus('Online pairing disconnected.');
                       } finally {

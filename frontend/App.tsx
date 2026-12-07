@@ -86,6 +86,18 @@ import { DevToolsDrawer, type DevToolsTab } from './components/DevToolsDrawer';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
 import { buildCookieHeader, mergeCapturedCookies } from './utils/cookieJar';
 import { parseOnlineConflict } from './utils/onlineConflict';
+import {
+  addWebSavedInvitation,
+  getWebProfile,
+  getWebSavedInvitations,
+  isWebDriveConnected,
+  reconnectWebDrive,
+  webDrivePairings,
+  webOutgoingEdits,
+  webPushLocalRequest,
+  webReadSharedSnapshot,
+  webSaveSharedRequest,
+} from './webDrive';
 
 type VariableEdit = {
   name: string;
@@ -279,7 +291,10 @@ export default function App({
   }, [requests]);
   const refreshPairings = useCallback(async () => {
     try {
-      setPairings(await invoke<OnlinePairing[]>('drive_pairings'));
+      const list = isTauri()
+        ? await invoke<OnlinePairing[]>('drive_pairings')
+        : await webDrivePairings();
+      setPairings(list);
       setPairingError('');
       setPairingsLoaded(true);
     } catch (error) {
@@ -287,7 +302,6 @@ export default function App({
     }
   }, []);
   useEffect(() => {
-    if (!isTauri()) return;
     void refreshPairings();
     const timer = window.setInterval(() => {
       if (!document.hidden) void refreshPairings();
@@ -295,7 +309,7 @@ export default function App({
     return () => window.clearInterval(timer);
   }, [onlineOpen, refreshPairings]);
   const [manualOnlineSnapshot, setManualOnlineSnapshot] = useState<SharedSnapshot>();
-  const [driveConnected, setDriveConnected] = useState(false);
+  const [driveConnected, setDriveConnected] = useState(() => (!isTauri() ? isWebDriveConnected() : false));
   const [invitationSnapshots, setInvitationSnapshots] = useState<Record<string, InvitationSnapshot>>({});
   const readySnapshots = useRef<Record<string, InvitationSnapshot>>({});
   useEffect(() => { readySnapshots.current = driveConnected ? invitationSnapshots : {}; }, [driveConnected, invitationSnapshots]);
@@ -303,7 +317,10 @@ export default function App({
   const pendingInvitations = invitations.filter(invitation => !invitation.accepted).length;
   const [invitationError, setInvitationError] = useState('');
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri()) {
+      setDriveConnected(isWebDriveConnected());
+      return;
+    }
     let active = true;
     invoke<boolean>('google_drive_connected').then(connected => {
       if (active) setDriveConnected(connected);
@@ -321,7 +338,10 @@ export default function App({
     for (const invitation of jobs) {
       const finish = (result: InvitationSnapshot) => setInvitationSnapshots(current =>
         current[invitation.id] === loading ? { ...current, [invitation.id]: result } : current);
-      invoke<SharedSnapshot>('drive_read', { link: invitation.link })
+      const reader = isTauri()
+        ? invoke<SharedSnapshot>('drive_read', { link: invitation.link })
+        : webReadSharedSnapshot(invitation.link);
+      reader
         .then(snapshot => finish({ status: 'ready', snapshot }))
         .catch(error => finish({ status: 'failed', error: String(error) }));
     }
@@ -355,16 +375,25 @@ export default function App({
 
   const syncOnlineWithDrive = useCallback(async () => {
     try {
-      let connectedNow = await invoke<boolean>('google_drive_connected');
-      if (!connectedNow) {
-        const profile = await invoke<GoogleAccountProfile>('google_login', { drive: true });
-        setAccountProfile(profile);
-        connectedNow = true;
+      if (isTauri()) {
+        let connectedNow = await invoke<boolean>('google_drive_connected');
+        if (!connectedNow) {
+          const profile = await invoke<GoogleAccountProfile>('google_login', { drive: true });
+          setAccountProfile(profile);
+          connectedNow = true;
+        }
+      } else {
+        if (!isWebDriveConnected()) {
+          const profile = await reconnectWebDrive();
+          if (profile) setAccountProfile(profile);
+        }
       }
       setDriveConnected(true);
       await saveDesktopWorkspace(lastSnapshot.current);
       await refreshPairings();
-      const current = await invoke<OnlineInvitation[]>('firebase_invitations');
+      const current = isTauri()
+        ? await invoke<OnlineInvitation[]>('firebase_invitations')
+        : getWebSavedInvitations();
       setInvitations(current);
       setInvitationError('');
       const ids = new Set(current.map(inv => inv.id));
@@ -373,7 +402,9 @@ export default function App({
           .filter(inv => inv.accepted)
           .map(async (inv) => {
             try {
-              const snapshot = await invoke<SharedSnapshot>('drive_read', { link: inv.link });
+              const snapshot = isTauri()
+                ? await invoke<SharedSnapshot>('drive_read', { link: inv.link })
+                : await webReadSharedSnapshot(inv.link);
               return [inv.id, { status: 'ready', snapshot } as InvitationSnapshot] as const;
             } catch (err) {
               return [inv.id, { status: 'failed', error: String(err) } as InvitationSnapshot] as const;
@@ -387,19 +418,22 @@ export default function App({
         return { ...filtered, ...Object.fromEntries(reloadedEntries) };
       });
     } catch (error) {
-      const stillConnected = await invoke<boolean>('google_drive_connected').catch(() => false);
+      const stillConnected = isTauri()
+        ? await invoke<boolean>('google_drive_connected').catch(() => false)
+        : isWebDriveConnected();
       setDriveConnected(stillConnected);
       throw error;
     }
   }, [refreshPairings]);
   useEffect(() => {
-    if (!isTauri()) return;
     let active = true;
     let timer: number;
     async function refresh() {
       try {
-        if (!document.hidden) {
-          const current = await invoke<OnlineInvitation[]>('firebase_invitations');
+        if (!document.hidden && (isTauri() || isWebDriveConnected())) {
+          const current = isTauri()
+            ? await invoke<OnlineInvitation[]>('firebase_invitations')
+            : getWebSavedInvitations();
           if (active) {
             setInvitations(current);
             setInvitationError('');
@@ -413,7 +447,10 @@ export default function App({
             for (const invitation of current) {
               const previous = readySnapshots.current[invitation.id];
               if (!invitation.accepted || previous?.status !== 'ready') continue;
-              void invoke<SharedSnapshot>('drive_read', { link: invitation.link }).then(snapshot => {
+              const reader = isTauri()
+                ? invoke<SharedSnapshot>('drive_read', { link: invitation.link })
+                : webReadSharedSnapshot(invitation.link);
+              void reader.then(snapshot => {
                 if (!active) return;
                 // Detect remote changes affecting active unsaved drafts
                 for (const [draftId, draftReq] of Object.entries(draftsForSync.current)) {
@@ -635,7 +672,10 @@ export default function App({
   useEffect(() => { autoCookiesRef.current = autoCookies; }, [autoCookies]);
 
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri()) {
+      setAccountProfile(getWebProfile());
+      return;
+    }
     let active = true;
     invoke<GoogleAccountProfile | null>('google_profile')
       .then((prof) => {
@@ -768,7 +808,9 @@ export default function App({
     async function sync() {
       try {
         if (document.hidden) return;
-        const edits = await invoke<OutgoingEditItem[]>('drive_outgoing_edits');
+        const edits = isTauri()
+          ? await invoke<OutgoingEditItem[]>('drive_outgoing_edits')
+          : (await webOutgoingEdits()) as OutgoingEditItem[];
         if (!active || !edits.length) return;
         const latest = new Map<string, OutgoingEditItem>();
         for (const edit of edits) {
@@ -1111,13 +1153,16 @@ export default function App({
     if (onlineSaveInFlight.current.has(reqToPush.id)) return;
     onlineSaveInFlight.current.add(reqToPush.id);
     try {
-      const result = await invoke<{ pushed?: number; revision?: string | null }>('drive_push_request', {
-        request: reqToPush,
+      const pushPayload = {
+        request: reqToPush as unknown as Record<string, unknown>,
         expectedRevision: expectedRevision ?? null,
         actionSummary: buildEditActionLabel(reqToPush),
         clientId: onlineClientId.current,
         force: forceOverwrite,
-      });
+      };
+      const result = isTauri()
+        ? await invoke<{ pushed?: number; revision?: string | null }>('drive_push_request', pushPayload)
+        : await webPushLocalRequest(pushPayload);
       if (result.pushed && result.revision) {
         setRequests(prev => prev.map(item =>
           item.id === reqToPush.id
@@ -1145,7 +1190,10 @@ export default function App({
             ? () => void pushLocalRequestToDrive(reqToPush, expectedRevision, true)
             : undefined,
           onLoadLatest: () => {
-            void invoke<OutgoingEditItem[]>('drive_outgoing_edits').then(edits => {
+            const loader = isTauri()
+              ? invoke<OutgoingEditItem[]>('drive_outgoing_edits')
+              : webOutgoingEdits() as Promise<OutgoingEditItem[]>;
+            void loader.then(edits => {
               const latest = edits.find(e => e.request.id === reqToPush.id);
               if (!latest) return;
               setDrafts(prev => {
@@ -1187,7 +1235,7 @@ export default function App({
     const runSave = (force: boolean) => {
       if (onlineSaveInFlight.current.has(targetId)) return;
       onlineSaveInFlight.current.add(targetId);
-      void invoke<SharedSnapshot>('drive_save_request', {
+      const saveArgs = {
         link: invitation.link,
         requestId: targetId.slice(invitation.id.length + 1),
         expected,
@@ -1202,7 +1250,11 @@ export default function App({
         clientId: onlineClientId.current,
         actionSummary: buildEditActionLabel(draft, expected),
         force,
-      }).then(snapshot => {
+      };
+      const saver = isTauri()
+        ? invoke<SharedSnapshot>('drive_save_request', saveArgs)
+        : webSaveSharedRequest(saveArgs);
+      void saver.then(snapshot => {
         setInvitationSnapshots(current => current[invitation.id]
           ? { ...current, [invitation.id]: { status: 'ready', snapshot } }
           : current);
@@ -1290,7 +1342,7 @@ export default function App({
       delete next[activeRequestId];
       return next;
     });
-    if (isTauri() && driveConnected && pairings.some(p => p.folderIds.includes(stamped.folderId))) {
+    if (driveConnected && pairings.some(p => p.folderIds.includes(stamped.folderId))) {
       void pushLocalRequestToDrive(stamped, stamped.appliedOnlineRevision, false);
     }
   }, [activeRequestId, drafts, driveConnected, markChange, pairings, pushLocalRequestToDrive, saveOnlineRequest]);
@@ -2089,7 +2141,7 @@ export default function App({
             >
               <span className="relative inline-flex items-center justify-center w-4 h-4 rounded-full bg-ui-accent/20 text-ui-accent text-[10px] font-bold">
                 {accountProfile?.email?.[0]?.toUpperCase() || <User className="w-3 h-3" />}
-                {isTauri() && (
+                {true && (
                   <span
                     className={`absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full ring-1 ring-ui-surface ${
                       driveConnected ? 'bg-ui-green' : 'bg-ui-amber'
@@ -2124,57 +2176,58 @@ export default function App({
                     <div className="font-mono text-[11px] text-ui-secondary truncate">
                       {accountProfile?.email || (isTauri() ? 'Desktop Session' : 'Web Session')}
                     </div>
-                    {isTauri() && (
-                      <div className="pt-1 flex items-center gap-1.5 text-[11px]">
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            driveConnected ? 'bg-ui-green' : 'bg-ui-amber'
-                          }`}
-                        />
-                        <span className="text-ui-muted">
-                          {driveConnected ? 'Google Drive connected' : 'Google Drive disconnected'}
-                        </span>
-                      </div>
-                    )}
+                    <div className="pt-1 flex items-center gap-1.5 text-[11px]">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          driveConnected ? 'bg-ui-green' : 'bg-ui-amber'
+                        }`}
+                      />
+                      <span className="text-ui-muted">
+                        {driveConnected ? 'Google Drive connected' : 'Google Drive disconnected'}
+                      </span>
+                    </div>
                   </div>
 
-                  {isTauri() && (
-                    <>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={accountBusy}
-                        onClick={async () => {
-                          setAccountBusy(true);
-                          try {
-                            const prof = await invoke<GoogleAccountProfile>('google_login', { drive: true });
-                            setAccountProfile(prof);
-                            setDriveConnected(true);
-                          } finally {
-                            setAccountBusy(false);
-                          }
-                        }}
-                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-left text-ui-secondary hover:text-ui-ink hover:bg-ui-border/70 cursor-pointer disabled:opacity-50"
-                      >
-                        <Cloud className="w-3.5 h-3.5 text-ui-sky" />
-                        <span>{driveConnected ? 'Reconnect Google Drive' : 'Connect Google Drive'}</span>
-                      </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={accountBusy}
+                    onClick={async () => {
+                      setAccountBusy(true);
+                      try {
+                        if (isTauri()) {
+                          const prof = await invoke<GoogleAccountProfile>('google_login', { drive: true });
+                          setAccountProfile(prof);
+                        } else {
+                          const prof = await reconnectWebDrive();
+                          if (prof) setAccountProfile(prof);
+                        }
+                        setDriveConnected(true);
+                      } finally {
+                        setAccountBusy(false);
+                      }
+                    }}
+                    className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-left text-ui-secondary hover:text-ui-ink hover:bg-ui-border/70 cursor-pointer disabled:opacity-50"
+                  >
+                    <Cloud className="w-3.5 h-3.5 text-ui-sky" />
+                    <span>{driveConnected ? 'Reconnect Google Drive' : 'Connect Google Drive'}</span>
+                  </button>
 
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setAccountMenuOpen(false);
-                          void invoke('reset_window_size').catch(() => {});
-                        }}
-                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-left text-ui-secondary hover:text-ui-ink hover:bg-ui-border/70 cursor-pointer"
-                      >
-                        <Columns2 className="w-3.5 h-3.5" />
-                        <span>Reset Auto Window Size</span>
-                      </button>
-                      <div className="my-1 border-t border-ui-border" />
-                    </>
+                  {isTauri() && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        void invoke('reset_window_size').catch(() => {});
+                      }}
+                      className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-left text-ui-secondary hover:text-ui-ink hover:bg-ui-border/70 cursor-pointer"
+                    >
+                      <Columns2 className="w-3.5 h-3.5" />
+                      <span>Reset Auto Window Size</span>
+                    </button>
                   )}
+                  <div className="my-1 border-t border-ui-border" />
 
                   <button
                     type="button"
@@ -2721,6 +2774,17 @@ export default function App({
         }}
         onRetryLoad={forgetInvitationSnapshot}
         onSyncDrive={syncOnlineWithDrive}
+        onOpenWebLink={(link, snapshot) => {
+          const updated = addWebSavedInvitation(link, snapshot.snapshotUpdatedBy || 'Google Drive Link');
+          setInvitations(updated);
+          const added = updated[0];
+          if (added) {
+            setInvitationSnapshots(curr => ({ ...curr, [added.id]: { status: 'ready', snapshot } }));
+          }
+          setActiveScreen('workbench');
+          if (isCompactViewport) setMobileDrawerOpen(true);
+          else setSidebarOpen(true);
+        }}
         onAccept={id => {
           setInvitations(current => current.map(invitation =>
             invitation.id === id ? { ...invitation, accepted: true } : invitation));
@@ -2758,11 +2822,13 @@ export default function App({
             <button
               type="button"
               role="menuitem"
+              disabled={!isTauri()}
               onClick={() => {
+                if (!isTauri()) return;
                 setSharingMenuOpen(false);
                 setLanOpen(true);
               }}
-              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-[5px] text-left hover:bg-ui-elevated transition-colors cursor-pointer"
+              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-[5px] text-left hover:bg-ui-elevated transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <span className="inline-flex items-center gap-2">
                 {lanSharing ? (
@@ -2777,7 +2843,7 @@ export default function App({
                   lanSharing ? 'bg-ui-green/15 text-ui-green' : 'bg-ui-canvas text-ui-muted'
                 }`}
               >
-                {lanSharing === undefined ? '—' : lanSharing ? 'ON' : 'OFF'}
+                {!isTauri() ? 'Desktop' : lanSharing === undefined ? '—' : lanSharing ? 'ON' : 'OFF'}
               </span>
             </button>
             <button
@@ -2809,40 +2875,34 @@ export default function App({
 
       <footer className="h-[28px] px-2.5 bg-ui-surface border-t border-ui-border flex items-center justify-between gap-3 text-[11px] text-ui-secondary select-none shrink-0 overflow-hidden">
         <div className="flex items-center gap-2.5 min-w-0 overflow-hidden whitespace-nowrap">
-          {isTauri() ? (
-            <button
-              type="button"
-              aria-haspopup="menu"
-              aria-expanded={sharingMenuOpen}
-              onClick={() => setSharingMenuOpen((v) => !v)}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-[4px] px-2 py-0.5 transition-colors cursor-pointer ${
-                sharingMenuOpen
-                  ? 'bg-ui-elevated text-ui-ink'
-                  : 'hover:bg-ui-elevated hover:text-ui-ink'
-              }`}
-              title="LAN Sharing & Online Sharing"
-            >
-              <Share2
-                aria-hidden="true"
-                className={`h-3 w-3 ${lanSharing ? 'text-ui-green' : 'text-ui-secondary'}`}
-              />
-              <span>Sharing</span>
-              {lanSharing && <span className="w-1.5 h-1.5 rounded-full bg-ui-green" aria-hidden="true" />}
-              {pendingInvitations > 0 && (
-                <span className="rounded-full bg-ui-accent/20 px-1 font-mono text-[9.5px] text-ui-accent">
-                  {pendingInvitations}
-                </span>
-              )}
-              <ChevronUp
-                aria-hidden="true"
-                className={`h-3 w-3 text-ui-muted transition-transform ${sharingMenuOpen ? 'rotate-180' : ''}`}
-              />
-            </button>
-          ) : (
-            <button type="button" className="hover:text-ui-ink cursor-pointer" onClick={onLogout}>
-              Sign out
-            </button>
-          )}
+          <button
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={sharingMenuOpen}
+            onClick={() => setSharingMenuOpen((v) => !v)}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-[4px] px-2 py-0.5 transition-colors cursor-pointer ${
+              sharingMenuOpen
+                ? 'bg-ui-elevated text-ui-ink'
+                : 'hover:bg-ui-elevated hover:text-ui-ink'
+            }`}
+            title={isTauri() ? 'LAN Sharing & Online Sharing' : 'Online Sharing'}
+          >
+            <Share2
+              aria-hidden="true"
+              className={`h-3 w-3 ${lanSharing ? 'text-ui-green' : 'text-ui-secondary'}`}
+            />
+            <span>Sharing</span>
+            {lanSharing && <span className="w-1.5 h-1.5 rounded-full bg-ui-green" aria-hidden="true" />}
+            {pendingInvitations > 0 && (
+              <span className="rounded-full bg-ui-accent/20 px-1 font-mono text-[9.5px] text-ui-accent">
+                {pendingInvitations}
+              </span>
+            )}
+            <ChevronUp
+              aria-hidden="true"
+              className={`h-3 w-3 text-ui-muted transition-transform ${sharingMenuOpen ? 'rotate-180' : ''}`}
+            />
+          </button>
 
           {activeScreen === 'workbench' && !isCompactViewport && (
             <button
