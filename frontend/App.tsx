@@ -85,6 +85,7 @@ import { CookieManagerModal } from './components/CookieManagerModal';
 import { DevToolsDrawer, type DevToolsTab } from './components/DevToolsDrawer';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
 import { buildCookieHeader, mergeCapturedCookies } from './utils/cookieJar';
+import { parseOnlineConflict } from './utils/onlineConflict';
 
 type VariableEdit = {
   name: string;
@@ -106,6 +107,100 @@ function onlineRequestConfig(source: SharedSnapshot['requests'][number]): Requir
     auth: { type: 'none', bearerToken: '', apiKeyName: '', apiKeyValue: '', apiKeyIn: 'header', basicUsername: '', basicPassword: '' },
     bodyMode: 'none', bodyContent: '', formBody: [], assertions: [],
     ...source.onlineConfig,
+  };
+}
+
+function buildEditActionLabel(
+  draft: Pick<ApiRequest, 'name' | 'method' | 'url' | 'headers' | 'params' | 'auth' | 'bodyMode' | 'bodyContent' | 'formBody' | 'assertions'>,
+  base?: {
+    name?: string;
+    method?: string;
+    url?: string;
+    headers?: string[];
+    parameters?: string[];
+    onlineConfig?: OnlineRequestConfig;
+  },
+): string {
+  const parts: string[] = [];
+  if (base) {
+    if (draft.name !== base.name) parts.push('Name');
+    if (draft.method !== base.method) parts.push('Method');
+    if (draft.url.split(/[?#]/, 1)[0] !== (base.url ?? '').split(/[?#]/, 1)[0]) parts.push('URL');
+    const prevConfig = onlineRequestConfig({
+      id: '',
+      folderId: '',
+      name: base.name ?? '',
+      method: base.method ?? 'GET',
+      url: base.url ?? '',
+      headers: base.headers ?? [],
+      parameters: base.parameters ?? [],
+      onlineConfig: base.onlineConfig,
+    });
+    if (JSON.stringify(draft.headers) !== JSON.stringify(prevConfig.headers)) parts.push('Headers');
+    if (JSON.stringify(draft.params) !== JSON.stringify(prevConfig.params)) parts.push('Params');
+    if (JSON.stringify(draft.auth) !== JSON.stringify(prevConfig.auth)) parts.push('Auth');
+    if (
+      draft.bodyMode !== prevConfig.bodyMode
+      || draft.bodyContent !== prevConfig.bodyContent
+      || JSON.stringify(draft.formBody) !== JSON.stringify(prevConfig.formBody)
+    ) {
+      parts.push('Body');
+    }
+    if (JSON.stringify(draft.assertions) !== JSON.stringify(prevConfig.assertions)) parts.push('Assertions');
+  }
+  const suffix = parts.length ? ` (${parts.join(', ')})` : '';
+  return `Edited ${draft.method} "${draft.name}"${suffix}`;
+}
+
+type OutgoingEditItem = {
+  request: SharedSnapshot['requests'][number];
+  fields: string[];
+  revision: string;
+  email?: string;
+  action?: string;
+  updatedAt?: number;
+  clientId?: string;
+  fileId?: string;
+  pairingEmail?: string;
+};
+
+function mergeOutgoingRows(rows: KeyValueItem[], keys: string[], ignoreCase = false) {
+  const canonical = (key: string) => ignoreCase ? key.toLowerCase() : key;
+  const used = new Set<string>();
+  const next = keys.map(key => {
+    const match = rows.find(row => !used.has(row.id) && canonical(row.key) === canonical(key));
+    if (match) {
+      used.add(match.id);
+      return { ...match, key };
+    }
+    return { id: uid('row'), key, value: '', description: '', enabled: false };
+  });
+  return [...next, ...rows.filter(row => !row.enabled && !used.has(row.id))];
+}
+
+function applyOutgoingEditToRequest(request: ApiRequest, edit: OutgoingEditItem): ApiRequest {
+  const remote = edit.request;
+  const method = remote.method.toUpperCase() as HttpMethod;
+  const fields = new Set(edit.fields);
+  const headers = remote.onlineConfig?.headers ?? (fields.has('headers') ? mergeOutgoingRows(request.headers, remote.headers, true) : request.headers);
+  const params = remote.onlineConfig?.params ?? (fields.has('parameters') ? mergeOutgoingRows(request.params, remote.parameters) : request.params);
+  let url = request.url;
+  if (fields.has('url') && remote.url !== request.url.split(/[?#]/, 1)[0]) {
+    url = remote.url + request.url.slice(request.url.split(/[?#]/, 1)[0].length);
+  }
+  if (remote.onlineConfig?.params || (fields.has('parameters') && params !== request.params)) {
+    url = buildUrlWithParams(url, params);
+  }
+  return {
+    ...request,
+    ...remote.onlineConfig,
+    headers,
+    params,
+    url,
+    name: fields.has('name') ? remote.name : request.name,
+    method: fields.has('method') && Object.hasOwn(METHOD_STYLES, method) ? method : request.method,
+    appliedOnlineRevision: edit.revision,
+    updatedAt: new Date().toISOString(),
   };
 }
 
@@ -163,7 +258,25 @@ export default function App({
   const [pairings, setPairings] = useState<OnlinePairing[]>([]);
   const [pairingError, setPairingError] = useState('');
   const [pairingsLoaded, setPairingsLoaded] = useState(false);
+  const onlineClientId = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : uid('client'),
+  );
+  const alertedConflictKeys = useRef<Set<string>>(new Set());
   const lockedFolderIds = useMemo(() => new Set(pairings.flatMap(pairing => pairing.folderIds)), [pairings]);
+  const knownEditAt = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const req of requests) {
+      if (!req.appliedOnlineRevision) continue;
+      const prefix = req.appliedOnlineRevision.split('-', 1)[0];
+      const stamp = Number(prefix);
+      if (Number.isFinite(stamp) && stamp > 0) {
+        map[req.id] = stamp;
+      }
+    }
+    return map;
+  }, [requests]);
   const refreshPairings = useCallback(async () => {
     try {
       setPairings(await invoke<OnlinePairing[]>('drive_pairings'));
@@ -301,7 +414,55 @@ export default function App({
               const previous = readySnapshots.current[invitation.id];
               if (!invitation.accepted || previous?.status !== 'ready') continue;
               void invoke<SharedSnapshot>('drive_read', { link: invitation.link }).then(snapshot => {
-                if (active) setInvitationSnapshots(loads => loads[invitation.id] === previous
+                if (!active) return;
+                // Detect remote changes affecting active unsaved drafts
+                for (const [draftId, draftReq] of Object.entries(draftsForSync.current)) {
+                  if (!draftId.startsWith(`${invitation.id}/`)) continue;
+                  const base = onlineEditBase.current.get(draftId);
+                  if (!base) continue;
+                  const rawId = draftId.slice(invitation.id.length + 1);
+                  const remoteReq = snapshot.requests.find(item => item.id === rawId);
+                  const sameBaseFields = remoteReq
+                    && remoteReq.name === base.name
+                    && remoteReq.method === base.method
+                    && remoteReq.url === base.url
+                    && JSON.stringify(remoteReq.headers) === JSON.stringify(base.headers)
+                    && JSON.stringify(remoteReq.parameters) === JSON.stringify(base.parameters)
+                    && JSON.stringify(onlineRequestConfig({ ...remoteReq, id: draftId })) === JSON.stringify(onlineRequestConfig(base));
+                  const remoteStamp = remoteReq?.lastEdit?.updatedAt ?? snapshot.snapshotUpdatedAt ?? 0;
+                  const baseStamp = base.lastEdit?.updatedAt ?? 0;
+                  const fromThisWindow = remoteReq?.lastEdit?.clientId === onlineClientId.current;
+                  if (remoteReq && sameBaseFields && remoteStamp <= baseStamp) continue;
+                  if (fromThisWindow) continue;
+                  const conflictKey = `inv:${draftId}:${remoteStamp || (remoteReq ? 'changed' : 'removed')}`;
+                  if (alertedConflictKeys.current.has(conflictKey)) continue;
+                  alertedConflictKeys.current.add(conflictKey);
+                  const authorEmail = remoteReq?.lastEdit?.email ?? snapshot.snapshotUpdatedBy ?? invitation.sender;
+                  const userAction = remoteReq?.lastEdit?.action
+                    ?? snapshot.snapshotUpdatedAction
+                    ?? (remoteReq ? `Edited ${remoteReq.method} "${remoteReq.name}"` : `Updated collection "${draftReq.name}"`);
+                  const applyRemoteSnapshot = () => {
+                    setInvitationSnapshots(loads => ({ ...loads, [invitation.id]: { status: 'ready', snapshot } }));
+                    onlineEditBase.current.delete(draftId);
+                    setDrafts(curr => {
+                      const next = { ...curr };
+                      delete next[draftId];
+                      return next;
+                    });
+                  };
+                  openConflictAlertRef.current({
+                    action: `Save "${draftReq.name}" to Google Drive`,
+                    email: authorEmail,
+                    userAction,
+                    targetName: draftReq.name,
+                    updatedAt: remoteStamp || undefined,
+                    onOverwrite: remoteReq
+                      ? () => saveOnlineRequestRef.current(draftId, draftsForSync.current[draftId] ?? draftReq, base, true)
+                      : undefined,
+                    onLoadLatest: applyRemoteSnapshot,
+                  });
+                }
+                setInvitationSnapshots(loads => loads[invitation.id] === previous
                   ? { ...loads, [invitation.id]: { status: 'ready', snapshot } }
                   : loads);
               }).catch(() => {});
@@ -311,7 +472,10 @@ export default function App({
       } catch (error) {
         if (active) setInvitationError(String(error));
       } finally {
-        if (active) timer = window.setTimeout(refresh, 45_000);
+        if (active) {
+          const hasAccepted = invitationsRef.current.some(inv => inv.accepted);
+          timer = window.setTimeout(refresh, onlineOpen || hasAccepted ? 12_000 : 45_000);
+        }
       }
     }
     void refresh();
@@ -579,38 +743,80 @@ export default function App({
 
   const draftsForSync = useRef(drafts);
   useEffect(() => { draftsForSync.current = drafts; }, [drafts]);
+  const invitationsRef = useRef(invitations);
+  useEffect(() => { invitationsRef.current = invitations; }, [invitations]);
+  const openConflictAlertRef = useRef<(opts: {
+    action: string;
+    email: string;
+    userAction: string;
+    targetName?: string;
+    updatedAt?: number;
+    onOverwrite?: () => void;
+    onLoadLatest?: () => void;
+  }) => void>(() => {});
+  const saveOnlineRequestRef = useRef<(
+    targetId: string,
+    draft: ApiRequest,
+    expected: SharedSnapshot['requests'][number],
+    force: boolean,
+  ) => void>(() => {});
   const outgoingPairingCount = pairings.length;
   useEffect(() => {
     if (!driveConnected || !outgoingPairingCount) return;
     let active = true;
     let timer: number;
-    type OutgoingEdit = {
-      request: SharedSnapshot['requests'][number];
-      fields: string[];
-      revision: string;
-    };
-    const mergeRows = (rows: KeyValueItem[], keys: string[], ignoreCase = false) => {
-      const canonical = (key: string) => ignoreCase ? key.toLowerCase() : key;
-      const used = new Set<string>();
-      const next = keys.map(key => {
-        const match = rows.find(row => !used.has(row.id) && canonical(row.key) === canonical(key));
-        if (match) {
-          used.add(match.id);
-          return { ...match, key };
-        }
-        return { id: uid('row'), key, value: '', description: '', enabled: false };
-      });
-      return [...next, ...rows.filter(row => !row.enabled && !used.has(row.id))];
-    };
     async function sync() {
       try {
         if (document.hidden) return;
-        const edits = await invoke<OutgoingEdit[]>('drive_outgoing_edits');
+        const edits = await invoke<OutgoingEditItem[]>('drive_outgoing_edits');
         if (!active || !edits.length) return;
-        const latest = new Map<string, OutgoingEdit>();
+        const latest = new Map<string, OutgoingEditItem>();
         for (const edit of edits) {
           const previous = latest.get(edit.request.id);
           if (!previous || previous.revision < edit.revision) latest.set(edit.request.id, edit);
+        }
+        // Alert if another user modified a shared request while Owner has unsaved draft changes
+        for (const req of lastSnapshot.current.requests) {
+          const edit = latest.get(req.id);
+          if (!edit || req.folderId !== edit.request.folderId) continue;
+          if ((req.appliedOnlineRevision ?? '') >= edit.revision) continue;
+          if (edit.clientId === onlineClientId.current) continue;
+          const activeDraft = draftsForSync.current[req.id];
+          if (!activeDraft) continue;
+          const conflictKey = `owner:${req.id}:${edit.revision}`;
+          if (alertedConflictKeys.current.has(conflictKey)) continue;
+          alertedConflictKeys.current.add(conflictKey);
+          openConflictAlertRef.current({
+            action: `Update "${activeDraft.name}" on shared collection`,
+            email: edit.email ?? edit.pairingEmail ?? 'Collaborator',
+            userAction: edit.action ?? `Edited ${edit.request.method} "${edit.request.name}"`,
+            targetName: activeDraft.name,
+            updatedAt: edit.updatedAt,
+            onOverwrite: () => {
+              const latestDraft = draftsForSync.current[req.id] ?? activeDraft;
+              const stamped: ApiRequest = {
+                ...latestDraft,
+                appliedOnlineRevision: edit.revision,
+                updatedAt: new Date().toISOString(),
+              };
+              markChange('Save request');
+              setRequests(prev => prev.map(r => (r.id === req.id ? stamped : r)));
+              setDrafts(prev => {
+                const next = { ...prev };
+                delete next[req.id];
+                return next;
+              });
+              void pushLocalRequestToDrive(stamped, edit.revision, true);
+            },
+            onLoadLatest: () => {
+              setDrafts(prev => {
+                const next = { ...prev };
+                delete next[req.id];
+                return next;
+              });
+              setRequests(prev => prev.map(r => (r.id === req.id ? applyOutgoingEditToRequest(r, edit) : r)));
+            },
+          });
         }
         setRequests(current => {
           let changed = false;
@@ -618,33 +824,15 @@ export default function App({
             const edit = latest.get(request.id);
             if (!edit || request.folderId !== edit.request.folderId || draftsForSync.current[request.id]
                 || (request.appliedOnlineRevision ?? '') >= edit.revision) return request;
-            const remote = edit.request;
-            const method = remote.method.toUpperCase() as HttpMethod;
-            const fields = new Set(edit.fields);
-            const headers = remote.onlineConfig?.headers ?? (fields.has('headers') ? mergeRows(request.headers, remote.headers, true) : request.headers);
-            const params = remote.onlineConfig?.params ?? (fields.has('parameters') ? mergeRows(request.params, remote.parameters) : request.params);
-            let url = request.url;
-            if (fields.has('url') && remote.url !== request.url.split(/[?#]/, 1)[0]) {
-              url = remote.url + request.url.slice(request.url.split(/[?#]/, 1)[0].length);
-            }
-            if (remote.onlineConfig?.params || (fields.has('parameters') && params !== request.params)) {
-              url = buildUrlWithParams(url, params);
-            }
             changed = true;
-            return {
-              ...request, ...remote.onlineConfig, headers, params, url,
-              name: fields.has('name') ? remote.name : request.name,
-              method: fields.has('method') && Object.hasOwn(METHOD_STYLES, method) ? method : request.method,
-              appliedOnlineRevision: edit.revision,
-              updatedAt: new Date().toISOString(),
-            };
+            return applyOutgoingEditToRequest(request, edit);
           });
           return changed ? next : current;
         });
       } catch {
         // The next poll retries a temporary Drive error.
       } finally {
-        if (active) timer = window.setTimeout(sync, 15_000);
+        if (active) timer = window.setTimeout(sync, 12_000);
       }
     }
     void sync();
@@ -879,65 +1067,219 @@ export default function App({
     setDrafts((prev) => ({ ...prev, [updated.id]: updated }));
   }, [onlineSnapshot]);
 
+  const openConflictAlert = useCallback((opts: {
+    action: string;
+    email: string;
+    userAction: string;
+    targetName?: string;
+    updatedAt?: number;
+    onOverwrite?: () => void;
+    onLoadLatest?: () => void;
+  }) => {
+    reportResult({
+      action: opts.action,
+      ok: false,
+      detail: opts.onOverwrite
+        ? `Another user updated this shared item from another computer. If you continue, your changes will automatically rewrite the updates made by ${opts.email}.`
+        : `Another user modified or removed this shared item from another computer.`,
+      conflict: {
+        userEmail: opts.email,
+        userAction: opts.userAction,
+        targetName: opts.targetName,
+        updatedAt: opts.updatedAt,
+      },
+      secondaryAction: opts.onLoadLatest
+        ? { label: 'Load Their Changes', run: opts.onLoadLatest }
+        : undefined,
+      confirmation: opts.onOverwrite
+        ? {
+            title: 'Updated from another computer',
+            label: 'Continue & Overwrite',
+            run: opts.onOverwrite,
+          }
+        : undefined,
+    });
+  }, [reportResult]);
+  openConflictAlertRef.current = openConflictAlert;
+
+  const pushLocalRequestToDrive = useCallback(async (
+    reqToPush: ApiRequest,
+    expectedRevision: string | undefined,
+    forceOverwrite: boolean,
+  ) => {
+    if (!driveConnected || !pairings.some(p => p.folderIds.includes(reqToPush.folderId))) return;
+    if (onlineSaveInFlight.current.has(reqToPush.id)) return;
+    onlineSaveInFlight.current.add(reqToPush.id);
+    try {
+      const result = await invoke<{ pushed?: number; revision?: string | null }>('drive_push_request', {
+        request: reqToPush,
+        expectedRevision: expectedRevision ?? null,
+        actionSummary: buildEditActionLabel(reqToPush),
+        clientId: onlineClientId.current,
+        force: forceOverwrite,
+      });
+      if (result.pushed && result.revision) {
+        setRequests(prev => prev.map(item =>
+          item.id === reqToPush.id
+            ? { ...item, appliedOnlineRevision: result.revision ?? item.appliedOnlineRevision }
+            : item,
+        ));
+      }
+      if (forceOverwrite && result.pushed) {
+        reportResult({
+          action: `Overwrite "${reqToPush.name}" on Google Drive`,
+          ok: true,
+          detail: 'Your changes have rewritten the shared request on Google Drive.',
+        });
+      }
+    } catch (error) {
+      const conflict = parseOnlineConflict(error);
+      if (conflict) {
+        openConflictAlert({
+          action: `Sync "${reqToPush.name}" to shared collection`,
+          email: conflict.email,
+          userAction: conflict.action,
+          targetName: conflict.requestName ?? reqToPush.name,
+          updatedAt: conflict.updatedAt,
+          onOverwrite: conflict.canOverwrite
+            ? () => void pushLocalRequestToDrive(reqToPush, expectedRevision, true)
+            : undefined,
+          onLoadLatest: () => {
+            void invoke<OutgoingEditItem[]>('drive_outgoing_edits').then(edits => {
+              const latest = edits.find(e => e.request.id === reqToPush.id);
+              if (!latest) return;
+              setDrafts(prev => {
+                const next = { ...prev };
+                delete next[reqToPush.id];
+                return next;
+              });
+              setRequests(prev => prev.map(r => (r.id === reqToPush.id ? applyOutgoingEditToRequest(r, latest) : r)));
+            }).catch(() => {});
+          },
+        });
+        return;
+      }
+      reportResult({ action: 'Sync shared collection', ok: false, detail: String(error) });
+    } finally {
+      onlineSaveInFlight.current.delete(reqToPush.id);
+    }
+  }, [driveConnected, openConflictAlert, pairings, reportResult]);
+
+  const saveOnlineRequest = useCallback((
+    targetId: string,
+    draft: ApiRequest,
+    expected: SharedSnapshot['requests'][number],
+    forceOverwrite: boolean,
+  ) => {
+    const invitation = invitations.find(item => item.accepted && targetId.startsWith(`${item.id}/`));
+    const action = 'Save online request';
+    if (!invitation) {
+      reportResult({ action, ok: false, detail: 'Open the request from an accepted online invitation to save it to Drive.' });
+      return;
+    }
+    const base = onlineRequestConfig({ ...expected, id: targetId });
+    const config: OnlineRequestConfig = {};
+    for (const field of ['headers', 'params', 'auth', 'bodyMode', 'bodyContent', 'formBody', 'assertions'] as const) {
+      if (JSON.stringify(draft[field]) !== JSON.stringify(base[field])) {
+        Object.assign(config, { [field]: draft[field] });
+      }
+    }
+    const runSave = (force: boolean) => {
+      if (onlineSaveInFlight.current.has(targetId)) return;
+      onlineSaveInFlight.current.add(targetId);
+      void invoke<SharedSnapshot>('drive_save_request', {
+        link: invitation.link,
+        requestId: targetId.slice(invitation.id.length + 1),
+        expected,
+        draft: {
+          name: draft.name,
+          method: draft.method,
+          url: draft.url,
+          onlineConfig: config,
+          headers: draft.headers.map(({ key }) => ({ key, enabled: true })),
+          params: draft.params.map(({ key }) => ({ key, enabled: true })),
+        },
+        clientId: onlineClientId.current,
+        actionSummary: buildEditActionLabel(draft, expected),
+        force,
+      }).then(snapshot => {
+        setInvitationSnapshots(current => current[invitation.id]
+          ? { ...current, [invitation.id]: { status: 'ready', snapshot } }
+          : current);
+        onlineEditBase.current.delete(targetId);
+        const saved = snapshot.requests.find(item => `${invitation.id}/${item.id}` === targetId);
+        setDrafts(current => {
+          if (current[targetId] !== draft) {
+            if (saved && current[targetId]) onlineEditBase.current.set(targetId, saved);
+            return current;
+          }
+          const next = { ...current };
+          delete next[targetId];
+          return next;
+        });
+        reportResult({
+          action,
+          ok: true,
+          detail: force
+            ? 'Overwrote remote changes and updated the shared request on Google Drive.'
+            : 'Updated the shared request on Google Drive.',
+        });
+      }).catch(error => {
+        const conflict = parseOnlineConflict(error);
+        if (conflict) {
+          openConflictAlert({
+            action: `Save "${draft.name}" to Google Drive`,
+            email: conflict.email,
+            userAction: conflict.action,
+            targetName: conflict.requestName ?? draft.name,
+            updatedAt: conflict.updatedAt,
+            onOverwrite: conflict.canOverwrite
+              ? () => runSave(true)
+              : undefined,
+            onLoadLatest: conflict.latestSnapshot
+              ? () => {
+                  const latestSnapshot = conflict.latestSnapshot!;
+                  setInvitationSnapshots(current => ({
+                    ...current,
+                    [invitation.id]: { status: 'ready', snapshot: latestSnapshot },
+                  }));
+                  onlineEditBase.current.delete(targetId);
+                  setDrafts(current => {
+                    const next = { ...current };
+                    delete next[targetId];
+                    return next;
+                  });
+                }
+              : undefined,
+          });
+          return;
+        }
+        reportResult({ action, ok: false, detail: String(error) });
+      }).finally(() => {
+        onlineSaveInFlight.current.delete(targetId);
+      });
+    };
+
+    if (!forceOverwrite && Object.keys(config).length) {
+      reportResult({
+        action,
+        ok: false,
+        detail: 'Anyone with access to this shared collection can read the changed request values, including any credentials you entered.',
+        confirmation: { label: 'Save to Google Drive', run: () => runSave(false) },
+      });
+    } else {
+      runSave(forceOverwrite);
+    }
+  }, [invitations, openConflictAlert, reportResult]);
+  saveOnlineRequestRef.current = saveOnlineRequest;
+
   const handleSaveRequest = useCallback(() => {
     if (!activeRequestId) return;
     const draft = drafts[activeRequestId];
     if (!draft) return;
     const expected = onlineEditBase.current.get(activeRequestId);
     if (expected) {
-      const invitation = invitations.find(item => item.accepted && activeRequestId.startsWith(`${item.id}/`));
-      const action = 'Save online request';
-      if (!invitation) {
-        reportResult({ action, ok: false, detail: 'Open the request from an accepted online invitation to save it to Drive.' });
-        return;
-      }
-      const base = onlineRequestConfig({ ...expected, id: activeRequestId });
-      const config: OnlineRequestConfig = {};
-      for (const field of ['headers', 'params', 'auth', 'bodyMode', 'bodyContent', 'formBody', 'assertions'] as const) {
-        if (JSON.stringify(draft[field]) !== JSON.stringify(base[field])) {
-          Object.assign(config, { [field]: draft[field] });
-        }
-      }
-      const saveOnline = () => {
-        if (onlineSaveInFlight.current.has(activeRequestId)) return;
-        onlineSaveInFlight.current.add(activeRequestId);
-        void invoke<SharedSnapshot>('drive_save_request', {
-          link: invitation.link,
-          requestId: activeRequestId.slice(invitation.id.length + 1),
-          expected,
-          draft: {
-            name: draft.name, method: draft.method, url: draft.url, onlineConfig: config,
-            headers: draft.headers.map(({ key }) => ({ key, enabled: true })),
-            params: draft.params.map(({ key }) => ({ key, enabled: true })),
-          },
-        }).then(snapshot => {
-          setInvitationSnapshots(current => current[invitation.id]
-            ? { ...current, [invitation.id]: { status: 'ready', snapshot } }
-            : current);
-          onlineEditBase.current.delete(activeRequestId);
-          const saved = snapshot.requests.find(item => `${invitation.id}/${item.id}` === activeRequestId);
-          setDrafts(current => {
-            if (current[activeRequestId] !== draft) {
-              if (saved && current[activeRequestId]) onlineEditBase.current.set(activeRequestId, saved);
-              return current;
-            }
-            const next = { ...current };
-            delete next[activeRequestId];
-            return next;
-          });
-          reportResult({ action, ok: true, detail: 'Updated the shared request on Google Drive.' });
-        }).catch(error => reportResult({ action, ok: false, detail: String(error) }))
-          .finally(() => { onlineSaveInFlight.current.delete(activeRequestId); });
-      };
-      if (Object.keys(config).length) {
-        reportResult({
-          action, ok: false,
-          detail: 'Anyone with access to this shared collection can read the changed request values, including any credentials you entered.',
-          confirmation: { label: 'Save to Google Drive', run: saveOnline },
-        });
-      } else {
-        saveOnline();
-      }
+      saveOnlineRequest(activeRequestId, draft, expected, false);
       return;
     }
     markChange("Save request");
@@ -948,7 +1290,10 @@ export default function App({
       delete next[activeRequestId];
       return next;
     });
-  }, [activeRequestId, drafts, invitations, markChange, reportResult]);
+    if (isTauri() && driveConnected && pairings.some(p => p.folderIds.includes(stamped.folderId))) {
+      void pushLocalRequestToDrive(stamped, stamped.appliedOnlineRevision, false);
+    }
+  }, [activeRequestId, drafts, driveConnected, markChange, pairings, pushLocalRequestToDrive, saveOnlineRequest]);
 
   const handleCreateRequest = useCallback(
     (folderId: string) => {
@@ -2359,6 +2704,7 @@ export default function App({
         onSnapshot={setSharedSnapshot} reportResult={reportResult} />}
       {onlineOpen && <OnlinePanel folders={folders}
         pairings={pairings} pairingError={pairingError} refreshPairings={refreshPairings}
+        clientId={onlineClientId.current} knownEditAt={knownEditAt}
         requests={requests} onClose={() => setOnlineOpen(false)} onRead={snapshot => {
         setManualOnlineSnapshot(snapshot);
         if (!snapshot) return;

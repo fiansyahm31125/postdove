@@ -1,0 +1,187 @@
+export interface ReleaseNoteItem {
+  category: 'new' | 'improved' | 'fixed';
+  text: string;
+}
+
+export interface ReleaseNoteEntry {
+  version: string;
+  title: string;
+  date?: string;
+  summary: string;
+  url?: string;
+  items: ReleaseNoteItem[];
+}
+
+export const RELEASE_NOTES: ReleaseNoteEntry[] = [
+  {
+    version: '0.2.4',
+    title: 'Collaborative Conflict Guard & What’s New',
+    date: '2026-12-07',
+    summary: 'Hoppscotch-style conflict alerts for shared collections plus in-app release notes modal.',
+    items: [
+      {
+        category: 'new',
+        text: 'Collaborative conflict alert when another computer updates the same shared collection, displaying the collaborator email and action taken.',
+      },
+      {
+        category: 'new',
+        text: 'One-click "Continue & Overwrite" to automatically rewrite remote collaborator updates, or "Load Their Changes" to pull the latest snapshot.',
+      },
+      {
+        category: 'new',
+        text: 'Bidirectional Online Sharing save sync so owners saving shared requests push updates directly to Google Drive.',
+      },
+      {
+        category: 'new',
+        text: 'Update details preview and interactive "What’s new?" changelog modal accessible from the footer version status.',
+      },
+    ],
+  },
+  {
+    version: '0.2.3',
+    title: 'Integrated Titlebar, DevTools Terminal & Cookies',
+    date: '2026-12-04',
+    summary: 'Custom integrated titlebar, built-in Terminal, Cookie Jar, Variable hover cards, and Drive auto-sync.',
+    items: [
+      {
+        category: 'new',
+        text: 'Integrated frameless window titlebar controls (Minimize, Maximize/Restore, Close) directly inside the IDE header.',
+      },
+      {
+        category: 'new',
+        text: 'DevTools bottom drawer with Console, Network, real-time Performance metrics, and multi-session Terminal.',
+      },
+      {
+        category: 'new',
+        text: 'Cookie Manager modal with Form & Raw editing plus automatic Set-Cookie capture and domain/path Cookie header injection.',
+      },
+      {
+        category: 'improved',
+        text: 'Smart auto-fit window sizing on unmaximized launch, quick Account menu with Reset Window Size & Sign out, and auto Drive sync on Online Sharing open.',
+      },
+      {
+        category: 'improved',
+        text: 'Variable hover popover showing scope badge, copy button, and secret value reveal toggle.',
+      },
+    ],
+  },
+  {
+    version: '0.2.2',
+    title: 'Collection Profiles, Scripts & Sharing Upgrades',
+    date: '2026-12-02',
+    summary: 'Production/Local variable profiles per collection, script variable APIs, and LAN/MCP improvements.',
+    items: [
+      {
+        category: 'new',
+        text: 'Production and Local collection variable profiles with quick active-profile switching.',
+      },
+      {
+        category: 'new',
+        text: 'Pre-request and post-request scripts can read and update environment and collection variables dynamically.',
+      },
+      {
+        category: 'improved',
+        text: 'Built-in MCP server tooling and TLS 1.3 LAN workspace sharing.',
+      },
+    ],
+  },
+];
+
+export interface GitHubReleasePayload {
+  tag?: string;
+  name?: string;
+  body?: string;
+  publishedAt?: string;
+  url?: string;
+}
+
+export function normalizeVersion(tagOrVersion: string): string {
+  return tagOrVersion.trim().replace(/^v/i, '');
+}
+
+export function parseGitHubRelease(rel: GitHubReleasePayload): ReleaseNoteEntry | null {
+  const version = normalizeVersion(rel.tag ?? '');
+  if (!version) return null;
+  const embedded = RELEASE_NOTES.find((entry) => entry.version === version);
+  const rawBody = (rel.body ?? '').trim();
+  const parsedItems: ReleaseNoteItem[] = [];
+
+  if (rawBody) {
+    let currentCategory: ReleaseNoteItem['category'] = 'new';
+    for (const rawLine of rawBody.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^#{1,4}\s*(fix|bug)/i.test(line)) {
+        currentCategory = 'fixed';
+        continue;
+      }
+      if (/^#{1,4}\s*(improv|change|update|enhance)/i.test(line)) {
+        currentCategory = 'improved';
+        continue;
+      }
+      if (/^#{1,4}\s*(new|feat|what)/i.test(line)) {
+        currentCategory = 'new';
+        continue;
+      }
+      const bullet = line.match(/^[-*•]\s+(.+)$/);
+      if (bullet) {
+        parsedItems.push({
+          category: currentCategory,
+          text: bullet[1].replace(/\*\*/g, '').trim(),
+        });
+      }
+    }
+  }
+
+  if (parsedItems.length > 0) {
+    return {
+      version,
+      title: (rel.name ?? '').replace(/^Postdove\s*/i, '').trim() || `Release v${version}`,
+      date: rel.publishedAt ? rel.publishedAt.slice(0, 10) : embedded?.date,
+      summary: embedded?.summary ?? parsedItems[0].text,
+      url: rel.url || embedded?.url,
+      items: parsedItems,
+    };
+  }
+
+  if (embedded) {
+    return {
+      ...embedded,
+      date: rel.publishedAt ? rel.publishedAt.slice(0, 10) : embedded.date,
+      url: rel.url || embedded.url,
+    };
+  }
+
+  return rawBody
+    ? {
+        version,
+        title: (rel.name ?? '').trim() || `Release v${version}`,
+        date: rel.publishedAt ? rel.publishedAt.slice(0, 10) : undefined,
+        summary: rawBody.split(/\r?\n/)[0]?.slice(0, 140) || `PostDove v${version}`,
+        url: rel.url,
+        items: [{ category: 'new', text: rawBody }],
+      }
+    : null;
+}
+
+export function mergeReleaseNotes(remote: GitHubReleasePayload[], currentVersion?: string): ReleaseNoteEntry[] {
+  const byVersion = new Map<string, ReleaseNoteEntry>();
+  for (const entry of RELEASE_NOTES) {
+    byVersion.set(entry.version, entry);
+  }
+  for (const rel of remote) {
+    const parsed = parseGitHubRelease(rel);
+    if (parsed) {
+      const existing = byVersion.get(parsed.version);
+      if (!existing || parsed.items.length >= existing.items.length) {
+        byVersion.set(parsed.version, parsed);
+      }
+    }
+  }
+  const cleanCurrent = currentVersion ? normalizeVersion(currentVersion) : '';
+  return [...byVersion.values()].sort((a, b) => {
+    if (a.version === cleanCurrent && b.version !== cleanCurrent) return -1;
+    if (b.version === cleanCurrent && a.version !== cleanCurrent) return 1;
+    return b.version.localeCompare(a.version, undefined, { numeric: true });
+  });
+}

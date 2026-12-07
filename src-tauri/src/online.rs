@@ -119,6 +119,45 @@ pub(crate) fn online_config(value: &Value) -> serde_json::Map<String, Value> {
     safe
 }
 
+pub(crate) fn extract_last_edit(source: &Value) -> Option<Value> {
+    let nested = source.get("lastEdit");
+    let email = source["onlineEditBy"]
+        .as_str()
+        .or_else(|| nested.and_then(|value| value["email"].as_str()))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 254);
+    let action = source["onlineEditAction"]
+        .as_str()
+        .or_else(|| nested.and_then(|value| value["action"].as_str()))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 240);
+    let updated_at = source["onlineEditAt"]
+        .as_u64()
+        .or_else(|| nested.and_then(|value| value["updatedAt"].as_u64()));
+    let client_id = source["onlineEditClientId"]
+        .as_str()
+        .or_else(|| nested.and_then(|value| value["clientId"].as_str()))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 80);
+    if email.is_none() && action.is_none() && updated_at.is_none() && client_id.is_none() {
+        return None;
+    }
+    let mut meta = serde_json::Map::new();
+    if let Some(email) = email {
+        meta.insert("email".into(), json!(email));
+    }
+    if let Some(action) = action {
+        meta.insert("action".into(), json!(action));
+    }
+    if let Some(updated_at) = updated_at {
+        meta.insert("updatedAt".into(), json!(updated_at));
+    }
+    if let Some(client_id) = client_id {
+        meta.insert("clientId".into(), json!(client_id));
+    }
+    Some(Value::Object(meta))
+}
+
 pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Value, String> {
     let mut snapshot: Value =
         serde_json::from_slice(bytes).map_err(|_| "Snapshot JSON is invalid.")?;
@@ -149,6 +188,30 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Value, String> {
     }
     // Retain only explicitly saved Drive configuration, never legacy private fields.
     let mut public = crate::lan::public_snapshot(&snapshot, |_| true);
+    if let Some(by) = snapshot["snapshotUpdatedBy"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 254)
+    {
+        public["snapshotUpdatedBy"] = json!(by);
+    }
+    if let Some(action) = snapshot["snapshotUpdatedAction"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 240)
+    {
+        public["snapshotUpdatedAction"] = json!(action);
+    }
+    if let Some(updated_at) = snapshot["snapshotUpdatedAt"].as_u64() {
+        public["snapshotUpdatedAt"] = json!(updated_at);
+    }
+    if let Some(client_id) = snapshot["snapshotUpdatedClientId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 80)
+    {
+        public["snapshotUpdatedClientId"] = json!(client_id);
+    }
     for request in public["requests"].as_array_mut().into_iter().flatten() {
         if let Some(source) = snapshot["requests"]
             .as_array()
@@ -161,6 +224,9 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<Value, String> {
             let config = online_config(&source["onlineConfig"]);
             if !config.is_empty() {
                 request["onlineConfig"] = Value::Object(config);
+            }
+            if let Some(last_edit) = extract_last_edit(source) {
+                request["lastEdit"] = last_edit;
             }
         }
     }
@@ -191,6 +257,14 @@ impl GoogleLogin {
                 "Connect your Google Drive account first. Expired sessions can be reconnected."
                     .into()
             })
+    }
+
+    pub(crate) async fn email(&self) -> Option<String> {
+        self.profile
+            .lock()
+            .await
+            .as_ref()
+            .map(|profile| profile.email.clone())
     }
 }
 

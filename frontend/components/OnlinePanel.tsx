@@ -1,8 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState } from 'react';
-import { Cloud, CheckCircle2, RefreshCw, X } from 'lucide-react';
+import { Cloud, CheckCircle2, RefreshCw, AlertTriangle, X } from 'lucide-react';
 import type { ApiRequest, CollectionFolder } from '../types/api';
 import type { SharedSnapshot } from './LanPanel';
+import { parseOnlineConflict, type OnlineConflictPayload } from '../utils/onlineConflict';
 
 const actionStyle = 'cursor-pointer rounded border border-ui-border bg-ui-elevated px-3 py-1.5 hover:bg-ui-hover disabled:cursor-not-allowed disabled:opacity-50';
 const primaryStyle = 'cursor-pointer rounded border border-transparent bg-ui-accent px-3 py-1.5 font-medium text-ui-on-accent hover:bg-ui-accent-hover disabled:cursor-not-allowed disabled:opacity-50';
@@ -34,7 +35,7 @@ export type InvitationSnapshot =
 export function OnlinePanel({
   folders, onClose, onRead, invitations, invitationError, onAccept, onDismiss,
   connected, onDriveConnected, invitationSnapshots, onRetryLoad, onSyncDrive,
-  pairings, pairingError, refreshPairings, requests,
+  pairings, pairingError, refreshPairings, requests, clientId, knownEditAt,
 }: {
   folders: CollectionFolder[];
   onClose: () => void;
@@ -52,6 +53,8 @@ export function OnlinePanel({
   pairingError: string;
   refreshPairings: () => Promise<void>;
   requests: ApiRequest[];
+  clientId: string;
+  knownEditAt: Record<string, number>;
 }) {
   const [profile, setProfile] = useState<GoogleProfile | null>(null);
   const [pickerConfigured, setPickerConfigured] = useState(false);
@@ -68,6 +71,10 @@ export function OnlinePanel({
   const options = useRef<HTMLDetailsElement>(null);
   const didAutoSync = useRef(false);
   const [disconnect, setDisconnect] = useState<string>();
+  const [pendingConflict, setPendingConflict] = useState<{
+    recipientEmail: string;
+    conflict: OnlineConflictPayload;
+  } | null>(null);
   const enabledFolderIds = folders.filter(folder => folder.lanShared).map(folder => folder.id);
 
   async function syncWithDrive() {
@@ -151,9 +158,10 @@ export function OnlinePanel({
     });
   }
 
-  function share(email: string) {
+  function share(email: string, force = false) {
     if (busy || pairingError || !connected || !enabledFolderIds.length || !email.trim()) return;
-    void run('Publishing and sending invitation…', async () => {
+    setPendingConflict(null);
+    void run(force ? 'Overwriting remote changes…' : 'Publishing and sending invitation…', async () => {
       try {
         const notificationError = await invoke<string | null>('drive_share_enabled', {
           email,
@@ -161,14 +169,28 @@ export function OnlinePanel({
             folders: folders.filter(folder => folder.lanShared),
             requests: requests.filter(request => enabledFolderIds.includes(request.folderId)),
           },
+          force,
+          clientId,
+          knownEditAt,
         });
         if (notificationError) {
           setStatus('Editor access was granted. Send the invitation again to retry the notification.');
           setError(notificationError);
         } else {
           setRecipient('');
-          setStatus('Enabled collections shared. Invitation available in PostDove.');
+          setStatus(
+            force
+              ? 'Overwrote remote changes and updated shared collections.'
+              : 'Enabled collections shared. Invitation available in PostDove.'
+          );
         }
+      } catch (err) {
+        const conflict = parseOnlineConflict(err);
+        if (conflict) {
+          setPendingConflict({ recipientEmail: email, conflict });
+          return;
+        }
+        throw err;
       } finally {
         await refreshPairings();
       }
@@ -360,6 +382,40 @@ export function OnlinePanel({
       </section>}
 
       {(busy || status) && <p className="mt-3 text-ui-secondary" role="status">{busy || status}</p>}
+      {pendingConflict && (
+        <div role="alertdialog" aria-labelledby="online-panel-conflict-title" className="mt-3 space-y-2.5 rounded-md border border-ui-amber/40 bg-ui-elevated/90 p-3 text-[12px]">
+          <div className="flex items-start gap-2">
+            <AlertTriangle size={16} className="mt-0.5 shrink-0 text-ui-amber" aria-hidden="true" />
+            <div className="min-w-0 flex-1 space-y-1">
+              <p id="online-panel-conflict-title" className="font-semibold text-ui-amber">
+                Remote update detected from another computer
+              </p>
+              <p className="text-ui-secondary">
+                Changed by: <span className="font-mono font-medium break-all text-ui-ink">{pendingConflict.conflict.email}</span>
+              </p>
+              <p className="text-ui-secondary">
+                Action: <span className="font-medium text-ui-ink">{pendingConflict.conflict.action}</span>
+              </p>
+              <p className="text-[11px] text-ui-muted">
+                If you continue, your collections will automatically rewrite the updates made by {pendingConflict.conflict.email}.
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button type="button" className={actionStyle} disabled={!!busy} onClick={() => setPendingConflict(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!!busy}
+              className="cursor-pointer rounded bg-ui-amber px-3 py-1.5 font-semibold text-black hover:opacity-90 disabled:opacity-50"
+              onClick={() => share(pendingConflict.recipientEmail, true)}
+            >
+              Continue & Overwrite
+            </button>
+          </div>
+        </div>
+      )}
       {error && <p className="mt-3 break-words text-ui-error-text" role="alert">{error}</p>}
     </dialog>
   );

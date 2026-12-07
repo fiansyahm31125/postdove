@@ -20,12 +20,24 @@ interface Offer {
 export type OnlineRequestConfig = Partial<Pick<ApiRequest, 'headers' | 'params' | 'auth'
   | 'bodyMode' | 'bodyContent' | 'formBody' | 'assertions'>>;
 
+export interface OnlineLastEdit {
+  email?: string;
+  action?: string;
+  updatedAt?: number;
+  clientId?: string;
+}
+
 export interface SharedSnapshot {
   folders: { id: string; name: string; desktopParent?: string | null; sharedBy?: string }[];
   requests: {
     id: string; folderId: string; name: string; method: string; url: string;
     headers: string[]; parameters: string[]; onlineConfig?: OnlineRequestConfig;
+    lastEdit?: OnlineLastEdit;
   }[];
+  snapshotUpdatedBy?: string;
+  snapshotUpdatedAction?: string;
+  snapshotUpdatedAt?: number;
+  snapshotUpdatedClientId?: string;
 }
 
 function renderSharedFolder(snapshot: SharedSnapshot, folder: SharedSnapshot['folders'][number], compact: boolean, source: 'LAN' | 'Online') {

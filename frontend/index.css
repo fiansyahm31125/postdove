@@ -504,6 +504,15 @@ html[data-style="manga"] .postdove-shell > header {
   border-bottom-width: 2px;
 }
 
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .appearance-dialog[open] {
     animation: appearance-enter 160ms cubic-bezier(.2, .75, .25, 1);

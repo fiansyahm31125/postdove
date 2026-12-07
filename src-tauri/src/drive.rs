@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager, State};
 use tokio::{io::AsyncWriteExt, net::TcpListener, sync::Mutex, time::timeout};
@@ -126,38 +127,312 @@ async fn root_folder(http: &Client, token: &str) -> Result<String, String> {
     Ok(read_json::<File>(response, 32_000).await?.id)
 }
 
+struct SnapshotRemoteMeta {
+    last_modifying_email: Option<String>,
+    last_modifying_name: Option<String>,
+}
+
+fn now_epoch_ms() -> Result<u64, String> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Could not determine the edit timestamp.")?
+        .as_millis() as u64)
+}
+
+async fn resolve_actor_email(
+    firebase: &crate::firebase::Firebase,
+    login: &GoogleLogin,
+) -> String {
+    if let Ok((_, email)) = firebase.account().await {
+        if !email.trim().is_empty() {
+            return email;
+        }
+    }
+    if let Some(email) = login.email().await {
+        if !email.trim().is_empty() {
+            return email;
+        }
+    }
+    "Unknown user".into()
+}
+
+fn compute_edit_revision(id: &str, request: &Value, fields: &[&str]) -> String {
+    let stamp = request["onlineEditAt"]
+        .as_u64()
+        .or_else(|| request["lastEdit"]["updatedAt"].as_u64())
+        .unwrap_or(0);
+    let content = json!([id, request, fields]).to_string();
+    format!("{stamp:020}-{:x}", Sha256::digest(content))
+}
+
+fn extract_remote_actor(
+    request: Option<&Value>,
+    snapshot: &Value,
+    meta: Option<&SnapshotRemoteMeta>,
+    fallback_email: Option<&str>,
+) -> (String, String, Option<u64>, Option<String>) {
+    let email = request
+        .and_then(|req| {
+            req["onlineEditBy"]
+                .as_str()
+                .or_else(|| req["lastEdit"]["email"].as_str())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            snapshot["snapshotUpdatedBy"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            meta.and_then(|m| {
+                m.last_modifying_email
+                    .as_deref()
+                    .or(m.last_modifying_name.as_deref())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+        })
+        .or_else(|| {
+            fallback_email
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Another collaborator".into());
+
+    let synthesized_action = request.and_then(|req| {
+        let method = req["method"].as_str().unwrap_or("REQUEST");
+        let name = req["name"].as_str().unwrap_or("Shared request");
+        let fields: Vec<_> = req["onlineEditFields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if fields.is_empty() {
+            Some(format!("Updated {method} \"{name}\""))
+        } else {
+            Some(format!("Edited {method} \"{name}\" ({})", fields.join(", ")))
+        }
+    });
+
+    let action = request
+        .and_then(|req| {
+            req["onlineEditAction"]
+                .as_str()
+                .or_else(|| req["lastEdit"]["action"].as_str())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            snapshot["snapshotUpdatedAction"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .or(synthesized_action)
+        .unwrap_or_else(|| "Updated shared collection on Google Drive".into());
+
+    let updated_at = request
+        .and_then(|req| {
+            req["onlineEditAt"]
+                .as_u64()
+                .or_else(|| req["lastEdit"]["updatedAt"].as_u64())
+        })
+        .or_else(|| snapshot["snapshotUpdatedAt"].as_u64());
+
+    let client_id = request
+        .and_then(|req| {
+            req["onlineEditClientId"]
+                .as_str()
+                .or_else(|| req["lastEdit"]["clientId"].as_str())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            snapshot["snapshotUpdatedClientId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+
+    (email, action, updated_at, client_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_conflict_error(
+    email: &str,
+    action: &str,
+    updated_at: Option<u64>,
+    request_id: Option<&str>,
+    request_name: Option<&str>,
+    can_overwrite: bool,
+    client_id: Option<&str>,
+    latest_snapshot: Option<Value>,
+) -> String {
+    let payload = json!({
+        "email": email,
+        "action": action,
+        "updatedAt": updated_at,
+        "requestId": request_id,
+        "requestName": request_name,
+        "canOverwrite": can_overwrite,
+        "clientId": client_id,
+        "latestSnapshot": latest_snapshot,
+    });
+    format!("ONLINE_CONFLICT:{payload}")
+}
+
+fn find_pairing_conflict(
+    prior: &Value,
+    snapshot: &Value,
+    meta: Option<&SnapshotRemoteMeta>,
+    actor_email: &str,
+    client_id: Option<&str>,
+    known_edit_at: Option<&HashMap<String, u64>>,
+    fallback_email: Option<&str>,
+) -> Option<String> {
+    let next_by_id: HashMap<&str, &Value> = snapshot["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|req| Some((req["id"].as_str()?, req)))
+        .collect();
+
+    for prior_req in prior["requests"].as_array().into_iter().flatten() {
+        if prior_req["editedOnline"] != true {
+            continue;
+        }
+        let Some(req_id) = prior_req["id"].as_str() else {
+            continue;
+        };
+        let (remote_email, remote_action, remote_at, remote_client) =
+            extract_remote_actor(Some(prior_req), prior, meta, fallback_email);
+        let same_client = client_id
+            .zip(remote_client.as_deref())
+            .is_some_and(|(local, remote)| local == remote);
+        if same_client && remote_email.eq_ignore_ascii_case(actor_email) {
+            continue;
+        }
+        let known_at = known_edit_at.and_then(|map| map.get(req_id).copied()).unwrap_or(0);
+        let is_unacked = remote_at.unwrap_or(1) > known_at;
+        let differs = match next_by_id.get(req_id) {
+            Some(next_req) => {
+                EDITABLE_FIELDS
+                    .into_iter()
+                    .any(|field| prior_req[field] != next_req[field])
+                    || crate::online::online_config(&prior_req["onlineConfig"])
+                        != crate::online::online_config(&next_req["onlineConfig"])
+            }
+            None => true,
+        };
+        if differs && (is_unacked || !known_edit_at.is_some_and(|map| map.contains_key(req_id))) {
+            return Some(encode_conflict_error(
+                &remote_email,
+                &remote_action,
+                remote_at,
+                Some(req_id),
+                prior_req["name"].as_str(),
+                true,
+                remote_client.as_deref(),
+                None,
+            ));
+        }
+    }
+    None
+}
+
 async fn publish_pairing(
     http: &Client,
     token: &str,
     mut snapshot: Value,
     key: &str,
     previous: Option<&str>,
+    actor_email: &str,
+    action_summary: &str,
+    client_id: Option<&str>,
+    force: bool,
+    known_edit_at: Option<&HashMap<String, u64>>,
+    fallback_email: Option<&str>,
 ) -> Result<String, String> {
+    let timestamp = now_epoch_ms()?;
+    let mut etag = None;
     if let Some(id) = previous {
-        let (prior, _) = read_snapshot_file(token, &file_id(id)?).await?;
-        let edited = prior["requests"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|request| request["editedOnline"] == true)
-            .filter_map(|request| Some((request["id"].as_str()?, request)))
-            .collect::<std::collections::HashMap<_, _>>();
-        for request in snapshot["requests"].as_array_mut().into_iter().flatten() {
-            if let Some(previous) = request["id"].as_str().and_then(|id| edited.get(id)) {
-                for field in EDITABLE_FIELDS {
-                    request[field] = previous[field].clone();
+        let (prior, prior_etag, meta) =
+            read_snapshot_file_with_meta(token, &file_id(id)?).await?;
+        etag = prior_etag;
+        if !force {
+            if let Some(conflict) = find_pairing_conflict(
+                &prior,
+                &snapshot,
+                meta.as_ref(),
+                actor_email,
+                client_id,
+                known_edit_at,
+                fallback_email,
+            ) {
+                return Err(conflict);
+            }
+            let edited = prior["requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|request| request["editedOnline"] == true)
+                .filter_map(|request| Some((request["id"].as_str()?, request)))
+                .collect::<HashMap<_, _>>();
+            for request in snapshot["requests"].as_array_mut().into_iter().flatten() {
+                if let Some(prev) = request["id"].as_str().and_then(|id| edited.get(id)) {
+                    for field in EDITABLE_FIELDS {
+                        request[field] = prev[field].clone();
+                    }
+                    request["editedOnline"] = json!(true);
+                    request["onlineEditFields"] = prev["onlineEditFields"].clone();
+                    request["onlineEditAt"] = prev["onlineEditAt"].clone();
+                    if !prev["onlineEditBy"].is_null() {
+                        request["onlineEditBy"] = prev["onlineEditBy"].clone();
+                    }
+                    if !prev["onlineEditAction"].is_null() {
+                        request["onlineEditAction"] = prev["onlineEditAction"].clone();
+                    }
+                    if !prev["onlineEditClientId"].is_null() {
+                        request["onlineEditClientId"] = prev["onlineEditClientId"].clone();
+                    }
+                    let config = crate::online::online_config(&prev["onlineConfig"]);
+                    if !config.is_empty() {
+                        request["onlineConfig"] = Value::Object(config);
+                    }
                 }
+            }
+        } else {
+            // Overwrite remote edits cleanly with owner's forced update
+            for request in snapshot["requests"].as_array_mut().into_iter().flatten() {
                 request["editedOnline"] = json!(true);
-                request["onlineEditFields"] = previous["onlineEditFields"].clone();
-                request["onlineEditAt"] = previous["onlineEditAt"].clone();
-                let config = crate::online::online_config(&previous["onlineConfig"]);
-                if !config.is_empty() {
-                    request["onlineConfig"] = Value::Object(config);
+                request["onlineEditFields"] = json!(EDITABLE_FIELDS);
+                request["onlineEditBy"] = json!(actor_email);
+                request["onlineEditAction"] = json!(action_summary);
+                request["onlineEditAt"] = json!(timestamp);
+                if let Some(cid) = client_id {
+                    request["onlineEditClientId"] = json!(cid);
                 }
             }
         }
     }
     snapshot["format"] = json!("postdove-drive-v1");
+    snapshot["snapshotUpdatedBy"] = json!(actor_email);
+    snapshot["snapshotUpdatedAction"] = json!(action_summary);
+    snapshot["snapshotUpdatedAt"] = json!(timestamp);
+    if let Some(cid) = client_id {
+        snapshot["snapshotUpdatedClientId"] = json!(cid);
+    }
     let content = serde_json::to_vec(&snapshot).map_err(|_| "Could not encode the snapshot.")?;
     if content.len() > MAX_BYTES {
         return Err("This folder snapshot exceeds the size limit.".into());
@@ -175,7 +450,16 @@ async fn publish_pairing(
             (Method::POST, UPLOAD.to_owned())
         }
     };
-    upload_json(http, token, method, &endpoint, &metadata, &content, None).await
+    upload_json(
+        http,
+        token,
+        method,
+        &endpoint,
+        &metadata,
+        &content,
+        if force { None } else { etag },
+    )
+    .await
 }
 
 async fn upload_json(
@@ -562,7 +846,7 @@ pub async fn drive_outgoing_edits(
         let Ok(id) = file_id(&pairing.file_id) else {
             continue;
         };
-        let Ok((snapshot, _)) = read_snapshot_file(&token, &id).await else {
+        let Ok((snapshot, _, meta)) = read_snapshot_file_with_meta(&token, &id).await else {
             continue;
         };
         let encoded = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
@@ -595,16 +879,27 @@ pub async fn drive_outgoing_edits(
                         .is_none_or(|fields| fields.iter().any(|value| value == field))
                 })
                 .collect();
-            let stamp = raw["onlineEditAt"].as_u64().unwrap_or(0);
-            let content = json!([id, request, fields]).to_string();
-            let revision = format!("{stamp:020}-{:x}", Sha256::digest(content));
-            edits.push(json!({"request":request,"fields":fields,"revision":revision}));
+            let (edit_email, edit_action, edit_at, edit_client_id) =
+                extract_remote_actor(Some(raw), &snapshot, meta.as_ref(), Some(&pairing.email));
+            let revision = compute_edit_revision(&id, request, &fields);
+            edits.push(json!({
+                "request": request,
+                "fields": fields,
+                "revision": revision,
+                "email": edit_email,
+                "action": edit_action,
+                "updatedAt": edit_at,
+                "clientId": edit_client_id,
+                "fileId": id,
+                "pairingEmail": pairing.email,
+            }));
         }
     }
     Ok(edits)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn drive_share_enabled(
     app: AppHandle,
     login: State<'_, GoogleLogin>,
@@ -612,6 +907,10 @@ pub async fn drive_share_enabled(
     firebase: State<'_, crate::firebase::Firebase>,
     email: String,
     workspace: Value,
+    force: Option<bool>,
+    client_id: Option<String>,
+    action_summary: Option<String>,
+    known_edit_at: Option<HashMap<String, u64>>,
 ) -> Result<Option<String>, String> {
     let _guard = writes.0.lock().await;
     let email = email.trim().to_lowercase();
@@ -634,7 +933,21 @@ pub async fn drive_share_enabled(
         .iter()
         .find(|pairing| pairing.email == email)
         .cloned();
-    let snapshot = crate::lan::public_snapshot(&workspace, |folder| folder["lanShared"] == true);
+    let mut snapshot = crate::lan::public_snapshot(&workspace, |folder| folder["lanShared"] == true);
+    // Copy explicit onlineConfig from local workspace requests if provided
+    if let (Some(src_reqs), Some(dst_reqs)) = (
+        workspace["requests"].as_array(),
+        snapshot["requests"].as_array_mut(),
+    ) {
+        for dst in dst_reqs.iter_mut() {
+            if let Some(src) = src_reqs.iter().find(|s| s["id"] == dst["id"]) {
+                let config = crate::online::online_config(src);
+                if !config.is_empty() {
+                    dst["onlineConfig"] = Value::Object(config);
+                }
+            }
+        }
+    }
     let enabled: Vec<String> = snapshot["folders"]
         .as_array()
         .into_iter()
@@ -650,6 +963,22 @@ pub async fn drive_share_enabled(
     {
         return Err("Restore the previously shared collections before updating this pairing, or disconnect it.".into());
     }
+    let folder_names: Vec<_> = snapshot["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|folder| folder["name"].as_str())
+        .take(3)
+        .collect();
+    let resolved_action = action_summary
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            if folder_names.is_empty() {
+                "Updated shared collections".into()
+            } else {
+                format!("Updated shared collections ({})", folder_names.join(", "))
+            }
+        });
     let key = format!("{:x}", Sha256::digest(email.as_bytes()));
     let id = publish_pairing(
         &http,
@@ -657,6 +986,12 @@ pub async fn drive_share_enabled(
         snapshot,
         &key,
         previous.as_ref().map(|pairing| pairing.file_id.as_str()),
+        &sender,
+        &resolved_action,
+        client_id.as_deref(),
+        force.unwrap_or(false),
+        known_edit_at.as_ref(),
+        Some(&email),
     )
     .await?;
     pairings.retain(|pairing| pairing.email != email);
@@ -817,6 +1152,39 @@ async fn read_snapshot(token: &str, id: &str) -> Result<Value, String> {
     decode_snapshot(&serde_json::to_vec(&snapshot).map_err(|_| "Could not encode the snapshot.")?)
 }
 
+async fn read_snapshot_meta(token: &str, id: &str) -> Option<SnapshotRemoteMeta> {
+    let response = client()
+        .ok()?
+        .get(format!("{FILES}/{id}"))
+        .bearer_auth(token)
+        .query(&[("fields", "lastModifyingUser(emailAddress,displayName)")])
+        .send()
+        .await
+        .ok()?;
+    let data: Value = read_json(response, 32_000).await.ok()?;
+    let user = &data["lastModifyingUser"];
+    Some(SnapshotRemoteMeta {
+        last_modifying_email: user["emailAddress"].as_str().map(str::to_owned),
+        last_modifying_name: user["displayName"].as_str().map(str::to_owned),
+    })
+}
+
+async fn read_snapshot_file_with_meta(
+    token: &str,
+    id: &str,
+) -> Result<
+    (
+        Value,
+        Option<reqwest::header::HeaderValue>,
+        Option<SnapshotRemoteMeta>,
+    ),
+    String,
+> {
+    let (snapshot, etag) = read_snapshot_file(token, id).await?;
+    let meta = read_snapshot_meta(token, id).await;
+    Ok((snapshot, etag, meta))
+}
+
 async fn read_snapshot_file(
     token: &str,
     id: &str,
@@ -843,43 +1211,51 @@ async fn read_snapshot_file(
     Ok((snapshot, etag))
 }
 
-#[tauri::command]
-pub async fn drive_save_request(
-    login: State<'_, GoogleLogin>,
-    writes: State<'_, DriveWrites>,
-    link: String,
-    request_id: String,
-    expected: Value,
-    draft: Value,
-) -> Result<Value, String> {
-    let _guard = writes.0.lock().await;
-    let id = file_id(&link)?;
-    let token = login.drive_token().await?;
-    let (mut snapshot, etag) = read_snapshot_file(&token, &id).await?;
-    if snapshot["format"] != "postdove-drive-v1" {
-        return Err("The file is not a PostDove snapshot.".into());
-    }
-    let request = snapshot["requests"]
-        .as_array_mut()
+fn detect_request_conflict(
+    request: &Value,
+    expected: &Value,
+    snapshot: &Value,
+    meta: Option<&SnapshotRemoteMeta>,
+    actor_email: &str,
+    client_id: Option<&str>,
+) -> Option<(String, String, Option<u64>, Option<String>)> {
+    let field_diff = EDITABLE_FIELDS
         .into_iter()
-        .flatten()
-        .find(|request| request["id"].as_str() == Some(request_id.as_str()))
-        .ok_or("This request is no longer in the online collection.")?;
-    for field in EDITABLE_FIELDS {
-        if request[field] != expected[field] {
-            return Err(
-                "The online request changed since you started editing. Reopen it before saving."
-                    .into(),
-            );
-        }
-    }
+        .any(|field| request[field] != expected[field]);
     let previous_config = crate::online::online_config(&request["onlineConfig"]);
-    if previous_config != crate::online::online_config(&expected["onlineConfig"]) {
-        return Err("The online request configuration changed. Reopen it before saving.".into());
+    let config_diff = previous_config != crate::online::online_config(&expected["onlineConfig"]);
+    let (remote_email, remote_action, remote_at, remote_client) =
+        extract_remote_actor(Some(request), snapshot, meta, None);
+    let expected_at = expected["lastEdit"]["updatedAt"]
+        .as_u64()
+        .or_else(|| expected["onlineEditAt"].as_u64())
+        .unwrap_or(0);
+    let same_client = client_id
+        .zip(remote_client.as_deref())
+        .is_some_and(|(local, remote)| local == remote);
+    let newer_remote_by_other = remote_at.is_some_and(|at| at > expected_at)
+        && (!same_client || !remote_email.eq_ignore_ascii_case(actor_email));
+    if field_diff || config_diff || newer_remote_by_other {
+        Some((remote_email, remote_action, remote_at, remote_client))
+    } else {
+        None
     }
+}
+
+fn apply_online_request_mutation(
+    request: &mut Value,
+    snapshot: &mut Value,
+    request_id: &str,
+    draft: &Value,
+    actor_email: &str,
+    action_summary: Option<&str>,
+    client_id: Option<&str>,
+    force: bool,
+) -> Result<(), String> {
+    let previous_config = crate::online::online_config(&request["onlineConfig"]);
     let mut config = previous_config.clone();
     config.extend(crate::online::online_config(&draft["onlineConfig"]));
-    let draft = json!({
+    let safe_input = json!({
         "folders": [{"id":"online", "name":"Online"}],
         "requests": [{
             "id": request_id, "folderId":"online",
@@ -887,13 +1263,13 @@ pub async fn drive_save_request(
             "headers":draft["headers"], "params":draft["params"],
         }]
     });
-    let safe = crate::lan::public_snapshot(&draft, |_| true);
+    let safe = crate::lan::public_snapshot(&safe_input, |_| true);
     let edit = safe["requests"].get(0).ok_or("Invalid online request.")?;
     let changed: Vec<_> = EDITABLE_FIELDS
         .into_iter()
         .filter(|&field| request[field] != edit[field])
         .collect();
-    if changed.is_empty() && config == previous_config {
+    if changed.is_empty() && config == previous_config && !force {
         return Err("There are no changes to save.".into());
     }
     if !config.is_empty() {
@@ -907,55 +1283,414 @@ pub async fn drive_save_request(
                 .is_some_and(|fields| fields.iter().any(|value| value == field))
         })
         .collect();
-    if request["editedOnline"] == true && request["onlineEditFields"].is_null() {
+    if force || (request["editedOnline"] == true && request["onlineEditFields"].is_null()) {
         fields = EDITABLE_FIELDS.to_vec();
     }
-    for field in changed {
-        request[field] = edit[field].clone();
-        if !fields.contains(&field) {
-            fields.push(field);
+    for field in &changed {
+        request[*field] = edit[*field].clone();
+        if !fields.contains(field) {
+            fields.push(*field);
         }
     }
+    let resolved_action = action_summary
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let method = edit["method"].as_str().unwrap_or("REQUEST");
+            let name = edit["name"].as_str().unwrap_or("Request");
+            if changed.is_empty() {
+                format!("Updated {method} \"{name}\"")
+            } else {
+                format!("Edited {method} \"{name}\" ({})", changed.join(", "))
+            }
+        });
+    let timestamp = now_epoch_ms()?;
+    let next_stamp = timestamp.max(
+        request["onlineEditAt"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
     request["editedOnline"] = json!(true);
     request["onlineEditFields"] = json!(fields);
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "Could not determine the edit timestamp.")?
-        .as_millis() as u64;
-    request["onlineEditAt"] = json!(
-        timestamp.max(
-            request["onlineEditAt"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(1)
-        )
-    );
-    let content = serde_json::to_vec(&snapshot).map_err(|_| "Could not encode the snapshot.")?;
-    if content.len() > MAX_BYTES {
-        return Err("The online snapshot exceeds the size limit.".into());
+    request["onlineEditAt"] = json!(next_stamp);
+    request["onlineEditBy"] = json!(actor_email);
+    request["onlineEditAction"] = json!(resolved_action);
+    if let Some(cid) = client_id {
+        request["onlineEditClientId"] = json!(cid);
+    }
+    snapshot["snapshotUpdatedBy"] = json!(actor_email);
+    snapshot["snapshotUpdatedAction"] = json!(resolved_action);
+    snapshot["snapshotUpdatedAt"] = json!(next_stamp);
+    if let Some(cid) = client_id {
+        snapshot["snapshotUpdatedClientId"] = json!(cid);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn drive_save_request(
+    login: State<'_, GoogleLogin>,
+    writes: State<'_, DriveWrites>,
+    firebase: State<'_, crate::firebase::Firebase>,
+    link: String,
+    request_id: String,
+    expected: Value,
+    draft: Value,
+    client_id: Option<String>,
+    action_summary: Option<String>,
+    force: Option<bool>,
+) -> Result<Value, String> {
+    let _guard = writes.0.lock().await;
+    let id = file_id(&link)?;
+    let token = login.drive_token().await?;
+    let actor_email = resolve_actor_email(&firebase, &login).await;
+    let force = force.unwrap_or(false);
+
+    for attempt in 0..2 {
+        let (mut snapshot, etag, meta) = read_snapshot_file_with_meta(&token, &id).await?;
+        if snapshot["format"] != "postdove-drive-v1" {
+            return Err("The file is not a PostDove snapshot.".into());
+        }
+        let encoded_before = serde_json::to_vec(&snapshot).ok();
+        let (snap_email, snap_action, snap_at, snap_client) =
+            extract_remote_actor(None, &snapshot, meta.as_ref(), None);
+        let request_pos = snapshot["requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .position(|request| request["id"].as_str() == Some(request_id.as_str()));
+        let Some(pos) = request_pos else {
+            let latest = encoded_before.as_deref().and_then(|b| decode_snapshot(b).ok());
+            return Err(encode_conflict_error(
+                &snap_email,
+                &snap_action,
+                snap_at,
+                Some(&request_id),
+                draft["name"].as_str(),
+                false,
+                snap_client.as_deref(),
+                latest,
+            ));
+        };
+        if !force {
+            let req_ref = &snapshot["requests"][pos];
+            if let Some((email, action, updated_at, r_client)) = detect_request_conflict(
+                req_ref,
+                &expected,
+                &snapshot,
+                meta.as_ref(),
+                &actor_email,
+                client_id.as_deref(),
+            ) {
+                let latest = encoded_before.as_deref().and_then(|b| decode_snapshot(b).ok());
+                return Err(encode_conflict_error(
+                    &email,
+                    &action,
+                    updated_at,
+                    Some(&request_id),
+                    req_ref["name"].as_str(),
+                    true,
+                    r_client.as_deref(),
+                    latest,
+                ));
+            }
+        }
+        {
+            let (before, rest) = snapshot["requests"]
+                .as_array_mut()
+                .ok_or("Invalid online collection.")?
+                .split_at_mut(pos);
+            let _ = before;
+            let req_mut = &mut rest[0];
+            // Mutate request + snapshot metadata separately via clone to satisfy borrow checker
+            let mut req_clone = req_mut.clone();
+            let mut snap_meta_only = json!({});
+            apply_online_request_mutation(
+                &mut req_clone,
+                &mut snap_meta_only,
+                &request_id,
+                &draft,
+                &actor_email,
+                action_summary.as_deref(),
+                client_id.as_deref(),
+                force,
+            )?;
+            *req_mut = req_clone;
+            if let Some(obj) = snap_meta_only.as_object() {
+                for (k, v) in obj {
+                    snapshot[k] = v.clone();
+                }
+            }
+        }
+        let content =
+            serde_json::to_vec(&snapshot).map_err(|_| "Could not encode the snapshot.")?;
+        if content.len() > MAX_BYTES {
+            return Err("The online snapshot exceeds the size limit.".into());
+        }
+
+        let upload = client()?
+            .patch(format!("{UPLOAD}/{id}"))
+            .bearer_auth(&token)
+            .query(&[("uploadType", "media"), ("fields", "id")])
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        let upload = match etag {
+            Some(etag) => upload.header(reqwest::header::IF_MATCH, etag),
+            None => upload,
+        };
+        let response = upload
+            .body(content.clone())
+            .send()
+            .await
+            .map_err(|_| "Could not save the online request.")?;
+        match response.status() {
+            StatusCode::FORBIDDEN => {
+                return Err("Google Drive denied editing. Ask the owner to run Update collections to upgrade the pairing to Editor access.".into());
+            }
+            StatusCode::PRECONDITION_FAILED => {
+                if force && attempt == 0 {
+                    continue;
+                }
+                if let Ok((latest_raw, _, latest_meta)) = read_snapshot_file_with_meta(&token, &id).await {
+                    let latest_req = latest_raw["requests"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|r| r["id"].as_str() == Some(request_id.as_str()));
+                    let (email, action, updated_at, r_client) =
+                        extract_remote_actor(latest_req, &latest_raw, latest_meta.as_ref(), None);
+                    let latest_pub = serde_json::to_vec(&latest_raw)
+                        .ok()
+                        .and_then(|b| decode_snapshot(&b).ok());
+                    return Err(encode_conflict_error(
+                        &email,
+                        &action,
+                        updated_at,
+                        Some(&request_id),
+                        latest_req.and_then(|r| r["name"].as_str()).or_else(|| draft["name"].as_str()),
+                        latest_req.is_some(),
+                        r_client.as_deref(),
+                        latest_pub,
+                    ));
+                }
+                return Err("The online collection changed while saving. Refresh it and try again.".into());
+            }
+            _ => {}
+        }
+        let _: File = read_json(response, 32_000).await?;
+        return decode_snapshot(&content);
+    }
+    Err("Could not save the online request after conflict retry.".into())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn drive_push_request(
+    app: AppHandle,
+    login: State<'_, GoogleLogin>,
+    writes: State<'_, DriveWrites>,
+    firebase: State<'_, crate::firebase::Firebase>,
+    request: Value,
+    expected_revision: Option<String>,
+    action_summary: Option<String>,
+    client_id: Option<String>,
+    force: Option<bool>,
+) -> Result<Value, String> {
+    let _guard = writes.0.lock().await;
+    let force = force.unwrap_or(false);
+    let request_id = request["id"]
+        .as_str()
+        .ok_or("Invalid request ID.")?
+        .to_owned();
+    let folder_id = request["folderId"]
+        .as_str()
+        .ok_or("Invalid folder ID.")?
+        .to_owned();
+    let (directory, actor_email) = pairing_directory(&app, &firebase).await?;
+    let token = login.drive_token().await?;
+    let http = client()?;
+    let (_, pairings) = load_drive_pairings(&http, &token, &directory).await?;
+    let matching: Vec<_> = pairings
+        .into_iter()
+        .filter(|pairing| pairing.folder_ids.iter().any(|id| id == &folder_id))
+        .collect();
+    if matching.is_empty() {
+        return Ok(json!({ "pushed": 0 }));
     }
 
-    let upload = client()?
-        .patch(format!("{UPLOAD}/{id}"))
-        .bearer_auth(&token)
-        .query(&[("uploadType", "media"), ("fields", "id")])
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
-    let upload = match etag {
-        Some(etag) => upload.header(reqwest::header::IF_MATCH, etag),
-        None => upload,
-    };
-    let response = upload
-        .body(content.clone())
-        .send()
-        .await
-        .map_err(|_| "Could not save the online request.")?;
-    match response.status() {
-        StatusCode::FORBIDDEN => return Err("Google Drive denied editing. Ask the owner to run Update collections to upgrade the pairing to Editor access.".into()),
-        StatusCode::PRECONDITION_FAILED => return Err("The online collection changed while saving. Refresh it and try again.".into()),
-        _ => {}
+    let mut pushed = 0usize;
+    let mut latest_revision: Option<String> = None;
+    let mut latest_at: Option<u64> = None;
+
+    for pairing in matching {
+        let Ok(id) = file_id(&pairing.file_id) else {
+            continue;
+        };
+        for attempt in 0..2 {
+            let (mut snapshot, etag, meta) = read_snapshot_file_with_meta(&token, &id).await?;
+            if snapshot["format"] != "postdove-drive-v1" {
+                continue;
+            }
+            let Some(pos) = snapshot["requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .position(|item| item["id"].as_str() == Some(request_id.as_str()))
+            else {
+                break;
+            };
+            if !force {
+                let remote_req = &snapshot["requests"][pos];
+                if remote_req["editedOnline"] == true {
+                    let fields: Vec<_> = EDITABLE_FIELDS
+                        .into_iter()
+                        .filter(|&field| {
+                            remote_req["onlineEditFields"]
+                                .as_array()
+                                .is_none_or(|items| items.iter().any(|v| v == field))
+                        })
+                        .collect();
+                    let remote_pub = serde_json::to_vec(&snapshot)
+                        .ok()
+                        .and_then(|b| decode_snapshot(&b).ok())
+                        .and_then(|pub_snap| {
+                            pub_snap["requests"]
+                                .as_array()
+                                .and_then(|arr| arr.iter().find(|r| r["id"] == request_id).cloned())
+                        });
+                    let remote_rev = remote_pub
+                        .as_ref()
+                        .map(|pub_req| compute_edit_revision(&id, pub_req, &fields));
+                    let (r_email, r_action, r_at, r_client) = extract_remote_actor(
+                        Some(remote_req),
+                        &snapshot,
+                        meta.as_ref(),
+                        Some(&pairing.email),
+                    );
+                    let same_client = client_id
+                        .as_deref()
+                        .zip(r_client.as_deref())
+                        .is_some_and(|(a, b)| a == b);
+                    let is_other_edit =
+                        !same_client || !r_email.eq_ignore_ascii_case(&actor_email);
+                    if is_other_edit && remote_rev.as_deref() != expected_revision.as_deref() {
+                        return Err(encode_conflict_error(
+                            &r_email,
+                            &r_action,
+                            r_at,
+                            Some(&request_id),
+                            remote_req["name"].as_str(),
+                            true,
+                            r_client.as_deref(),
+                            None,
+                        ));
+                    }
+                }
+            }
+            let draft_payload = json!({
+                "name": request["name"],
+                "method": request["method"],
+                "url": request["url"],
+                "headers": request["headers"],
+                "params": request["params"],
+                "onlineConfig": crate::online::online_config(&request),
+            });
+            {
+                let items = snapshot["requests"]
+                    .as_array_mut()
+                    .ok_or("Invalid online collection.")?;
+                let mut req_clone = items[pos].clone();
+                let mut snap_meta = json!({});
+                match apply_online_request_mutation(
+                    &mut req_clone,
+                    &mut snap_meta,
+                    &request_id,
+                    &draft_payload,
+                    &actor_email,
+                    action_summary.as_deref(),
+                    client_id.as_deref(),
+                    true,
+                ) {
+                    Ok(()) => {
+                        items[pos] = req_clone;
+                        if let Some(obj) = snap_meta.as_object() {
+                            for (k, v) in obj {
+                                snapshot[k] = v.clone();
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let content =
+                serde_json::to_vec(&snapshot).map_err(|_| "Could not encode the snapshot.")?;
+            if content.len() > MAX_BYTES {
+                return Err("The online snapshot exceeds the size limit.".into());
+            }
+            let upload = http
+                .patch(format!("{UPLOAD}/{id}"))
+                .bearer_auth(&token)
+                .query(&[("uploadType", "media"), ("fields", "id")])
+                .header(reqwest::header::CONTENT_TYPE, "application/json");
+            let upload = match etag {
+                Some(etag) => upload.header(reqwest::header::IF_MATCH, etag),
+                None => upload,
+            };
+            let response = upload
+                .body(content.clone())
+                .send()
+                .await
+                .map_err(|_| "Could not update the shared collection.")?;
+            if response.status() == StatusCode::PRECONDITION_FAILED {
+                if attempt == 0 && force {
+                    continue;
+                }
+                if let Ok((latest_raw, _, latest_meta)) = read_snapshot_file_with_meta(&token, &id).await {
+                    let latest_req = latest_raw["requests"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|r| r["id"].as_str() == Some(request_id.as_str()));
+                    let (email, action, updated_at, r_client) = extract_remote_actor(
+                        latest_req,
+                        &latest_raw,
+                        latest_meta.as_ref(),
+                        Some(&pairing.email),
+                    );
+                    return Err(encode_conflict_error(
+                        &email,
+                        &action,
+                        updated_at,
+                        Some(&request_id),
+                        latest_req.and_then(|r| r["name"].as_str()),
+                        latest_req.is_some(),
+                        r_client.as_deref(),
+                        None,
+                    ));
+                }
+                return Err("The online collection changed while saving. Try again.".into());
+            }
+            let _: File = read_json(response, 32_000).await?;
+            if let Ok(decoded) = decode_snapshot(&content) {
+                if let Some(pub_req) = decoded["requests"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|r| r["id"] == request_id))
+                {
+                    latest_revision = Some(compute_edit_revision(&id, pub_req, &EDITABLE_FIELDS));
+                    latest_at = pub_req["lastEdit"]["updatedAt"].as_u64();
+                }
+            }
+            pushed += 1;
+            break;
+        }
     }
-    let _: File = read_json(response, 32_000).await?;
-    decode_snapshot(&content)
+
+    Ok(json!({
+        "pushed": pushed,
+        "revision": latest_revision,
+        "updatedAt": latest_at,
+    }))
 }
 
 fn picker_config() -> Option<(String, String)> {
@@ -1107,5 +1842,138 @@ mod tests {
         assert_eq!(public["requests"][0]["url"], "https://example.com/test");
         assert_eq!(public["requests"][0]["headers"], json!(["Accept"]));
         assert!(!public.to_string().contains("private-value"));
+    }
+
+    #[test]
+    fn request_conflict_reports_other_user_email_and_action_and_force_rewrites() {
+        let expected = json!({
+            "id": "r1",
+            "name": "Get Users",
+            "method": "GET",
+            "url": "https://api.example.com/users",
+            "headers": ["Accept"],
+            "parameters": []
+        });
+        let mut remote_req = json!({
+            "id": "r1",
+            "folderId": "col1",
+            "name": "Get Users v2",
+            "method": "GET",
+            "url": "https://api.example.com/v2/users",
+            "headers": ["Accept", "Authorization"],
+            "parameters": [],
+            "editedOnline": true,
+            "onlineEditFields": ["name", "url"],
+            "onlineEditBy": "teammate@example.com",
+            "onlineEditAction": "Edited GET \"Get Users v2\" (name, url)",
+            "onlineEditAt": 1730000001000u64,
+            "onlineEditClientId": "pc-teammate"
+        });
+        let snapshot = json!({
+            "format": "postdove-drive-v1",
+            "folders": [{"id": "col1", "name": "Users"}],
+            "requests": [remote_req]
+        });
+
+        let conflict = detect_request_conflict(
+            &remote_req,
+            &expected,
+            &snapshot,
+            None,
+            "me@example.com",
+            Some("pc-mine"),
+        )
+        .expect("should detect conflict with teammate update");
+        assert_eq!(conflict.0, "teammate@example.com");
+        assert_eq!(conflict.1, "Edited GET \"Get Users v2\" (name, url)");
+
+        // Same author + client ID should not trigger timestamp-only conflict when unchanged
+        let same_user_conflict = detect_request_conflict(
+            &remote_req,
+            &remote_req,
+            &snapshot,
+            None,
+            "teammate@example.com",
+            Some("pc-teammate"),
+        );
+        assert!(same_user_conflict.is_none());
+
+        // Forced rewrite replaces remote changes with local draft and updates attribution
+        let mut snap_meta = json!({});
+        let my_draft = json!({
+            "name": "My Overwrite",
+            "method": "POST",
+            "url": "https://api.example.com/users/bulk",
+            "headers": [{"key": "Content-Type", "enabled": true}],
+            "params": []
+        });
+        apply_online_request_mutation(
+            &mut remote_req,
+            &mut snap_meta,
+            "r1",
+            &my_draft,
+            "me@example.com",
+            Some("Overwrote teammate changes"),
+            Some("pc-mine"),
+            true,
+        )
+        .expect("force rewrite should succeed");
+
+        assert_eq!(remote_req["name"], "My Overwrite");
+        assert_eq!(remote_req["method"], "POST");
+        assert_eq!(remote_req["url"], "https://api.example.com/users/bulk");
+        assert_eq!(remote_req["onlineEditBy"], "me@example.com");
+        assert_eq!(remote_req["onlineEditAction"], "Overwrote teammate changes");
+        assert_eq!(remote_req["onlineEditClientId"], "pc-mine");
+        assert_eq!(snap_meta["snapshotUpdatedBy"], "me@example.com");
+    }
+
+    #[test]
+    fn pairing_conflict_detects_remote_collaborator_changes() {
+        let prior = json!({
+            "format": "postdove-drive-v1",
+            "folders": [{"id": "col1", "name": "API"}],
+            "requests": [{
+                "id": "r1",
+                "folderId": "col1",
+                "name": "List Orders",
+                "method": "GET",
+                "url": "https://api.example.com/orders",
+                "headers": [],
+                "parameters": [],
+                "editedOnline": true,
+                "onlineEditBy": "bob@example.com",
+                "onlineEditAction": "Edited GET \"List Orders\" (url)",
+                "onlineEditAt": 200u64,
+                "onlineEditClientId": "bob-pc"
+            }]
+        });
+        let owner_snapshot = json!({
+            "folders": [{"id": "col1", "name": "API"}],
+            "requests": [{
+                "id": "r1",
+                "folderId": "col1",
+                "name": "List Orders Local",
+                "method": "GET",
+                "url": "https://api.example.com/v3/orders",
+                "headers": [],
+                "parameters": []
+            }]
+        });
+
+        let err = find_pairing_conflict(
+            &prior,
+            &owner_snapshot,
+            None,
+            "owner@example.com",
+            Some("owner-pc"),
+            None,
+            Some("bob@example.com"),
+        )
+        .expect("should return structured conflict error");
+        let parsed: Value = serde_json::from_str(err.strip_prefix("ONLINE_CONFLICT:").unwrap()).unwrap();
+        assert_eq!(parsed["email"], "bob@example.com");
+        assert_eq!(parsed["action"], "Edited GET \"List Orders\" (url)");
+        assert_eq!(parsed["canOverwrite"], true);
     }
 }

@@ -11,6 +11,7 @@ mod online;
 use postdove::studio::{Sandbox, StudioRequest, StudioResponse};
 use postdove::{Request, Response, collection::Collection, postman, send};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -332,6 +333,32 @@ fn reset_window_size(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn fetch_release_notes() -> Result<Value, String> {
+    let response = online::client()?
+        .get("https://api.github.com/repos/fiansyahm31125/postdove/releases")
+        .query(&[("per_page", "8")])
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| "Could not load release notes from GitHub.".to_owned())?;
+    let releases: Vec<Value> = online::read_json(response, 500_000).await?;
+    let items: Vec<Value> = releases
+        .into_iter()
+        .filter(|rel| rel["draft"] != true)
+        .map(|rel| {
+            json!({
+                "tag": rel["tag_name"].as_str().unwrap_or_default(),
+                "name": rel["name"].as_str().unwrap_or_default(),
+                "body": rel["body"].as_str().unwrap_or_default(),
+                "publishedAt": rel["published_at"].as_str().unwrap_or_default(),
+                "url": rel["html_url"].as_str().unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Value::Array(items))
+}
+
 fn main() {
     let sandbox = Sandbox::default();
     let mcp_sandbox = sandbox.clone();
@@ -345,8 +372,8 @@ fn main() {
         mcp::mcp_regenerate_token, mcp::mcp_sync_workspace, mcp::mcp_clear_logs, mcp::mcp_self_test,
         metrics::system_metrics,
         terminal::terminal_create, terminal::terminal_write, terminal::terminal_close, terminal::terminal_list,
-        reset_window_size,
-        drive::drive_pairings, drive::drive_outgoing_edits, drive::drive_share_enabled, drive::drive_disconnect_pairing, drive::drive_read, drive::drive_save_request,
+        reset_window_size, fetch_release_notes,
+        drive::drive_pairings, drive::drive_outgoing_edits, drive::drive_share_enabled, drive::drive_disconnect_pairing, drive::drive_read, drive::drive_save_request, drive::drive_push_request,
         drive::drive_pick, drive::drive_picker_configured, drive::drive_import,
         drive::drive_open_in_browser, online::google_drive_connected, online::google_login,
         online::google_profile, online::drive_authorize_invitation, online::google_logout, firebase::firebase_invitations,
