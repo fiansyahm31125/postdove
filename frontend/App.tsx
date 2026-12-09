@@ -76,7 +76,7 @@ import { Sidebar } from './components/Sidebar';
 import { RequestPane } from './components/RequestPane';
 import { ResponsePane } from './components/ResponsePane';
 import { EnvironmentsView } from './components/EnvironmentsView';
-import { folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, type FolderDropPosition } from './utils/folderTree';
+import { folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, toggleFolderSharingTree, type FolderDropPosition } from './utils/folderTree';
 import { TestRunnerView } from './components/TestRunnerView';
 import { HistoryView } from './components/HistoryView';
 import { McpView } from './components/McpView';
@@ -1643,11 +1643,11 @@ export default function App({
   }
 
   function toggleFolderSharing(folder: CollectionFolder) {
-    if (lockedFolderIds.has(folder.id) || (folder.lanShared && (!pairingsLoaded || pairingError))) return;
-    markChange(folder.lanShared ? 'Stop sharing folder' : 'Enable folder sharing');
-    setFolders(current => current.map(item => item.id === folder.id
-      ? { ...item, lanShared: !item.lanShared }
-      : item));
+    const canDisable = pairingsLoaded && !pairingError;
+    const preview = toggleFolderSharingTree(folders, folder.id, lockedFolderIds, canDisable);
+    if (!preview.changed) return;
+    markChange(preview.enabled ? 'Enable folder sharing' : 'Stop sharing folder');
+    setFolders(current => toggleFolderSharingTree(current, folder.id, lockedFolderIds, canDisable).folders);
   }
 
   const handleImportCurl = useCallback(

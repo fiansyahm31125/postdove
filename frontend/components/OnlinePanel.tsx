@@ -93,7 +93,7 @@ export function OnlinePanel({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const enabledFolderIds = folders.filter(folder => folder.lanShared).map(folder => folder.id);
 
-  const { folderById, childrenByParent, rootFolders, parentFolderIds, requestCountByFolder } = useMemo(() => {
+  const { childrenByParent, rootFolders, parentFolderIds, requestCountByFolder } = useMemo(() => {
     const byId = new Map(folders.map(folder => [folder.id, folder]));
     const children = new Map<string, CollectionFolder[]>();
     const roots: CollectionFolder[] = [];
@@ -115,7 +115,6 @@ export function OnlinePanel({
     }
 
     return {
-      folderById: byId,
       childrenByParent: children,
       rootFolders: roots,
       parentFolderIds: Array.from(children.keys()),
@@ -157,13 +156,15 @@ export function OnlinePanel({
     const locked = Boolean(lockedFolderIds?.has(folder.id));
     const checked = Boolean(folder.lanShared) || locked;
     const reqCount = requestCountByFolder.get(folder.id) ?? 0;
-    const selectedInside = hasChildren && isCollapsed ? countSelectedDescendants(folder.id) : 0;
+    const selectedDescendants = hasChildren ? countSelectedDescendants(folder.id) : 0;
+    const selectedInside = isCollapsed ? selectedDescendants : 0;
+    const indeterminate = !checked && selectedDescendants > 0;
 
     return (
       <li key={folder.id} role="treeitem" aria-expanded={hasChildren ? !isCollapsed : undefined}>
         <div
           className={`flex items-center gap-1.5 rounded px-2 py-1.5 text-[12.5px] transition-colors ${
-            locked ? 'bg-ui-green/8' : checked ? 'bg-ui-accent/10' : 'hover:bg-ui-hover/70'
+            locked ? 'bg-ui-green/8' : checked ? 'bg-ui-accent/10' : indeterminate ? 'bg-ui-accent/5 hover:bg-ui-hover/70' : 'hover:bg-ui-hover/70'
           }`}
         >
           {hasChildren ? (
@@ -183,9 +184,12 @@ export function OnlinePanel({
           <label className={`flex min-w-0 flex-1 items-center gap-2 ${locked ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'}`}>
             <input
               type="checkbox"
+              ref={el => {
+                if (el) el.indeterminate = indeterminate;
+              }}
               checked={checked}
               disabled={locked || !!busy}
-              onChange={() => onToggleFolderSharing!(folder)}
+              onChange={() => onToggleFolderSharing?.(folder)}
               className="ide-checkbox"
             />
             {hasChildren && !isCollapsed ? (
@@ -366,7 +370,6 @@ export function OnlinePanel({
   const pending = invitations.filter(invitation => !invitation.accepted).length;
 
   const allParentsCollapsed = parentFolderIds.length > 0 && parentFolderIds.every(id => collapsedIds.has(id));
-  void folderById;
 
   return (
     <dialog ref={dialog} aria-labelledby="online-title" onClose={onClose}

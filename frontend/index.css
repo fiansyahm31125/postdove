@@ -359,15 +359,6 @@
     border: 2px solid transparent;
     background-clip: content-box;
   }
-
-  dialog:modal {
-    overscroll-behavior: contain;
-  }
-
-  dialog::backdrop {
-    overflow: hidden;
-    overscroll-behavior: contain;
-  }
 }
 
 .tabular-nums {
@@ -605,6 +596,19 @@ dialog::backdrop {
   border-left: 1.75px solid #FFFFFF;
   border-bottom: 1.75px solid #FFFFFF;
   transform: rotate(-45deg) translate(0.5px, -0.5px);
+}
+
+.ide-checkbox:indeterminate {
+  background-color: var(--ui-accent);
+  border-color: var(--ui-accent);
+}
+
+.ide-checkbox:indeterminate::after {
+  content: "";
+  width: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background-color: #FFFFFF;
 }
 
 .ide-checkbox:focus-visible {

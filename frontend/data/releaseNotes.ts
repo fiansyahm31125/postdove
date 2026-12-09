@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.11',
+    title: 'Cascading Parent/Child Folder Sharing Selection',
+    date: '2026-12-09',
+    summary: 'Selecting a parent folder now cascades to all nested subfolders, and selecting all children automatically checks their parent with indeterminate states for partial selections.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Checking or unchecking a parent collection/folder in Online Sharing or Sidebar cascades recursively to all unlocked subfolders.',
+      },
+      {
+        category: 'improved',
+        text: 'Checking all direct subfolders automatically checks their parent (bubbling up to the root), while partially selected parents display an indeterminate dash indicator.',
+      },
+    ],
+  },
+  {
     version: '0.2.10',
     title: 'Larger Online Sharing Modal & Nested Folder Tree',
     date: '2026-12-09',
