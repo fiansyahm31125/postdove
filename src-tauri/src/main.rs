@@ -336,7 +336,7 @@ fn reset_window_size(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn fetch_release_notes() -> Result<Value, String> {
     let response = online::client()?
-        .get("https://api.github.com/repos/fiansyahm31125/postdove/releases")
+        .get("https://api.github.com/repos/fiansyahm31125/postdove-releases/releases")
         .query(&[("per_page", "8")])
         .header("Accept", "application/vnd.github+json")
         .send()

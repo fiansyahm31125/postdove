@@ -31,7 +31,7 @@ export interface AppUpdateState {
 }
 
 async function fetchGitHubReleasesBrowser(): Promise<GitHubReleasePayload[]> {
-  const resp = await fetch('https://api.github.com/repos/fiansyahm31125/postdove/releases?per_page=8', {
+  const resp = await fetch('https://api.github.com/repos/fiansyahm31125/postdove-releases/releases?per_page=8', {
     headers: { Accept: 'application/vnd.github+json' },
   });
   if (!resp.ok) return [];

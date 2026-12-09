@@ -153,9 +153,10 @@ jobs:
     if: github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     env:
       VERSION: ${{ needs.version.outputs.number }}
+      RELEASE_REPO: ${{ vars.POSTDOVE_RELEASE_REPO || 'fiansyahm31125/postdove-releases' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -166,7 +167,7 @@ jobs:
         run: zip -q -r "postdove-$VERSION.zip" "version/$VERSION"
       - name: Create updater manifest
         env:
-          REPO: ${{ github.repository }}
+          REPO: ${{ vars.POSTDOVE_RELEASE_REPO || 'fiansyahm31125/postdove-releases' }}
         run: |
           python3 - <<'PY'
           import glob, json, os
@@ -190,17 +191,33 @@ jobs:
           PY
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN }}
         run: |
-          gh release create "v$VERSION" \
-            "version/$VERSION/postdove-macos-arm64-$VERSION.dmg" \
-            "version/$VERSION/postdove-macos-x64-$VERSION.dmg" \
-            "version/$VERSION/postdove-linux-x64-$VERSION.deb" \
-            "version/$VERSION/postdove-windows-x64-$VERSION.exe" \
-            version/$VERSION/update-* \
-            latest.json \
-            "postdove-$VERSION.zip" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Postdove v$VERSION" \
-            --generate-notes
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Missing secret RELEASE_REPO_TOKEN (GitHub PAT with Contents: Read and write on $RELEASE_REPO)."
+            exit 1
+          fi
+          if gh release view "v$VERSION" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" \
+              "version/$VERSION/postdove-macos-arm64-$VERSION.dmg" \
+              "version/$VERSION/postdove-macos-x64-$VERSION.dmg" \
+              "version/$VERSION/postdove-linux-x64-$VERSION.deb" \
+              "version/$VERSION/postdove-windows-x64-$VERSION.exe" \
+              version/$VERSION/update-* \
+              latest.json \
+              "postdove-$VERSION.zip" \
+              --repo "$RELEASE_REPO" \
+              --clobber
+          else
+            gh release create "v$VERSION" \
+              "version/$VERSION/postdove-macos-arm64-$VERSION.dmg" \
+              "version/$VERSION/postdove-macos-x64-$VERSION.dmg" \
+              "version/$VERSION/postdove-linux-x64-$VERSION.deb" \
+              "version/$VERSION/postdove-windows-x64-$VERSION.exe" \
+              version/$VERSION/update-* \
+              latest.json \
+              "postdove-$VERSION.zip" \
+              --repo "$RELEASE_REPO" \
+              --title "Postdove v$VERSION" \
+              --notes "Postdove v$VERSION release for Windows, macOS, and Linux."
+          fi
