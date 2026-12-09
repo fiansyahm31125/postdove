@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.10',
+    title: 'Larger Online Sharing Modal & Nested Folder Tree',
+    date: '2026-12-09',
+    summary: 'Wider Online Sharing dialog with a taller, true hierarchical folder tree for selecting collections and subfolders.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Expanded the Online Sharing modal (max-w-2xl) and collection picker height so actions and pairings fit comfortably.',
+      },
+      {
+        category: 'improved',
+        text: 'Replaced the flat collection checklist with a nested, collapsible folder tree featuring indentation, vertical guide lines, folder icons, request counts, and Expand/Collapse all controls.',
+      },
+    ],
+  },
+  {
     version: '0.2.9',
     title: 'Dedicated Releases Repository & Updater Migration',
     date: '2026-12-09',

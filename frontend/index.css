@@ -359,6 +359,15 @@
     border: 2px solid transparent;
     background-clip: content-box;
   }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
 }
 
 .tabular-nums {
@@ -601,4 +610,9 @@ dialog::backdrop {
 .ide-checkbox:focus-visible {
   outline: 1px solid var(--ui-accent);
   outline-offset: 1px;
+}
+
+.ide-checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }

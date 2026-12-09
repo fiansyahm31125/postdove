@@ -1,6 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { useEffect, useRef, useState } from 'react';
-import { Cloud, Check, CheckCircle2, Copy, RefreshCw, AlertTriangle, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Cloud, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Folder, FolderOpen, RefreshCw, AlertTriangle, X } from 'lucide-react';
 import type { ApiRequest, CollectionFolder } from '../types/api';
 import type { SharedSnapshot } from './LanPanel';
 import { parseOnlineConflict, type OnlineConflictPayload } from '../utils/onlineConflict';
@@ -90,7 +90,141 @@ export function OnlinePanel({
     recipientEmail: string;
     conflict: OnlineConflictPayload;
   } | null>(null);
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const enabledFolderIds = folders.filter(folder => folder.lanShared).map(folder => folder.id);
+
+  const { folderById, childrenByParent, rootFolders, parentFolderIds, requestCountByFolder } = useMemo(() => {
+    const byId = new Map(folders.map(folder => [folder.id, folder]));
+    const children = new Map<string, CollectionFolder[]>();
+    const roots: CollectionFolder[] = [];
+
+    for (const folder of folders) {
+      const parentId = folder.desktopParent;
+      if (parentId && parentId !== folder.id && byId.has(parentId)) {
+        const list = children.get(parentId);
+        if (list) list.push(folder);
+        else children.set(parentId, [folder]);
+      } else {
+        roots.push(folder);
+      }
+    }
+
+    const reqCounts = new Map<string, number>();
+    for (const req of requests) {
+      reqCounts.set(req.folderId, (reqCounts.get(req.folderId) ?? 0) + 1);
+    }
+
+    return {
+      folderById: byId,
+      childrenByParent: children,
+      rootFolders: roots,
+      parentFolderIds: Array.from(children.keys()),
+      requestCountByFolder: reqCounts,
+    };
+  }, [folders, requests]);
+
+  function toggleCollapse(folderId: string) {
+    setCollapsedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
+  }
+
+  function countSelectedDescendants(folderId: string, seen = new Set<string>()): number {
+    if (seen.has(folderId)) return 0;
+    const nextSeen = new Set(seen);
+    nextSeen.add(folderId);
+    let count = 0;
+    for (const child of childrenByParent.get(folderId) ?? []) {
+      if (Boolean(child.lanShared) || Boolean(lockedFolderIds?.has(child.id))) {
+        count += 1;
+      }
+      count += countSelectedDescendants(child.id, nextSeen);
+    }
+    return count;
+  }
+
+  function renderFolderNode(folder: CollectionFolder, depth: number, visited: Set<string>) {
+    if (visited.has(folder.id)) return null;
+    const nextVisited = new Set(visited);
+    nextVisited.add(folder.id);
+
+    const children = childrenByParent.get(folder.id) ?? [];
+    const hasChildren = children.length > 0;
+    const isCollapsed = collapsedIds.has(folder.id);
+    const locked = Boolean(lockedFolderIds?.has(folder.id));
+    const checked = Boolean(folder.lanShared) || locked;
+    const reqCount = requestCountByFolder.get(folder.id) ?? 0;
+    const selectedInside = hasChildren && isCollapsed ? countSelectedDescendants(folder.id) : 0;
+
+    return (
+      <li key={folder.id} role="treeitem" aria-expanded={hasChildren ? !isCollapsed : undefined}>
+        <div
+          className={`flex items-center gap-1.5 rounded px-2 py-1.5 text-[12.5px] transition-colors ${
+            locked ? 'bg-ui-green/8' : checked ? 'bg-ui-accent/10' : 'hover:bg-ui-hover/70'
+          }`}
+        >
+          {hasChildren ? (
+            <button
+              type="button"
+              onClick={() => toggleCollapse(folder.id)}
+              aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${folder.name}`}
+              aria-expanded={!isCollapsed}
+              className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-ui-muted hover:bg-ui-hover hover:text-ui-ink"
+            >
+              {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+            </button>
+          ) : (
+            <span className="w-5 shrink-0" aria-hidden="true" />
+          )}
+
+          <label className={`flex min-w-0 flex-1 items-center gap-2 ${locked ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'}`}>
+            <input
+              type="checkbox"
+              checked={checked}
+              disabled={locked || !!busy}
+              onChange={() => onToggleFolderSharing!(folder)}
+              className="ide-checkbox"
+            />
+            {hasChildren && !isCollapsed ? (
+              <FolderOpen size={14} className={depth === 0 ? 'shrink-0 text-ui-accent' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
+            ) : (
+              <Folder size={14} className={depth === 0 ? 'shrink-0 text-ui-accent' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
+            )}
+            <span className={`truncate ${depth === 0 ? 'font-medium text-ui-ink' : 'text-ui-ink/90'}`} title={folder.name}>
+              {folder.name}
+            </span>
+          </label>
+
+          <span className="flex shrink-0 items-center gap-2">
+            {selectedInside > 0 && (
+              <span className="rounded bg-ui-accent/15 px-1.5 py-0.5 font-mono text-[10px] text-ui-accent">
+                {selectedInside} selected
+              </span>
+            )}
+            {reqCount > 0 && (
+              <span className="font-mono text-[10.5px] text-ui-muted tabular-nums">
+                {reqCount} req
+              </span>
+            )}
+            {locked && (
+              <span className="rounded border border-ui-green/35 bg-ui-green/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-ui-green">
+                Paired
+              </span>
+            )}
+          </span>
+        </div>
+
+        {hasChildren && !isCollapsed && (
+          <ul role="group" className="ml-[17px] mt-0.5 space-y-0.5 border-l border-ui-border/80 pl-3">
+            {children.map(child => renderFolderNode(child, depth + 1, nextVisited))}
+          </ul>
+        )}
+      </li>
+    );
+  }
 
   async function syncWithDrive() {
     setSyncState('syncing');
@@ -231,9 +365,12 @@ export function OnlinePanel({
 
   const pending = invitations.filter(invitation => !invitation.accepted).length;
 
+  const allParentsCollapsed = parentFolderIds.length > 0 && parentFolderIds.every(id => collapsedIds.has(id));
+  void folderById;
+
   return (
     <dialog ref={dialog} aria-labelledby="online-title" onClose={onClose}
-      className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-md overflow-auto rounded-lg border border-ui-border bg-ui-surface p-4 text-ui-ink ide-shadow backdrop:bg-black/65">
+      className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-auto rounded-lg border border-ui-border bg-ui-surface p-5 text-[13px] text-ui-ink ide-shadow backdrop:bg-black/65">
       <header className="flex items-center justify-between gap-2">
         <h2 id="online-title" className="flex items-center gap-2 text-base font-semibold">
           <Cloud size={17} aria-hidden="true" /> Online Sharing
@@ -392,52 +529,40 @@ export function OnlinePanel({
           share(recipient);
         }}>
           <div className="space-y-2">
-            <p className="text-ui-secondary">
-              {enabledFolderIds.length
-                ? `${enabledFolderIds.length} enabled ${enabledFolderIds.length === 1 ? 'collection or folder' : 'collections or folders'} will be shared.`
-                : 'Select at least one collection or folder to share:'}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-ui-secondary">
+                {enabledFolderIds.length
+                  ? `${enabledFolderIds.length} enabled ${enabledFolderIds.length === 1 ? 'collection or folder' : 'collections or folders'} will be shared.`
+                  : 'Select at least one collection or folder to share:'}
+              </p>
+              {parentFolderIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCollapsedIds(allParentsCollapsed ? new Set() : new Set(parentFolderIds))}
+                  className="cursor-pointer text-[11.5px] text-ui-secondary hover:text-ui-ink"
+                >
+                  {allParentsCollapsed ? 'Expand all' : 'Collapse all'}
+                </button>
+              )}
+            </div>
             {onToggleFolderSharing && folders.length > 0 && (
-              <div className="max-h-36 space-y-1 overflow-y-auto rounded border border-ui-border bg-ui-canvas/60 p-2">
-                {folders.map(folder => {
-                  const locked = Boolean(lockedFolderIds?.has(folder.id));
-                  const checked = Boolean(folder.lanShared) || locked;
-                  return (
-                    <label
-                      key={folder.id}
-                      className={`flex items-center justify-between gap-2 rounded px-1.5 py-1 text-[12px] ${
-                        locked ? 'opacity-75 cursor-not-allowed' : 'cursor-pointer hover:bg-ui-hover'
-                      }`}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={locked || !!busy}
-                          onChange={() => onToggleFolderSharing(folder)}
-                          className="accent-ui-accent"
-                        />
-                        <span className="truncate text-ui-ink">
-                          {folder.desktopParent ? `↳ ${folder.name}` : folder.name}
-                        </span>
-                      </span>
-                      {locked && (
-                        <span className="shrink-0 font-mono text-[10px] text-ui-green">Paired</span>
-                      )}
-                    </label>
-                  );
-                })}
+              <div className="max-h-[42vh] min-h-[180px] overflow-y-auto rounded-md border border-ui-border bg-ui-canvas/70 p-2">
+                <ul role="tree" aria-label="Collections and folders" className="space-y-0.5">
+                  {rootFolders.map(folder => renderFolderNode(folder, 0, new Set()))}
+                </ul>
               </div>
             )}
           </div>
-          <label className="grid gap-1">Recipient’s Google email
-            <input type="email" required className={inputStyle} value={recipient} disabled={!!busy}
-              onChange={event => setRecipient(event.target.value)} />
-          </label>
-          <button className={primaryStyle + ' justify-self-start'}
-            disabled={!!busy || !!pairingError || !connected || !enabledFolderIds.length || !recipient.trim()}>
-            Send invitation
-          </button>
+          <div className="grid gap-2.5 sm:grid-cols-[1fr_auto] sm:items-end">
+            <label className="grid gap-1">Recipient’s Google email
+              <input type="email" required className={inputStyle} value={recipient} disabled={!!busy}
+                onChange={event => setRecipient(event.target.value)} />
+            </label>
+            <button className={primaryStyle}
+              disabled={!!busy || !!pairingError || !connected || !enabledFolderIds.length || !recipient.trim()}>
+              Send invitation
+            </button>
+          </div>
         </form>
         {pairingError && <p className="text-ui-error-text" role="alert">{pairingError}</p>}
         {pairings.length > 0 && <div className="space-y-2 border-t border-ui-border pt-3">
