@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.9',
+    title: 'Dedicated Releases Repository & Updater Migration',
+    date: '2026-12-09',
+    summary: 'Desktop releases, release notes, and auto-updater endpoints now publish to the dedicated postdove-releases repository.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Desktop installers, updater packages, and latest.json now publish to the dedicated fiansyahm31125/postdove-releases repository.',
+      },
+      {
+        category: 'improved',
+        text: 'Desktop auto-updater and in-app Release Notes (Desktop & Web) now fetch releases from fiansyahm31125/postdove-releases.',
+      },
+    ],
+  },
+  {
     version: '0.2.8',
     title: 'Body // Line Comments & Compact Header',
     date: '2026-12-07',
