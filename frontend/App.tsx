@@ -584,6 +584,7 @@ export default function App({
       }),
       listen<{
         action: string;
+        folder?: CollectionFolder;
         request?: ApiRequest;
         environmentId?: string;
         key?: string;
@@ -592,7 +593,20 @@ export default function App({
       }>('mcp://workspace-mutated', (ev) => {
         if (!active) return;
         const payload = ev.payload;
-        if (payload.action === 'create_request' && payload.request) {
+        if (payload.action === 'create_collection' && payload.folder) {
+          const created = payload.folder;
+          markChange(created.desktopParent ? 'Create folder via MCP' : 'Create collection via MCP');
+          setFolders((prev) =>
+            prev.some((f) => f.id === created.id)
+              ? prev
+              : [
+                  ...prev,
+                  created.desktopParent
+                    ? created
+                    : { ...created, collectionProfiles: created.collectionProfiles ?? localProfiles() },
+                ]
+          );
+        } else if (payload.action === 'create_request' && payload.request) {
           const created = payload.request;
           markChange('Create request via MCP');
           setRequests((prev) => (prev.some((r) => r.id === created.id) ? prev : [...prev, created]));

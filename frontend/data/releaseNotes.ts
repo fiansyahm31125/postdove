@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.12',
+    title: 'MCP create_collection Tool',
+    date: '2026-12-11',
+    summary: 'Added the create_collection MCP tool so AI agents can create top-level collections and nested subfolders directly in PostDove Desktop.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added the create_collection MCP write tool (with optional description and parentId for creating subfolders) plus live frontend workspace sync.',
+      },
+      {
+        category: 'improved',
+        text: 'Exposed create_collection in the MCP Tools configuration list with write-permission gating and validation.',
+      },
+    ],
+  },
+  {
     version: '0.2.11',
     title: 'Cascading Parent/Child Folder Sharing Selection',
     date: '2026-12-09',

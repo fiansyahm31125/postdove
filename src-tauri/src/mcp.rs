@@ -3,7 +3,7 @@ use postdove::studio::{MultipartField, Sandbox, StudioRequest, StudioResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
@@ -25,6 +25,7 @@ use tokio::{
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const DEFAULT_PORT: u16 = 46330;
 const WRITE_TOOLS: &[&str] = &[
+    "create_collection",
     "create_request",
     "update_request",
     "set_environment_variable",
@@ -1653,6 +1654,7 @@ impl Mcp {
             }
             "send_saved_request" => self.tool_send_saved_request(args).await,
             "send_http_request" => self.tool_send_http_request(args).await,
+            "create_collection" => self.tool_create_collection(args),
             "create_request" => self.tool_create_request(args),
             "update_request" => self.tool_update_request(args),
             "set_environment_variable" => self.tool_set_environment_variable(args),
@@ -1982,6 +1984,104 @@ impl Mcp {
             }
         });
         self.emit_event("mcp://history-recorded", payload);
+    }
+
+    fn tool_create_collection(&self, args: Value) -> Value {
+        const MAX_FOLDER_DEPTH: usize = 32;
+
+        let Some(name) = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            return tool_error("Missing required argument: name".into());
+        };
+        let description = args
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let parent_id = args
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+
+        if let Some(pid) = parent_id {
+            if name.contains('/') {
+                return tool_error("Folder names cannot contain '/'.".into());
+            }
+            if !guard.folders.iter().any(|f| f["id"].as_str() == Some(pid)) {
+                return tool_error(format!("Parent folder '{pid}' not found."));
+            }
+            if guard.folders.iter().any(|f| {
+                f["desktopParent"].as_str() == Some(pid) && f["name"].as_str() == Some(name)
+            }) {
+                return tool_error("This folder already has a subfolder with that name.".into());
+            }
+            let mut seen = HashSet::new();
+            seen.insert(pid.to_owned());
+            let mut ancestor_count = 0usize;
+            let mut cur = guard
+                .folders
+                .iter()
+                .find(|f| f["id"].as_str() == Some(pid))
+                .and_then(|f| f["desktopParent"].as_str().map(ToOwned::to_owned));
+            while let Some(next_id) = cur {
+                if !seen.insert(next_id.clone()) {
+                    break;
+                }
+                let Some(parent_folder) =
+                    guard.folders.iter().find(|f| f["id"].as_str() == Some(next_id.as_str()))
+                else {
+                    break;
+                };
+                ancestor_count += 1;
+                if ancestor_count >= MAX_FOLDER_DEPTH {
+                    return tool_error("The maximum folder depth is 32.".into());
+                }
+                cur = parent_folder["desktopParent"]
+                    .as_str()
+                    .map(ToOwned::to_owned);
+            }
+        }
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let new_id = generate_id(if parent_id.is_some() { "folder" } else { "col" }, seq);
+        let folder_obj = if let Some(pid) = parent_id {
+            json!({
+                "id": new_id,
+                "name": name,
+                "description": description,
+                "desktopParent": pid
+            })
+        } else {
+            json!({
+                "id": new_id,
+                "name": name,
+                "description": description,
+                "collectionProfiles": {
+                    "active": "Local",
+                    "Local": [],
+                    "Production": []
+                }
+            })
+        };
+
+        guard.folders.push(folder_obj.clone());
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "create_collection", "folder": folder_obj }),
+        );
+        tool_ok(json!({ "created": true, "collection": folder_obj }))
     }
 
     fn tool_create_request(&self, args: Value) -> Value {
@@ -2408,6 +2508,21 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
 
     tools.extend([
             json!({
+                "name": "create_collection",
+                "description": "Create a new top-level collection or subfolder inside an existing collection in PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": { "type": "string", "description": "Collection or folder name." },
+                        "description": { "type": "string", "description": "Optional description." },
+                        "parentId": { "type": "string", "description": "Optional parent collection/folder ID to create a subfolder." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
                 "name": "create_request",
                 "description": "Create a new saved request in a PostDove collection/folder.",
                 "inputSchema": {
@@ -2825,6 +2940,27 @@ mod tests {
         );
         target_thread.join().unwrap();
 
+        // create_collection rejected when allow_write = false, then succeeds after allow_write = true.
+        let deny_collection = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 112,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_collection",
+                    "arguments": {"name": "Blocked Collection"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(deny_collection["result"]["isError"], true);
+
         // create_request rejected when allow_write = false, then succeeds when enabled.
         let deny_write = client
             .post(&endpoint)
@@ -2879,6 +3015,106 @@ mod tests {
         assert_eq!(ok_write["result"]["isError"], false);
         assert_eq!(mcp.workspace.read().unwrap().requests.len(), 2);
 
+        // create_collection creates root collection and nested subfolder, then validates errors.
+        let created_col = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 131,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_collection",
+                    "arguments": {"name": "Orders API", "description": "Orders endpoints"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(created_col["result"]["isError"], false, "created_col={created_col}");
+        let col_id = created_col["result"]["structuredContent"]["collection"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(col_id.starts_with("col_"));
+        assert_eq!(
+            created_col["result"]["structuredContent"]["collection"]["collectionProfiles"]["active"],
+            "Local"
+        );
+
+        let created_sub = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 132,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_collection",
+                    "arguments": {"name": "v1", "parentId": col_id}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(created_sub["result"]["isError"], false, "created_sub={created_sub}");
+        let sub_id = created_sub["result"]["structuredContent"]["collection"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(sub_id.starts_with("folder_"));
+        assert_eq!(
+            created_sub["result"]["structuredContent"]["collection"]["desktopParent"],
+            col_id
+        );
+        assert_eq!(mcp.workspace.read().unwrap().folders.len(), 3);
+
+        let dup_sub = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 133,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_collection",
+                    "arguments": {"name": "v1", "parentId": col_id}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(dup_sub["result"]["isError"], true);
+
+        let bad_parent = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 134,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_collection",
+                    "arguments": {"name": "Orphan", "parentId": "missing_parent"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(bad_parent["result"]["isError"], true);
+
         // Per-tool toggle: disable send_http_request individually while keeping others active.
         let toggled = mcp
             .update_config(McpConfigPatch {
@@ -2896,7 +3132,7 @@ mod tests {
         assert!(toggled.allow_write);
 
         let after_toggle_test = mcp.self_test().await.unwrap();
-        assert_eq!(after_toggle_test.tool_count, 8);
+        assert_eq!(after_toggle_test.tool_count, 9);
 
         let disabled_call = client
             .post(&endpoint)
