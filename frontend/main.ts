@@ -1,6 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { connectWebWorkspace, saveWebWorkspace } from './webDrive';
-import type { ApiEnvironment, ApiRequest, CollectionFolder, CollectionVariableProfiles, EnvironmentVariable, HistoryEntry, KeyValueItem, MultipartFormItem, StoredCookie } from './types/api';
+import type { ApiEnvironment, ApiRequest, ApiResponse, CollectionFolder, CollectionVariableProfiles, EnvironmentVariable, HistoryEntry, KeyValueItem, MultipartFormItem, StoredCookie } from './types/api';
 import { INITIAL_ENVIRONMENTS, INITIAL_FOLDERS, INITIAL_REQUESTS } from './data/seedData';
 import { parseParamsFromUrl, uid } from './utils/httpUtils';
 import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT } from './utils/requestScript';
@@ -18,6 +18,7 @@ export interface StudioWorkspace {
   environments: ApiEnvironment[];
   activeEnvId: string;
   history: HistoryEntry[];
+  responsesById?: Record<string, ApiResponse>;
   cookies?: StoredCookie[];
   autoCookies?: boolean;
   theme?: string;

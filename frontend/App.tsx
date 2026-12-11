@@ -85,6 +85,7 @@ import { CookieManagerModal } from './components/CookieManagerModal';
 import { DevToolsDrawer, type DevToolsTab } from './components/DevToolsDrawer';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
 import { buildCookieHeader, mergeCapturedCookies } from './utils/cookieJar';
+import { hydrateResponsesById, serializeResponsesForWorkspace } from './utils/responsePersistence';
 import { parseOnlineConflict } from './utils/onlineConflict';
 import {
   addWebSavedInvitation,
@@ -263,7 +264,9 @@ export default function App({
     initial.requests[0]?.id || null
   );
   const [drafts, setDrafts] = useState<Record<string, ApiRequest>>({});
-  const [responsesById, setResponsesById] = useState<Record<string, ApiResponse>>({});
+  const [responsesById, setResponsesById] = useState<Record<string, ApiResponse>>(() =>
+    hydrateResponsesById(initial.responsesById, initial.history, initial.requests)
+  );
   const [loadingRequestId, setLoadingRequestId] = useState<string | null>(null);
 
   // Layout & responsive state
@@ -572,6 +575,9 @@ export default function App({
       listen<HistoryEntry>('mcp://history-recorded', (ev) => {
         if (!active) return;
         const incoming = ev.payload;
+        if (incoming.requestId && incoming.response) {
+          setResponsesById((prev) => ({ ...prev, [incoming.requestId]: incoming.response }));
+        }
         setHistory((prev) => [
           {
             ...incoming,
@@ -790,6 +796,8 @@ export default function App({
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const saveQueue = useRef(Promise.resolve());
+  const saveTimerRef = useRef<number | undefined>(undefined);
+  const hasPendingSaveRef = useRef(false);
   const lastSnapshot = useRef<StudioWorkspace>(initial);
   const pendingChanges = useRef<string[]>([]);
   const [results, setResults] = useState<(OperationResult & { id: string })[]>([]);
@@ -821,20 +829,53 @@ export default function App({
     });
   }, [pushNotification, reportResult]);
 
+  const flushWorkspaceSave = useCallback(async () => {
+    if (saveTimerRef.current !== undefined) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = undefined;
+    }
+    if (hasPendingSaveRef.current) {
+      hasPendingSaveRef.current = false;
+      const changes = pendingChanges.current.splice(0);
+      enqueueSave(lastSnapshot.current, changes);
+    }
+    await saveQueue.current;
+  }, [enqueueSave]);
+
   const workspaceOpened = useRef(false);
   useEffect(() => {
-    const state: StudioWorkspace = { folders, requests, environments, activeEnvId, history: history.slice(0, 60), cookies, autoCookies, appearance, driveSession: initial.driveSession };
+    const state: StudioWorkspace = {
+      folders,
+      requests,
+      environments,
+      activeEnvId,
+      history: history.slice(0, 60),
+      responsesById: serializeResponsesForWorkspace(responsesById, requests),
+      cookies,
+      autoCookies,
+      appearance,
+      driveSession: initial.driveSession,
+    };
     lastSnapshot.current = state;
     if (!workspaceOpened.current) {
       workspaceOpened.current = true;
       if (!isTauri()) return;
     }
+    hasPendingSaveRef.current = true;
     const timer = window.setTimeout(() => {
+      saveTimerRef.current = undefined;
+      hasPendingSaveRef.current = false;
       const changes = pendingChanges.current.splice(0);
       enqueueSave(state, changes);
     }, 350);
-    return () => window.clearTimeout(timer);
-  }, [folders, requests, environments, activeEnvId, history, cookies, autoCookies, appearance, initial.driveSession, enqueueSave]);
+    saveTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (saveTimerRef.current === timer) {
+        saveTimerRef.current = undefined;
+      }
+    };
+  }, [folders, requests, environments, activeEnvId, history, responsesById, cookies, autoCookies, appearance, initial.driveSession, enqueueSave]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -2331,6 +2372,7 @@ export default function App({
                     onClick={async () => {
                       setAccountBusy(true);
                       try {
+                        await flushWorkspaceSave();
                         if (isTauri()) {
                           await invoke('google_logout');
                         }

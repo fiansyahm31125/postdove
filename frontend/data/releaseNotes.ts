@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.13',
+    title: 'Persist Last Response Across Relogin',
+    date: '2026-12-11',
+    summary: 'Last HTTP response payloads, headers, cookies, and test assertion results are now preserved across sign-out, relogin, and restart.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Persisted per-request last responses (responsesById) in the workspace with fallback hydration from History, so previously tested endpoints keep their body, headers, cookies, and Test Results after relogin.',
+      },
+      {
+        category: 'improved',
+        text: 'Flushed pending workspace saves before signing out so recent test runs are guaranteed to sync to Google Drive before logout.',
+      },
+    ],
+  },
+  {
     version: '0.2.12',
     title: 'MCP create_collection Tool',
     date: '2026-12-11',
