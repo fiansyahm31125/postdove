@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.19',
+    title: 'Before/After Scenario Screenshots & MCP Attachment',
+    date: '2026-12-14',
+    summary: 'Attach compressed Before/After screenshots to scenarios and test run results via upload, Ctrl+V paste, or the new attach_scenario_image MCP tool.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added Before/After screenshot attachments on scenarios and test run results with automatic image compression, Ctrl+V paste, and side-by-side Before vs After lightbox comparison.',
+      },
+      {
+        category: 'new',
+        text: 'Added the attach_scenario_image MCP write tool so AI agents (such as Playwright runners) can attach local or base64 screenshots directly to scenarios.',
+      },
+    ],
+  },
+  {
     version: '0.2.18',
     title: 'TestRail-Style Scenarios, Test Cases & Test Runs',
     date: '2026-12-14',

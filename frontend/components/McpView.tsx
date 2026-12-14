@@ -74,6 +74,7 @@ const MCP_TOOLS: Array<{ name: string; desc: string; write: boolean }> = [
   { name: 'update_request', desc: 'Ubah URL/headers/body request tersimpan', write: true },
   { name: 'set_environment_variable', desc: 'Simpan variable/token ke environment', write: true },
   { name: 'create_scenario', desc: 'Tambah skenario test (role, email, password, expectedStatus)', write: true },
+  { name: 'attach_scenario_image', desc: 'Lampirkan gambar/screenshot (Playwright) ke skenario test', write: true },
 ];
 
 const DEFAULT_DISABLED_TOOLS = MCP_TOOLS.filter((t) => t.write).map((t) => t.name);

@@ -174,6 +174,14 @@ export interface RunnerExecutionItem {
 
 export type TestStatus = 'passed' | 'failed' | 'blocked' | 'retest' | 'untested';
 
+export interface TestEvidenceImage {
+  id: string;
+  name: string;
+  dataUrl: string;
+  addedAt: string;
+  stage?: 'before' | 'after' | 'result';
+}
+
 export interface TestScenario {
   id: string;
   folderId: string;
@@ -183,6 +191,7 @@ export interface TestScenario {
   variables: Record<string, string>;
   expectedStatus?: number;
   tags?: string[];
+  evidenceImages?: TestEvidenceImage[];
 }
 
 export interface TestCase {
@@ -215,6 +224,7 @@ export interface TestRunResultItem {
   assertionResults: AssertionResult[];
   error?: string;
   comment?: string;
+  evidenceImages?: TestEvidenceImage[];
 }
 
 export interface TestRun {

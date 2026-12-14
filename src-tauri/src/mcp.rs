@@ -31,6 +31,7 @@ const WRITE_TOOLS: &[&str] = &[
     "update_request",
     "set_environment_variable",
     "create_scenario",
+    "attach_scenario_image",
 ];
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -1684,6 +1685,7 @@ impl Mcp {
             "update_request" => self.tool_update_request(args),
             "set_environment_variable" => self.tool_set_environment_variable(args),
             "create_scenario" => self.tool_create_scenario(args),
+            "attach_scenario_image" => self.tool_attach_scenario_image(args),
             _ => tool_error(format!("Unknown tool: {name}")),
         }
     }
@@ -2240,6 +2242,180 @@ impl Mcp {
         tool_ok(json!({ "created": true, "scenario": scn_obj }))
     }
 
+    fn tool_attach_scenario_image(&self, args: Value) -> Value {
+        const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_IMAGES_PER_SCENARIO: usize = 5;
+
+        let Some(scenario_id) = args
+            .get("scenarioId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: scenarioId".into());
+        };
+
+        let image_path = args
+            .get("imagePath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let image_base64 = args
+            .get("imageBase64")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+
+        let (data_url, default_name) = if let Some(path_str) = image_path {
+            let path = Path::new(path_str);
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                _ => {
+                    return tool_error(
+                        "Unsupported image extension. Use .png, .jpg, .jpeg, .webp, or .gif."
+                            .into(),
+                    );
+                }
+            };
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => return tool_error(format!("Could not read imagePath '{path_str}': {e}")),
+            };
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return tool_error("Image file exceeds 2 MiB limit.".into());
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("screenshot.png")
+                .to_owned();
+            (
+                format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
+                file_name,
+            )
+        } else if let Some(raw_b64) = image_base64 {
+            if raw_b64.starts_with("data:image/") {
+                if raw_b64.len() > (MAX_IMAGE_BYTES * 4) / 3 + 128 {
+                    return tool_error("Image data URL exceeds 2 MiB limit.".into());
+                }
+                (raw_b64.to_owned(), "screenshot.png".to_owned())
+            } else {
+                let decoded = match STANDARD.decode(raw_b64) {
+                    Ok(b) => b,
+                    Err(e) => return tool_error(format!("Invalid base64 image data: {e}")),
+                };
+                if decoded.len() > MAX_IMAGE_BYTES {
+                    return tool_error("Image exceeds 2 MiB limit.".into());
+                }
+                let mime = if decoded.starts_with(b"\x89PNG") {
+                    "image/png"
+                } else if decoded.starts_with(b"\xff\xd8\xff") {
+                    "image/jpeg"
+                } else if decoded.starts_with(b"RIFF") && decoded.get(8..12) == Some(b"WEBP") {
+                    "image/webp"
+                } else if decoded.starts_with(b"GIF8") {
+                    "image/gif"
+                } else {
+                    "image/png"
+                };
+                (
+                    format!("data:{mime};base64,{}", STANDARD.encode(&decoded)),
+                    "screenshot.png".to_owned(),
+                )
+            }
+        } else {
+            return tool_error("Provide either imagePath or imageBase64.".into());
+        };
+
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&default_name)
+            .to_owned();
+        let stage = match args
+            .get("stage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("before") => "before",
+            Some("after") => "after",
+            Some("result") | None => "result",
+            Some(other) => {
+                return tool_error(format!(
+                    "Invalid stage '{other}'. Use 'before', 'after', or 'result'."
+                ));
+            }
+        };
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let img_obj = json!({
+            "id": generate_id("img", seq),
+            "name": name,
+            "dataUrl": data_url,
+            "addedAt": now_ms().to_string(),
+            "stage": stage
+        });
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(scn) = guard
+            .test_scenarios
+            .iter_mut()
+            .find(|s| s["id"].as_str() == Some(scenario_id))
+        else {
+            return tool_error(format!("Scenario '{scenario_id}' not found."));
+        };
+
+        let Some(scn_obj) = scn.as_object_mut() else {
+            return tool_error("Invalid scenario entry.".into());
+        };
+        let arr = scn_obj
+            .entry("evidenceImages")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(list) = arr.as_array_mut() else {
+            return tool_error("Invalid evidenceImages field.".into());
+        };
+        if list.len() >= MAX_IMAGES_PER_SCENARIO {
+            list.remove(0);
+        }
+        list.push(img_obj.clone());
+        let total = list.len();
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "attach_scenario_image",
+                "scenarioId": scenario_id,
+                "image": img_obj
+            }),
+        );
+        tool_ok(json!({
+            "attached": true,
+            "scenarioId": scenario_id,
+            "imageCount": total,
+            "image": {
+                "id": img_obj["id"],
+                "name": img_obj["name"],
+                "addedAt": img_obj["addedAt"]
+            }
+        }))
+    }
+
     fn tool_create_request(&self, args: Value) -> Value {
         let Some(name) = args
             .get("name")
@@ -2772,6 +2948,23 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "folderId": { "type": "string", "description": "Optional collection/folder ID." },
                         "variables": { "type": "object", "additionalProperties": { "type": "string" } },
                         "expectedStatus": { "type": "integer", "description": "Optional expected HTTP status code." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "attach_scenario_image",
+                "description": "Attach a screenshot or result image (e.g. captured by Playwright) to a TestRail scenario in PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["scenarioId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "scenarioId": { "type": "string", "description": "Target scenario ID from list_scenarios." },
+                        "imagePath": { "type": "string", "description": "Local file path to PNG/JPG/WebP/GIF screenshot (max 2 MiB)." },
+                        "imageBase64": { "type": "string", "description": "Base64-encoded image or data:image/... URL if not using imagePath." },
+                        "name": { "type": "string", "description": "Optional display filename for the attachment." },
+                        "stage": { "type": "string", "enum": ["before", "after", "result"], "default": "result", "description": "Whether this screenshot represents 'before', 'after', or 'result'." }
                     }
                 },
                 "annotations": { "readOnlyHint": false }
@@ -3481,6 +3674,44 @@ mod tests {
         assert_eq!(listed_scn["result"]["isError"], false);
         assert_eq!(listed_scn["result"]["structuredContent"]["count"], 1);
 
+        let scn_id = created_scn["result"]["structuredContent"]["scenario"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ss_path = dir.path().join("login-failed.png");
+        std::fs::write(&ss_path, b"\x89PNG\r\n\x1a\nfake_png_bytes").unwrap();
+        let attached_ss = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 141,
+                "method": "tools/call",
+                "params": {
+                    "name": "attach_scenario_image",
+                    "arguments": {
+                        "scenarioId": scn_id,
+                        "imagePath": ss_path.to_string_lossy().to_string(),
+                        "name": "login-failed.png",
+                        "stage": "after"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(attached_ss["result"]["isError"], false, "attached_ss={attached_ss}");
+        assert_eq!(attached_ss["result"]["structuredContent"]["imageCount"], 1);
+        assert!(
+            mcp.workspace.read().unwrap().test_scenarios[0]["evidenceImages"][0]["dataUrl"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+
         // Per-tool toggle: disable send_http_request individually while keeping others active.
         let toggled = mcp
             .update_config(McpConfigPatch {
@@ -3498,7 +3729,7 @@ mod tests {
         assert!(toggled.allow_write);
 
         let after_toggle_test = mcp.self_test().await.unwrap();
-        assert_eq!(after_toggle_test.tool_count, 12);
+        assert_eq!(after_toggle_test.tool_count, 13);
 
         let disabled_call = client
             .post(&endpoint)

@@ -1,6 +1,6 @@
 import { type OperationResult } from './OperationResultDialog';
 import { executeDesktop } from '../main';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState, type ClipboardEvent } from 'react';
 import {
   Ban,
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   FileSpreadsheet,
   Folder,
   History,
+  ImagePlus,
   Loader2,
   Play,
   Plus,
@@ -28,6 +29,7 @@ import type {
   AssertionResult,
   CollectionFolder,
   TestCase,
+  TestEvidenceImage,
   TestRun,
   TestRunResultItem,
   TestScenario,
@@ -49,6 +51,7 @@ import {
   mergeScenarioEnvironment,
   parseScenariosFromText,
 } from '../utils/testScenarios';
+import { compressEvidenceImage, extractClipboardImages } from '../utils/imageEvidence';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 
 type RunnerSubTab = 'execute' | 'cases' | 'runs';
@@ -122,8 +125,12 @@ export function TestRunnerView({
 
   // Test Runs tab state
   const [activeRunId, setActiveRunId] = useState<string>(testRuns[0]?.id || '');
+  const [executedRunId, setExecutedRunId] = useState<string>('');
   const [runStatusFilter, setRunStatusFilter] = useState<'all' | TestStatus>('all');
   const [runRoleFilter, setRunRoleFilter] = useState<string>('all');
+  const [previewImage, setPreviewImage] = useState<TestEvidenceImage | null>(null);
+  const [previewPair, setPreviewPair] = useState<{ before?: TestEvidenceImage; after?: TestEvidenceImage } | null>(null);
+  const previewDialog = useRef<HTMLDialogElement>(null);
 
   const folderById = useMemo(() => new Map(folders.map((folder) => [folder.id, folder])), [folders]);
   const rootFolderId = useMemo(() => {
@@ -404,9 +411,143 @@ export function TestRunnerView({
       results: collected,
     };
     onAddTestRun(savedRun);
+    setExecutedRunId(savedRun.id);
     setActiveRunId(savedRun.id);
     setRunning(false);
     setProgressText('');
+  };
+
+  const openImagePreview = (img: TestEvidenceImage, groupImages?: TestEvidenceImage[]) => {
+    const before = groupImages?.find((i) => i.stage === 'before');
+    const after = groupImages?.find((i) => i.stage === 'after');
+    setPreviewPair(before && after ? { before, after } : null);
+    setPreviewImage(img);
+    previewDialog.current?.showModal();
+  };
+
+  const closeImagePreview = () => {
+    previewDialog.current?.close();
+    setPreviewImage(null);
+    setPreviewPair(null);
+  };
+
+  const compressFilesList = async (
+    files: FileList | File[],
+    stage: TestEvidenceImage['stage'] = 'result',
+  ): Promise<TestEvidenceImage[]> => {
+    const out: TestEvidenceImage[] = [];
+    for (const file of Array.from(files).slice(0, 5)) {
+      try {
+        out.push(await compressEvidenceImage(file, file.name, stage));
+      } catch (err) {
+        reportResult({
+          action: 'Attach screenshot',
+          ok: false,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return out;
+  };
+
+  const appendImagesToExecutedResult = (resultId: string, imgs: TestEvidenceImage[]) => {
+    if (!imgs.length) return;
+    setResults((prev) => prev.map((r) => (r.id === resultId ? { ...r, evidenceImages: [...(r.evidenceImages ?? []), ...imgs].slice(0, 5) } : r)));
+    const targetRun = testRuns.find((run) => run.id === executedRunId);
+    if (targetRun) {
+      onUpdateTestRun({
+        ...targetRun,
+        results: targetRun.results.map((r) =>
+          r.id === resultId ? { ...r, evidenceImages: [...(r.evidenceImages ?? []), ...imgs].slice(0, 5) } : r
+        ),
+      });
+    }
+  };
+
+  const removeImageFromExecutedResult = (resultId: string, imgId: string) => {
+    setResults((prev) =>
+      prev.map((r) => (r.id === resultId ? { ...r, evidenceImages: (r.evidenceImages ?? []).filter((i) => i.id !== imgId) } : r))
+    );
+    const targetRun = testRuns.find((run) => run.id === executedRunId);
+    if (targetRun) {
+      onUpdateTestRun({
+        ...targetRun,
+        results: targetRun.results.map((r) =>
+          r.id === resultId ? { ...r, evidenceImages: (r.evidenceImages ?? []).filter((i) => i.id !== imgId) } : r
+        ),
+      });
+    }
+  };
+
+  const renderEvidenceStrip = (
+    images: TestEvidenceImage[] | undefined,
+    onAddFiles: (files: FileList | File[], stage: TestEvidenceImage['stage']) => void,
+    onRemove: (imgId: string) => void,
+    compact = false,
+  ) => {
+    const list = images ?? [];
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        {list.map((img) => (
+          <div key={img.id} className="relative group/img">
+            <img
+              src={img.dataUrl}
+              alt={img.name}
+              title={`${img.stage ? `[${img.stage.toUpperCase()}] ` : ''}${img.name} — klik untuk perbesar`}
+              onClick={() => openImagePreview(img, list)}
+              className={`${compact ? 'h-7 w-10' : 'h-12 w-16'} object-cover rounded border border-ui-border cursor-pointer hover:border-ui-accent transition-colors`}
+            />
+            {img.stage && img.stage !== 'result' && (
+              <span
+                className={`pointer-events-none absolute bottom-0.5 left-0.5 rounded px-1 text-[8px] font-bold uppercase leading-tight ${
+                  img.stage === 'before' ? 'bg-ui-amber text-black' : 'bg-ui-green text-black'
+                }`}
+              >
+                {img.stage}
+              </span>
+            )}
+            <button
+              type="button"
+              aria-label={`Remove ${img.name}`}
+              onClick={() => onRemove(img.id)}
+              className="hidden group-hover/img:flex absolute -top-1.5 -right-1.5 h-4 w-4 items-center justify-center rounded-full bg-ui-danger text-white text-[10px] shadow cursor-pointer"
+            >
+              <X className="w-2.5 h-2.5" />
+            </button>
+          </div>
+        ))}
+        {list.length < 5 && (
+          <>
+            {(['before', 'after'] as const).map((stage) => (
+              <label
+                key={stage}
+                title={`Upload gambar ${stage.toUpperCase()}`}
+                className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-[4px] border border-dashed text-[10.5px] cursor-pointer transition-colors ${
+                  stage === 'before'
+                    ? 'border-ui-amber/40 text-ui-amber hover:border-ui-amber'
+                    : 'border-ui-green/40 text-ui-green hover:border-ui-green'
+                } bg-ui-canvas`}
+              >
+                <ImagePlus className="w-3 h-3" />
+                <span>{stage === 'before' ? 'Before' : 'After'}</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      onAddFiles(e.target.files, stage);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            ))}
+          </>
+        )}
+      </div>
+    );
   };
 
   const downloadFile = (content: string, filename: string, mime: string) => {
@@ -853,6 +994,11 @@ export function TestRunnerView({
                         </div>
 
                         <div className="flex items-center gap-2.5 shrink-0 font-mono text-[11px] tabular-nums">
+                          {(item.evidenceImages?.length ?? 0) > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-ui-elevated text-ui-secondary text-[10px]">
+                              {item.evidenceImages!.length} img
+                            </span>
+                          )}
                           <span className={`px-1.5 py-0.5 rounded-[4px] border text-[10px] font-semibold ${badge.cls}`}>
                             {badge.label}
                           </span>
@@ -881,7 +1027,16 @@ export function TestRunnerView({
                       </div>
 
                       {expanded && (
-                        <div className="px-4 py-3 border-t border-ui-border bg-ui-canvas space-y-2">
+                        <div
+                          onPaste={(e: ClipboardEvent<HTMLDivElement>) => {
+                            const files = extractClipboardImages(e.clipboardData);
+                            if (files.length > 0) {
+                              e.preventDefault();
+                              void compressFilesList(files).then((imgs) => appendImagesToExecutedResult(item.id, imgs));
+                            }
+                          }}
+                          className="px-4 py-3 border-t border-ui-border bg-ui-canvas space-y-2.5"
+                        >
                           <div className="font-mono text-[11px] text-ui-secondary break-all">
                             {item.resolvedUrl}
                           </div>
@@ -908,6 +1063,14 @@ export function TestRunnerView({
                               ))}
                             </div>
                           )}
+                          <div className="pt-1.5 border-t border-ui-border/60 flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-ui-muted">Bukti / Screenshot hasil (bisa Ctrl+V):</span>
+                            {renderEvidenceStrip(
+                              item.evidenceImages,
+                              (files, stage) => void compressFilesList(files, stage).then((imgs) => appendImagesToExecutedResult(item.id, imgs)),
+                              (imgId) => removeImageFromExecutedResult(item.id, imgId),
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1005,6 +1168,7 @@ export function TestRunnerView({
                         <th className="py-2 px-2.5 min-w-[140px]">Password</th>
                         <th className="py-2 px-2.5 min-w-[160px]">Extra Vars (k=v, ...)</th>
                         <th className="py-2 px-2.5 w-[90px]">Exp. HTTP</th>
+                        <th className="py-2 px-2.5 min-w-[140px]">Hasil Gambar</th>
                         <th className="py-2 px-2.5 w-10"></th>
                       </tr>
                     </thead>
@@ -1096,6 +1260,31 @@ export function TestRunnerView({
                                 }}
                                 className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
                               />
+                            </td>
+                            <td
+                              className="py-1.5 px-2"
+                              onPaste={(e: ClipboardEvent<HTMLTableCellElement>) => {
+                                const files = extractClipboardImages(e.clipboardData);
+                                if (files.length > 0) {
+                                  e.preventDefault();
+                                  void compressFilesList(files).then((imgs) =>
+                                    updateScn({ evidenceImages: [...(scn.evidenceImages ?? []), ...imgs].slice(0, 5) })
+                                  );
+                                }
+                              }}
+                            >
+                              {renderEvidenceStrip(
+                                scn.evidenceImages,
+                                (files, stage) =>
+                                  void compressFilesList(files, stage).then((imgs) =>
+                                    updateScn({ evidenceImages: [...(scn.evidenceImages ?? []), ...imgs].slice(0, 5) })
+                                  ),
+                                (imgId) =>
+                                  updateScn({
+                                    evidenceImages: (scn.evidenceImages ?? []).filter((img) => img.id !== imgId),
+                                  }),
+                                true,
+                              )}
                             </td>
                             <td className="py-1.5 px-2 text-right">
                               <button
@@ -1425,21 +1614,67 @@ export function TestRunnerView({
                           </div>
                         </div>
 
-                        <input
-                          type="text"
-                          value={item.comment ?? ''}
-                          placeholder="Tambahkan catatan tester / komentar (opsional)..."
-                          onChange={(e) => {
-                            const comment = e.target.value;
-                            onUpdateTestRun({
-                              ...selectedRun,
-                              results: selectedRun.results.map((r) =>
-                                r.id === item.id ? { ...r, comment } : r
-                              ),
-                            });
+                        <div
+                          onPaste={(e: ClipboardEvent<HTMLDivElement>) => {
+                            const files = extractClipboardImages(e.clipboardData);
+                            if (files.length > 0) {
+                              e.preventDefault();
+                              void compressFilesList(files).then((imgs) => {
+                                if (!imgs.length) return;
+                                onUpdateTestRun({
+                                  ...selectedRun,
+                                  results: selectedRun.results.map((r) =>
+                                    r.id === item.id
+                                      ? { ...r, evidenceImages: [...(r.evidenceImages ?? []), ...imgs].slice(0, 5) }
+                                      : r
+                                  ),
+                                });
+                              });
+                            }
                           }}
-                          className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
-                        />
+                          className="space-y-2"
+                        >
+                          <input
+                            type="text"
+                            value={item.comment ?? ''}
+                            placeholder="Tambahkan catatan tester / komentar (atau paste Ctrl+V gambar)..."
+                            onChange={(e) => {
+                              const comment = e.target.value;
+                              onUpdateTestRun({
+                                ...selectedRun,
+                                results: selectedRun.results.map((r) =>
+                                  r.id === item.id ? { ...r, comment } : r
+                                ),
+                              });
+                            }}
+                            className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                          />
+                          {renderEvidenceStrip(
+                            item.evidenceImages,
+                            (files, stage) =>
+                              void compressFilesList(files, stage).then((imgs) => {
+                                if (!imgs.length) return;
+                                onUpdateTestRun({
+                                  ...selectedRun,
+                                  results: selectedRun.results.map((r) =>
+                                    r.id === item.id
+                                      ? { ...r, evidenceImages: [...(r.evidenceImages ?? []), ...imgs].slice(0, 5) }
+                                      : r
+                                  ),
+                                });
+                              }),
+                            (imgId) => {
+                              onUpdateTestRun({
+                                ...selectedRun,
+                                results: selectedRun.results.map((r) =>
+                                  r.id === item.id
+                                    ? { ...r, evidenceImages: (r.evidenceImages ?? []).filter((img) => img.id !== imgId) }
+                                    : r
+                                ),
+                              });
+                            },
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -1449,6 +1684,70 @@ export function TestRunnerView({
           </div>
         )}
       </main>
+
+      <dialog
+        ref={previewDialog}
+        aria-label="Preview screenshot"
+        onClose={() => setPreviewImage(null)}
+        onClick={(e) => {
+          if (e.target === previewDialog.current) closeImagePreview();
+        }}
+        className="m-auto max-h-[92dvh] max-w-[92vw] rounded-lg border border-ui-border bg-ui-surface p-3 text-ui-ink ide-shadow backdrop:bg-black/75"
+      >
+        {previewImage && (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-[12px] font-medium truncate max-w-[60vw]">
+                {previewPair ? 'Before vs After Comparison' : `${previewImage.stage ? `[${previewImage.stage.toUpperCase()}] ` : ''}${previewImage.name}`}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={previewImage.dataUrl}
+                  download={previewImage.name}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] text-ui-ink"
+                >
+                  <Download className="w-3 h-3" />
+                  Download
+                </a>
+                <button
+                  type="button"
+                  onClick={closeImagePreview}
+                  aria-label="Close preview"
+                  className="p-1 rounded hover:bg-ui-hover text-ui-secondary hover:text-ui-ink cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            {previewPair?.before && previewPair?.after ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold uppercase text-ui-amber">Before · {previewPair.before.name}</div>
+                  <img
+                    src={previewPair.before.dataUrl}
+                    alt={previewPair.before.name}
+                    className="max-h-[72dvh] w-full object-contain rounded border border-ui-amber/40 bg-black/20"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold uppercase text-ui-green">After · {previewPair.after.name}</div>
+                  <img
+                    src={previewPair.after.dataUrl}
+                    alt={previewPair.after.name}
+                    className="max-h-[72dvh] w-full object-contain rounded border border-ui-green/40 bg-black/20"
+                  />
+                </div>
+              </div>
+            ) : (
+              <img
+                src={previewImage.dataUrl}
+                alt={previewImage.name}
+                className="max-h-[78dvh] max-w-[86vw] object-contain rounded border border-ui-border bg-black/20"
+              />
+            )}
+          </div>
+        )}
+      </dialog>
     </div>
   );
 }

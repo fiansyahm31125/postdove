@@ -57,6 +57,7 @@ import type {
   SplitOrientation,
   StoredCookie,
   TestCase,
+  TestEvidenceImage,
   TestRun,
   TestScenario,
 } from './types/api';
@@ -611,6 +612,8 @@ export default function App({
         folder?: CollectionFolder;
         request?: ApiRequest;
         scenario?: TestScenario;
+        scenarioId?: string;
+        image?: TestEvidenceImage;
         environmentId?: string;
         key?: string;
         value?: string;
@@ -618,7 +621,18 @@ export default function App({
       }>('mcp://workspace-mutated', (ev) => {
         if (!active) return;
         const payload = ev.payload;
-        if (payload.action === 'create_scenario' && payload.scenario) {
+        if (payload.action === 'attach_scenario_image' && payload.scenarioId && payload.image) {
+          const { scenarioId, image } = payload;
+          markChange('Attach scenario image via MCP');
+          setTestScenarios((prev) =>
+            prev.map((s) => {
+              if (s.id !== scenarioId) return s;
+              const existing = s.evidenceImages ?? [];
+              if (existing.some((img) => img.id === image.id)) return s;
+              return { ...s, evidenceImages: [...existing, image].slice(-5) };
+            })
+          );
+        } else if (payload.action === 'create_scenario' && payload.scenario) {
           const created = payload.scenario;
           markChange('Create test scenario via MCP');
           setTestScenarios((prev) => (prev.some((s) => s.id === created.id) ? prev : [...prev, created]));
