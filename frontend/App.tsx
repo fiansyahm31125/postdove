@@ -93,7 +93,7 @@ import { DevToolsDrawer, type DevToolsTab } from './components/DevToolsDrawer';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
 import { buildCookieHeader, mergeCapturedCookies } from './utils/cookieJar';
 import { hydrateResponsesById, serializeResponsesForWorkspace } from './utils/responsePersistence';
-import { applyScenarioToRequest, mergeScenarioEnvironment } from './utils/testScenarios';
+import { applyScenarioToRequest, mergeScenarioEnvironment, upsertScenarioEvidenceImage } from './utils/testScenarios';
 import { fetchWebMirrorWorkspace, getLastPushedMirrorVersion, subscribeWebMirrorEvents } from './utils/webMirror';
 import { parseOnlineConflict } from './utils/onlineConflict';
 import {
@@ -631,7 +631,7 @@ export default function App({
               if (s.id !== scenarioId) return s;
               const existing = s.evidenceImages ?? [];
               if (existing.some((img) => img.id === image.id)) return s;
-              return { ...s, evidenceImages: [...existing, image].slice(-5) };
+              return { ...s, evidenceImages: upsertScenarioEvidenceImage(existing, image) };
             })
           );
         } else if (payload.action === 'create_scenario' && payload.scenario) {

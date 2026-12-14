@@ -14,6 +14,30 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.21',
+    title: 'Flexible TestRail Cards, Resizable Sidebar, Filters & QA Sheet Fields',
+    date: '2026-12-14',
+    summary: 'Overhauled the TestRail UI with a resizable sidebar, on-demand section picker, search & role filters, flexible Scenario cards with QA Sheet fields & CSV export, and strict 2-slot Before/After screenshots.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added a resizable TestRail sidebar, search input, section filter (With Scenarios / With Before/After / All), role filter, and an on-demand Add Section picker so TestRail only shows sections you need.',
+      },
+      {
+        category: 'new',
+        text: 'Added optional QA Sheet fields per scenario (Test ID #, Date, Platform, PIC, Result, Label, Description, Expected, Test Note, Comment), + Before/After Check preset, and QA Sheet CSV import/export.',
+      },
+      {
+        category: 'improved',
+        text: 'Replaced the cramped scenario table with spacious Scenario Cards featuring dynamic add/remove Key-Value variables and side-by-side Before/After comparison.',
+      },
+      {
+        category: 'fixed',
+        text: 'Enforced strictly 2 screenshot slots (1 Before + 1 After, replacing by stage) across the UI, MCP attach_scenario_image, and workspace sync.',
+      },
+    ],
+  },
+  {
     version: '0.2.20',
     title: 'Separate TestRail Tab from Collection Runner',
     date: '2026-12-14',

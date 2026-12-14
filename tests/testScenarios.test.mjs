@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   applyScenarioToRequest,
   computeTestRunSummary,
+  exportScenariosQaCsv,
   exportTestRunCsv,
   mergeScenarioEnvironment,
   parseScenariosFromText,
+  upsertScenarioEvidenceImage,
+  upsertScenarioEvidenceImages,
 } from '../frontend/utils/testScenarios.ts';
 
 test('mergeScenarioEnvironment overlays scenario variables and role without mutating baseEnv', () => {
@@ -114,4 +117,61 @@ test('computeTestRunSummary and exportTestRunCsv aggregate TestRail statuses acc
   });
   assert.ok(csv.includes('Auth Regression,Login,POST,Admin,admin,PASSED,200,20,2,0,'));
   assert.ok(csv.includes('Auth Regression,Delete,DELETE,Staff,staff,FAILED,200,40,0,1,Expected 403'));
+});
+
+test('upsertScenarioEvidenceImage keeps strictly 2 slots [before, after] and replaces matching stage', () => {
+  const b1 = { id: 'i1', name: 'before-1.png', dataUrl: 'data:image/png;base64,a', addedAt: '1', stage: 'before' };
+  const a1 = { id: 'i2', name: 'after-1.png', dataUrl: 'data:image/png;base64,b', addedAt: '2', stage: 'after' };
+  const b2 = { id: 'i3', name: 'before-2.png', dataUrl: 'data:image/png;base64,c', addedAt: '3', stage: 'before' };
+  const legacyResult = { id: 'i4', name: 'legacy.png', dataUrl: 'data:image/png;base64,d', addedAt: '4', stage: 'result' };
+
+  let list = upsertScenarioEvidenceImage([], a1);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].stage, 'after');
+
+  list = upsertScenarioEvidenceImage(list, b1);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].id, 'i1');
+  assert.equal(list[1].id, 'i2');
+
+  list = upsertScenarioEvidenceImage(list, b2);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].id, 'i3');
+  assert.equal(list[0].stage, 'before');
+  assert.equal(list[1].id, 'i2');
+
+  // Legacy 3-image array normalizes down to strictly 2 [before, after]
+  const normalized = upsertScenarioEvidenceImages([], [b1, a1, b2, legacyResult]);
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0].id, 'i3');
+  assert.equal(normalized[0].stage, 'before');
+  assert.equal(normalized[1].id, 'i4');
+  assert.equal(normalized[1].stage, 'after');
+});
+
+test('parseScenariosFromText and exportScenariosQaCsv round-trip QA Sheet columns', () => {
+  const qaCsv = [
+    'Test ID #,Test Date/Time,Platform,Scenario,Description,Expected,Result,Label,Test Note,PIC,Attachment,Comment',
+    'L-P02,22-05-2026,InAct Web,Add Lembur valid,1. Masuk 2. Pulang,Data tersimpan lengkap,Pass,Positif,Check all,Fian,,OK',
+  ].join('\n');
+
+  let seq = 0;
+  const parsed = parseScenariosFromText(qaCsv, 'col_1', () => `scn_${++seq}`);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].testId, 'L-P02');
+  assert.equal(parsed[0].testedAt, '22-05-2026');
+  assert.equal(parsed[0].platform, 'InAct Web');
+  assert.equal(parsed[0].name, 'Add Lembur valid');
+  assert.equal(parsed[0].description, '1. Masuk 2. Pulang');
+  assert.equal(parsed[0].expected, 'Data tersimpan lengkap');
+  assert.equal(parsed[0].result, 'passed');
+  assert.equal(parsed[0].label, 'Positif');
+  assert.equal(parsed[0].testNote, 'Check all');
+  assert.equal(parsed[0].pic, 'Fian');
+  assert.equal(parsed[0].comment, 'OK');
+  assert.deepEqual(parsed[0].variables, {});
+
+  const exported = exportScenariosQaCsv(parsed);
+  assert.ok(exported.startsWith('Test ID #,Test Date/Time,Platform,Scenario,Description,Expected,Result,Label,Test Note,PIC,Attachment,Comment'));
+  assert.ok(exported.includes('L-P02,22-05-2026,InAct Web,Add Lembur valid,1. Masuk 2. Pulang,Data tersimpan lengkap,Pass,Positif,Check all,Fian,,OK'));
 });

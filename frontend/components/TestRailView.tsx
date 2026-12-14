@@ -1,22 +1,25 @@
 import { type OperationResult } from './OperationResultDialog';
 import { executeDesktop } from '../main';
-import { useMemo, useRef, useState, type ClipboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   Ban,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardList,
+  Columns2,
   Download,
   ExternalLink,
   FileSpreadsheet,
   Folder,
+  FolderPlus,
   History,
   ImagePlus,
   Loader2,
   Play,
   Plus,
   RotateCcw,
+  Search,
   Sparkles,
   Trash2,
   Upload,
@@ -47,9 +50,13 @@ import { folderAncestors } from '../utils/folderTree';
 import {
   applyScenarioToRequest,
   computeTestRunSummary,
+  exportScenariosQaCsv,
   exportTestRunCsv,
   mergeScenarioEnvironment,
+  normalizeEvidenceStage,
   parseScenariosFromText,
+  upsertScenarioEvidenceImage,
+  upsertScenarioEvidenceImages,
 } from '../utils/testScenarios';
 import { compressEvidenceImage, extractClipboardImages } from '../utils/imageEvidence';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
@@ -102,8 +109,30 @@ export function TestRailView({
   reportResult,
   onOpenRequest,
 }: TestRailViewProps) {
-  const [subTab, setSubTab] = useState<RunnerSubTab>('execute');
-  const [selectedFolderId, setSelectedFolderId] = useState<string>(folders[0]?.id || '');
+  const [subTab, setSubTab] = useState<RunnerSubTab>('cases');
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('postdove.testrail.sidebarWidth'));
+      if (Number.isFinite(saved) && saved >= 220 && saved <= 520) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 290;
+  });
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [sectionSearch, setSectionSearch] = useState('');
+  const [sectionFilter, setSectionFilter] = useState<'with-scenarios' | 'with-images' | 'all'>('with-scenarios');
+  const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [pinnedFolderIds, setPinnedFolderIds] = useState<Set<string>>(() => new Set());
+  const [addSectionOpen, setAddSectionOpen] = useState(false);
+  const [addSectionQuery, setAddSectionQuery] = useState('');
+
+  const [selectedFolderId, setSelectedFolderId] = useState<string>(() => {
+    const folderIdsWithScn = new Set(scenarios.map((s) => s.folderId));
+    const folderIdsWithCase = new Set(testCases.map((tc) => tc.sectionId));
+    const firstActive = folders.find((f) => folderIdsWithScn.has(f.id) || folderIdsWithCase.has(f.id));
+    return firstActive?.id || folders[0]?.id || '';
+  });
   const [runName, setRunName] = useState('');
   const [delayMs, setDelayMs] = useState<number>(100);
   const [blockOnFail, setBlockOnFail] = useState<boolean>(false);
@@ -138,6 +167,32 @@ export function TestRailView({
     return folderAncestors(selectedFolderId, folderById)[0]?.id ?? selectedFolderId;
   }, [selectedFolderId, folderById]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('postdove.testrail.sidebarWidth', String(sidebarWidth));
+    } catch {
+      // ignore
+    }
+  }, [sidebarWidth]);
+
+  const startSidebarResize = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = sidebarWidth;
+    setIsResizingSidebar(true);
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.min(520, Math.max(220, startWidth + (ev.clientX - startX)));
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      setIsResizingSidebar(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
   const requestsByFolder = useMemo(() => {
     const grouped = new Map<string, ApiRequest[]>();
     for (const request of requests) {
@@ -151,12 +206,101 @@ export function TestRailView({
     return grouped;
   }, [folderById, requests]);
 
+  const allRoles = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of scenarios) {
+      const r = s.role?.trim();
+      if (r) set.add(r);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [scenarios]);
+
+  const scenariosForFolder = (folderId: string) => {
+    const rootId = folderAncestors(folderId, folderById)[0]?.id ?? folderId;
+    return scenarios.filter((s) => s.folderId === folderId || s.folderId === rootId || s.folderId === 'global');
+  };
+
+  const directScenariosForFolder = (folderId: string) =>
+    scenarios.filter((s) => s.folderId === folderId);
+
+  const directCasesForFolder = (folderId: string) =>
+    testCases.filter((tc) => tc.sectionId === folderId);
+
+  const visibleFolders = useMemo(() => {
+    const q = sectionSearch.trim().toLowerCase();
+    return folders.filter((f) => {
+      const directScns = directScenariosForFolder(f.id);
+      const directCases = directCasesForFolder(f.id);
+      const hasAnyContent = directScns.length > 0 || directCases.length > 0 || pinnedFolderIds.has(f.id);
+      const hasImages = directScns.some((s) => (s.evidenceImages?.length ?? 0) > 0);
+
+      if (sectionFilter === 'with-scenarios' && !hasAnyContent) return false;
+      if (sectionFilter === 'with-images' && !hasImages && !pinnedFolderIds.has(f.id)) return false;
+
+      if (roleFilter !== 'all') {
+        const matchesRole = directScns.some((s) => (s.role?.trim() ?? '') === roleFilter);
+        if (!matchesRole) return false;
+      }
+
+      if (q) {
+        const path = [...folderAncestors(f.id, folderById), f].map((x) => x.name).join(' / ').toLowerCase();
+        const matchesPath = path.includes(q);
+        const matchesScn = directScns.some(
+          (s) =>
+            s.name.toLowerCase().includes(q) ||
+            (s.role ?? '').toLowerCase().includes(q) ||
+            Object.entries(s.variables).some(([k, v]) => k.toLowerCase().includes(q) || v.toLowerCase().includes(q))
+        );
+        const matchesCase = directCases.some((tc) => tc.title.toLowerCase().includes(q));
+        if (!matchesPath && !matchesScn && !matchesCase) return false;
+      }
+
+      return true;
+    });
+  }, [folders, scenarios, testCases, pinnedFolderIds, sectionFilter, roleFilter, sectionSearch, folderById]);
+
+  const addableFolders = useMemo(() => {
+    const shown = new Set(visibleFolders.map((f) => f.id));
+    const q = addSectionQuery.trim().toLowerCase();
+    return folders.filter((f) => {
+      if (shown.has(f.id)) return false;
+      if (!q) return true;
+      const path = [...folderAncestors(f.id, folderById), f].map((x) => x.name).join(' / ').toLowerCase();
+      return path.includes(q);
+    });
+  }, [folders, visibleFolders, addSectionQuery, folderById]);
+
   const targetRequests = requestsByFolder.get(selectedFolderId) ?? [];
 
   const folderScenarios = useMemo(
-    () => scenarios.filter((s) => s.folderId === rootFolderId || s.folderId === selectedFolderId || s.folderId === 'global'),
-    [scenarios, rootFolderId, selectedFolderId]
+    () => (selectedFolderId ? scenariosForFolder(selectedFolderId) : []),
+    [scenarios, rootFolderId, selectedFolderId, folderById]
   );
+
+  const filteredFolderScenarios = useMemo(() => {
+    const q = sectionSearch.trim().toLowerCase();
+    return folderScenarios.filter((s) => {
+      if (roleFilter !== 'all' && (s.role?.trim() ?? '') !== roleFilter) return false;
+      if (sectionFilter === 'with-images' && (s.evidenceImages?.length ?? 0) === 0) return false;
+      if (q) {
+        const path = selectedFolderId
+          ? [...folderAncestors(selectedFolderId, folderById), folderById.get(selectedFolderId)]
+              .filter(Boolean)
+              .map((x) => x!.name)
+              .join(' / ')
+              .toLowerCase()
+          : '';
+        // If the search matched the folder path itself, keep all scenarios in that folder visible.
+        if (path.includes(q)) return true;
+        return (
+          s.name.toLowerCase().includes(q) ||
+          (s.role ?? '').toLowerCase().includes(q) ||
+          Object.entries(s.variables).some(([k, v]) => k.toLowerCase().includes(q) || v.toLowerCase().includes(q))
+        );
+      }
+      return true;
+    });
+  }, [folderScenarios, roleFilter, sectionFilter, sectionSearch, selectedFolderId, folderById]);
 
   const effectiveSelectedScenarioIds = useMemo(() => {
     if (selectedScenarioIds !== null) return selectedScenarioIds;
@@ -418,8 +562,8 @@ export function TestRailView({
   };
 
   const openImagePreview = (img: TestEvidenceImage, groupImages?: TestEvidenceImage[]) => {
-    const before = groupImages?.find((i) => i.stage === 'before');
-    const after = groupImages?.find((i) => i.stage === 'after');
+    const before = groupImages?.find((i) => normalizeEvidenceStage(i.stage) === 'before');
+    const after = groupImages?.find((i) => normalizeEvidenceStage(i.stage) === 'after');
     setPreviewPair(before && after ? { before, after } : null);
     setPreviewImage(img);
     previewDialog.current?.showModal();
@@ -433,10 +577,10 @@ export function TestRailView({
 
   const compressFilesList = async (
     files: FileList | File[],
-    stage: TestEvidenceImage['stage'] = 'result',
+    stage: 'before' | 'after' = 'after',
   ): Promise<TestEvidenceImage[]> => {
     const out: TestEvidenceImage[] = [];
-    for (const file of Array.from(files).slice(0, 5)) {
+    for (const file of Array.from(files).slice(0, 1)) {
       try {
         out.push(await compressEvidenceImage(file, file.name, stage));
       } catch (err) {
@@ -452,13 +596,15 @@ export function TestRailView({
 
   const appendImagesToExecutedResult = (resultId: string, imgs: TestEvidenceImage[]) => {
     if (!imgs.length) return;
-    setResults((prev) => prev.map((r) => (r.id === resultId ? { ...r, evidenceImages: [...(r.evidenceImages ?? []), ...imgs].slice(0, 5) } : r)));
+    setResults((prev) =>
+      prev.map((r) => (r.id === resultId ? { ...r, evidenceImages: upsertScenarioEvidenceImages(r.evidenceImages, imgs) } : r))
+    );
     const targetRun = testRuns.find((run) => run.id === executedRunId);
     if (targetRun) {
       onUpdateTestRun({
         ...targetRun,
         results: targetRun.results.map((r) =>
-          r.id === resultId ? { ...r, evidenceImages: [...(r.evidenceImages ?? []), ...imgs].slice(0, 5) } : r
+          r.id === resultId ? { ...r, evidenceImages: upsertScenarioEvidenceImages(r.evidenceImages, imgs) } : r
         ),
       });
     }
@@ -481,70 +627,79 @@ export function TestRailView({
 
   const renderEvidenceStrip = (
     images: TestEvidenceImage[] | undefined,
-    onAddFiles: (files: FileList | File[], stage: TestEvidenceImage['stage']) => void,
+    onAddFiles: (files: FileList | File[], stage: 'before' | 'after') => void,
     onRemove: (imgId: string) => void,
-    compact = false,
   ) => {
-    const list = images ?? [];
+    const normalized = upsertScenarioEvidenceImages([], images ?? []);
+    const beforeImg = normalized.find((i) => i.stage === 'before');
+    const afterImg = normalized.find((i) => i.stage === 'after');
+    const slots: Array<{ stage: 'before' | 'after'; label: string; img?: TestEvidenceImage }> = [
+      { stage: 'before', label: 'Before', img: beforeImg },
+      { stage: 'after', label: 'After', img: afterImg },
+    ];
     return (
-      <div className="flex flex-wrap items-center gap-1.5">
-        {list.map((img) => (
-          <div key={img.id} className="relative group/img">
-            <img
-              src={img.dataUrl}
-              alt={img.name}
-              title={`${img.stage ? `[${img.stage.toUpperCase()}] ` : ''}${img.name} — klik untuk perbesar`}
-              onClick={() => openImagePreview(img, list)}
-              className={`${compact ? 'h-7 w-10' : 'h-12 w-16'} object-cover rounded border border-ui-border cursor-pointer hover:border-ui-accent transition-colors`}
-            />
-            {img.stage && img.stage !== 'result' && (
+      <div className="flex flex-wrap items-center gap-2">
+        {slots.map(({ stage, label, img }) =>
+          img ? (
+            <div key={stage} className="relative group/img">
+              <img
+                src={img.dataUrl}
+                alt={img.name}
+                title={`[${label.toUpperCase()}] ${img.name} — klik untuk perbesar`}
+                onClick={() => openImagePreview(img, normalized)}
+                className="h-12 w-16 object-cover rounded border border-ui-border cursor-pointer hover:border-ui-accent transition-colors"
+              />
               <span
                 className={`pointer-events-none absolute bottom-0.5 left-0.5 rounded px-1 text-[8px] font-bold uppercase leading-tight ${
-                  img.stage === 'before' ? 'bg-ui-amber text-black' : 'bg-ui-green text-black'
+                  stage === 'before' ? 'bg-ui-amber text-black' : 'bg-ui-green text-black'
                 }`}
               >
-                {img.stage}
+                {label}
               </span>
-            )}
-            <button
-              type="button"
-              aria-label={`Remove ${img.name}`}
-              onClick={() => onRemove(img.id)}
-              className="hidden group-hover/img:flex absolute -top-1.5 -right-1.5 h-4 w-4 items-center justify-center rounded-full bg-ui-danger text-white text-[10px] shadow cursor-pointer"
-            >
-              <X className="w-2.5 h-2.5" />
-            </button>
-          </div>
-        ))}
-        {list.length < 5 && (
-          <>
-            {(['before', 'after'] as const).map((stage) => (
-              <label
-                key={stage}
-                title={`Upload gambar ${stage.toUpperCase()}`}
-                className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-[4px] border border-dashed text-[10.5px] cursor-pointer transition-colors ${
-                  stage === 'before'
-                    ? 'border-ui-amber/40 text-ui-amber hover:border-ui-amber'
-                    : 'border-ui-green/40 text-ui-green hover:border-ui-green'
-                } bg-ui-canvas`}
+              <button
+                type="button"
+                aria-label={`Remove ${img.name}`}
+                onClick={() => onRemove(img.id)}
+                className="hidden group-hover/img:flex absolute -top-1.5 -right-1.5 h-4 w-4 items-center justify-center rounded-full bg-ui-danger text-white text-[10px] shadow cursor-pointer"
               >
-                <ImagePlus className="w-3 h-3" />
-                <span>{stage === 'before' ? 'Before' : 'After'}</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    if (e.target.files?.length) {
-                      onAddFiles(e.target.files, stage);
-                    }
-                    e.target.value = '';
-                  }}
-                />
-              </label>
-            ))}
-          </>
+                <X className="w-2.5 h-2.5" />
+              </button>
+            </div>
+          ) : (
+            <label
+              key={stage}
+              title={`Upload gambar ${label.toUpperCase()}`}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-dashed text-[10.5px] cursor-pointer transition-colors ${
+                stage === 'before'
+                  ? 'border-ui-amber/40 text-ui-amber hover:border-ui-amber'
+                  : 'border-ui-green/40 text-ui-green hover:border-ui-green'
+              } bg-ui-canvas`}
+            >
+              <ImagePlus className="w-3 h-3" />
+              <span>{label}</span>
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    onAddFiles(e.target.files, stage);
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          )
+        )}
+        {beforeImg && afterImg && (
+          <button
+            type="button"
+            onClick={() => openImagePreview(afterImg, normalized)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[10.5px] text-ui-ink cursor-pointer"
+          >
+            <Columns2 className="w-3 h-3 text-ui-accent" />
+            Compare
+          </button>
         )}
       </div>
     );
@@ -561,15 +716,28 @@ export function TestRailView({
   };
 
   const handleAddScenario = (preset?: Partial<TestScenario>) => {
-    const targetFolder = rootFolderId || selectedFolderId || 'global';
+    const targetFolder = selectedFolderId || rootFolderId || 'global';
     const next: TestScenario = {
       id: uid('scn'),
       folderId: targetFolder,
       name: preset?.name ?? `Scenario ${folderScenarios.length + 1}`,
-      role: preset?.role ?? 'user',
+      role: preset?.role ?? '',
       enabled: true,
-      variables: preset?.variables ?? { email: '', password: '' },
+      variables: preset?.variables ?? {},
       ...(preset?.expectedStatus ? { expectedStatus: preset.expectedStatus } : {}),
+    };
+    onChangeScenarios((prev) => [...prev, next]);
+  };
+
+  const handleAddRefactorCheck = () => {
+    const targetFolder = selectedFolderId || rootFolderId || 'global';
+    const next: TestScenario = {
+      id: uid('scn'),
+      folderId: targetFolder,
+      name: `Visual / Refactor Check #${folderScenarios.length + 1}`,
+      role: '',
+      enabled: true,
+      variables: { page: '' },
     };
     onChangeScenarios((prev) => [...prev, next]);
   };
@@ -681,53 +849,248 @@ export function TestRailView({
     );
   };
 
+  const [expandedQaIds, setExpandedQaIds] = useState<Set<string>>(() => new Set());
+  const toggleQaDetails = (id: string) => {
+    setExpandedQaIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   return (
-    <div className="flex h-full min-h-0 bg-ui-canvas">
+    <div className={`flex h-full min-h-0 bg-ui-canvas ${isResizingSidebar ? 'select-none' : ''}`}>
       {/* Left Configuration / Section Panel */}
-      <aside className="w-[300px] bg-ui-surface border-r border-ui-border flex flex-col shrink-0">
-        <div className="px-3.5 h-[42px] flex items-center justify-between border-b border-ui-border">
-          <h2 className="text-[13px] font-semibold text-ui-ink">TestRail</h2>
-          <span className="font-mono text-[10.5px] text-ui-muted">
-            {folderScenarios.length} scn
-          </span>
+      <aside
+        style={{ width: sidebarWidth }}
+        className="bg-ui-surface border-r border-ui-border flex flex-col shrink-0 min-w-[220px] max-w-[520px]"
+      >
+        <div className="px-3.5 h-[42px] flex items-center justify-between border-b border-ui-border gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="text-[13px] font-semibold text-ui-ink truncate">TestRail</h2>
+            <span className="font-mono text-[10.5px] text-ui-muted shrink-0">
+              {scenarios.length} scn
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setAddSectionOpen((v) => !v);
+              setAddSectionQuery('');
+            }}
+            title="Tambah Section / Collection ke TestRail sesuai kebutuhan"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] font-medium text-ui-ink cursor-pointer shrink-0"
+          >
+            <FolderPlus className="w-3 h-3 text-ui-accent" />
+            <span>Add Section</span>
+          </button>
         </div>
 
-        <div className="p-3.5 space-y-4 flex-1 overflow-y-auto">
-          <div className="space-y-1.5">
-            <label className="block text-[11px] font-semibold text-ui-secondary">
-              Section (Collection / Folder)
-            </label>
-            <div className="space-y-1.5">
-              {folders.map((f) => {
-                const count = requestsByFolder.get(f.id)?.length ?? 0;
-                const active = f.id === selectedFolderId;
-                const path = [...folderAncestors(f.id, folderById), f].map((folder) => folder.name).join(' / ');
-                return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedFolderId(f.id);
-                      setSelectedScenarioIds(null);
-                      setResults([]);
-                    }}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-[6px] border text-left transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-ui-elevated border-ui-accent/70 text-ui-ink'
-                        : 'bg-ui-canvas border-ui-border text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated/60'
-                    }`}
-                  >
-                    <span className="inline-flex items-center gap-2 min-w-0">
-                      <Folder className="w-3.5 h-3.5 shrink-0 text-ui-secondary" />
-                      <span title={path} className="text-[12px] font-medium truncate">{path}</span>
-                    </span>
-                    <span className="font-mono text-[11px] text-ui-muted tabular-nums shrink-0">
-                      {count}
-                    </span>
-                  </button>
-                );
-              })}
+        {/* Search & Filters */}
+        <div className="p-2.5 border-b border-ui-border space-y-2 bg-ui-surface">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-ui-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={sectionSearch}
+              onChange={(e) => setSectionSearch(e.target.value)}
+              placeholder="Search section, scenario, role..."
+              className="w-full h-[28px] pl-8 pr-7 bg-ui-canvas border border-ui-border rounded-[4px] text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+            />
+            {sectionSearch && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setSectionSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-ui-muted hover:text-ui-ink cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <select
+              aria-label="Filter sections"
+              value={sectionFilter}
+              onChange={(e) => setSectionFilter(e.target.value as 'with-scenarios' | 'with-images' | 'all')}
+              className="h-[26px] px-2 rounded-[4px] border border-ui-border bg-ui-canvas text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
+            >
+              <option value="with-scenarios">With Scenarios</option>
+              <option value="with-images">With Before/After</option>
+              <option value="all">All Sections</option>
+            </select>
+            <select
+              aria-label="Filter by role"
+              value={roleFilter}
+              onChange={(e) => setRoleFilter(e.target.value)}
+              className="h-[26px] px-2 rounded-[4px] border border-ui-border bg-ui-canvas text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
+            >
+              <option value="all">All Roles</option>
+              {allRoles.map((role) => (
+                <option key={role} value={role}>
+                  {role}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {addSectionOpen && (
+            <div className="p-2 rounded-[6px] border border-ui-accent/40 bg-ui-canvas space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-ui-ink">
+                <span>Pilih Collection / Folder</span>
+                <button
+                  type="button"
+                  onClick={() => setAddSectionOpen(false)}
+                  className="text-ui-muted hover:text-ui-ink cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <input
+                type="text"
+                value={addSectionQuery}
+                onChange={(e) => setAddSectionQuery(e.target.value)}
+                placeholder="Filter folder..."
+                className="w-full h-[26px] px-2 rounded-[4px] border border-ui-border bg-ui-surface text-[11px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+              />
+              <div className="max-h-36 overflow-y-auto space-y-1">
+                {addableFolders.length === 0 ? (
+                  <div className="text-[11px] text-ui-muted py-1.5 text-center">
+                    Semua folder sudah tampil atau tidak ditemukan.
+                  </div>
+                ) : (
+                  addableFolders.map((f) => {
+                    const path = [...folderAncestors(f.id, folderById), f].map((folder) => folder.name).join(' / ');
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          setPinnedFolderIds((prev) => new Set(prev).add(f.id));
+                          setSelectedFolderId(f.id);
+                          setSelectedScenarioIds(null);
+                          setResults([]);
+                          setAddSectionOpen(false);
+                        }}
+                        className="w-full flex items-center gap-1.5 px-2 py-1 rounded text-left text-[11px] text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated cursor-pointer"
+                      >
+                        <Folder className="w-3 h-3 shrink-0 text-ui-accent" />
+                        <span title={path} className="truncate">{path}</span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
             </div>
+          )}
+        </div>
+
+        <div className="p-3 space-y-4 flex-1 overflow-y-auto">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label className="block text-[11px] font-semibold text-ui-secondary">
+                Sections ({visibleFolders.length})
+              </label>
+              {(sectionSearch || roleFilter !== 'all' || sectionFilter !== 'with-scenarios') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSectionSearch('');
+                    setRoleFilter('all');
+                    setSectionFilter('with-scenarios');
+                  }}
+                  className="text-[10.5px] text-ui-accent hover:underline cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+            {visibleFolders.length === 0 ? (
+              <div className="p-3 rounded-[6px] border border-dashed border-ui-border bg-ui-canvas text-center space-y-2">
+                <p className="text-[11.5px] text-ui-muted">
+                  {sectionSearch || roleFilter !== 'all'
+                    ? 'Tidak ada section yang cocok dengan filter.'
+                    : 'Belum ada section dengan skenario. Tambahkan section sesuai kebutuhan.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAddSectionOpen(true)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-ui-accent hover:bg-ui-accent-hover text-white text-[11px] font-medium cursor-pointer"
+                  >
+                    <FolderPlus className="w-3 h-3" />
+                    Add Section
+                  </button>
+                  {sectionFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setSectionFilter('all')}
+                      className="px-2 py-1 rounded border border-ui-border bg-ui-elevated text-[11px] text-ui-secondary hover:text-ui-ink cursor-pointer"
+                    >
+                      Lihat Semua
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {visibleFolders.map((f) => {
+                  const scnCount = directScenariosForFolder(f.id).length;
+                  const caseCount = directCasesForFolder(f.id).length;
+                  const reqCount = requestsByFolder.get(f.id)?.length ?? 0;
+                  const active = f.id === selectedFolderId;
+                  const path = [...folderAncestors(f.id, folderById), f].map((folder) => folder.name).join(' / ');
+                  const canUnpin = pinnedFolderIds.has(f.id) && scnCount === 0 && caseCount === 0;
+                  return (
+                    <div
+                      key={f.id}
+                      onClick={() => {
+                        setSelectedFolderId(f.id);
+                        setSelectedScenarioIds(null);
+                        setResults([]);
+                      }}
+                      className={`group w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-[6px] border text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-ui-elevated border-ui-accent/70 text-ui-ink'
+                          : 'bg-ui-canvas border-ui-border text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated/60'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <Folder className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-ui-accent' : 'text-ui-secondary'}`} />
+                        <span title={path} className="text-[12px] font-medium truncate">{path}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 shrink-0 font-mono text-[10.5px] tabular-nums">
+                        {scnCount > 0 ? (
+                          <span className="px-1.5 py-0.5 rounded bg-ui-accent/15 text-ui-accent font-semibold">
+                            {scnCount} scn
+                          </span>
+                        ) : (
+                          <span className="text-ui-muted">{reqCount} req</span>
+                        )}
+                        {canUnpin && (
+                          <button
+                            type="button"
+                            title="Hapus section dari daftar TestRail"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPinnedFolderIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(f.id);
+                                return next;
+                              });
+                            }}
+                            className="opacity-0 group-hover:opacity-100 text-ui-muted hover:text-ui-danger cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {subTab === 'execute' && (
@@ -859,6 +1222,17 @@ export function TestRailView({
           )}
         </div>
       </aside>
+
+      {/* Resizable Divider */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize TestRail sidebar"
+        onPointerDown={startSidebarResize}
+        className={`w-1 shrink-0 cursor-col-resize transition-colors ${
+          isResizingSidebar ? 'bg-ui-accent' : 'bg-transparent hover:bg-ui-accent/50'
+        }`}
+      />
 
       {/* Right Main Area */}
       <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
@@ -1089,22 +1463,30 @@ export function TestRailView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-[14px] font-semibold text-ui-ink">
-                    Test Scenarios (Role, Email, Password & Data Matrix)
+                    Test Scenarios &amp; Before / After Verification
                   </h3>
                   <p className="text-[11.5px] text-ui-secondary">
-                    Variabel tiap skenario otomatis menggantikan <code className="font-mono text-ui-ink">{'{{role}}'}</code>,{' '}
-                    <code className="font-mono text-ui-ink">{'{{email}}'}</code>,{' '}
-                    <code className="font-mono text-ui-ink">{'{{password}}'}</code> saat request dijalankan.
+                    Tambahkan skenario, variabel dinamis (<code className="font-mono text-ui-ink">{'{{role}}'}</code>,{' '}
+                    <code className="font-mono text-ui-ink">{'{{email}}'}</code>, dll), catatan QA, serta bukti{' '}
+                    <strong className="text-ui-ink">Before / After</strong> untuk cek refaktor atau optimasi.
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleAddRefactorCheck}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11.5px] text-ui-ink cursor-pointer"
+                  >
+                    <Columns2 className="w-3.5 h-3.5 text-ui-amber" />
+                    + Before/After Check
+                  </button>
                   <button
                     type="button"
                     onClick={handleAddAuthPresets}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11.5px] text-ui-ink cursor-pointer"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-ui-accent" />
-                    Add Auth Presets
+                    Auth Presets
                   </button>
                   <button
                     type="button"
@@ -1114,6 +1496,22 @@ export function TestRailView({
                     <Upload className="w-3.5 h-3.5" />
                     Import CSV/JSON
                   </button>
+                  {folderScenarios.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadFile(
+                          exportScenariosQaCsv(filteredFolderScenarios),
+                          `qa-scenarios-${Date.now()}.csv`,
+                          'text/csv;charset=utf-8'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11.5px] text-ui-ink cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-ui-green" />
+                      Export QA CSV
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleAddScenario()}
@@ -1128,7 +1526,9 @@ export function TestRailView({
               {importOpen && (
                 <div className="p-3 rounded-[6px] border border-ui-border bg-ui-surface space-y-2">
                   <div className="flex items-center justify-between text-[11.5px]">
-                    <span className="font-semibold text-ui-ink">Paste CSV (header: name,role,email,password,expectedStatus,...) or JSON Array</span>
+                    <span className="font-semibold text-ui-ink">
+                      Paste CSV (mendukung kolom QA Sheet: Test ID #, Test Date/Time, Platform, Scenario, Description, Expected, Result, Label, Test Note, PIC, Comment atau name,role,email,password) / JSON Array
+                    </span>
                     <button type="button" onClick={() => setImportOpen(false)} className="text-ui-muted hover:text-ui-ink cursor-pointer">
                       <X className="w-4 h-4" />
                     </button>
@@ -1151,156 +1551,445 @@ export function TestRailView({
                 </div>
               )}
 
-              {folderScenarios.length === 0 ? (
-                <div className="p-6 rounded-[6px] border border-dashed border-ui-border bg-ui-surface text-center text-[12px] text-ui-muted">
-                  Belum ada skenario untuk collection ini. Klik <strong className="text-ui-ink">Add Auth Presets</strong> atau{' '}
-                  <strong className="text-ui-ink">Add Scenario</strong> untuk mulai.
+              {folderScenarios.length > 0 && filteredFolderScenarios.length !== folderScenarios.length && (
+                <div className="flex items-center justify-between px-3 py-1.5 rounded-[6px] border border-ui-accent/30 bg-ui-accent/5 text-[11.5px] text-ui-secondary">
+                  <span>
+                    Menampilkan <strong className="text-ui-ink">{filteredFolderScenarios.length}</strong> dari{' '}
+                    <strong className="text-ui-ink">{folderScenarios.length}</strong> skenario (filter aktif).
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSectionSearch('');
+                      setRoleFilter('all');
+                      setSectionFilter('with-scenarios');
+                    }}
+                    className="text-ui-accent hover:underline cursor-pointer"
+                  >
+                    Clear filter
+                  </button>
+                </div>
+              )}
+
+              {filteredFolderScenarios.length === 0 ? (
+                <div className="p-6 rounded-[6px] border border-dashed border-ui-border bg-ui-surface text-center text-[12px] text-ui-muted space-y-2">
+                  <p>
+                    {folderScenarios.length === 0
+                      ? 'Belum ada skenario di section ini. Buat sesuai kebutuhan — bisa untuk test multi-role, QA checklist, atau perbandingan Before/After refaktor.'
+                      : 'Tidak ada skenario yang cocok dengan pencarian/filter.'}
+                  </p>
                 </div>
               ) : (
-                <div className="rounded-[6px] border border-ui-border bg-ui-surface overflow-x-auto">
-                  <table className="w-full text-left text-[12px] border-collapse">
-                    <thead>
-                      <tr className="border-b border-ui-border bg-ui-elevated/60 text-[11px] font-semibold text-ui-secondary">
-                        <th className="py-2 px-2.5 w-8">On</th>
-                        <th className="py-2 px-2.5 min-w-[150px]">Scenario Name</th>
-                        <th className="py-2 px-2.5 w-[110px]">Role</th>
-                        <th className="py-2 px-2.5 min-w-[170px]">Email</th>
-                        <th className="py-2 px-2.5 min-w-[140px]">Password</th>
-                        <th className="py-2 px-2.5 min-w-[160px]">Extra Vars (k=v, ...)</th>
-                        <th className="py-2 px-2.5 w-[90px]">Exp. HTTP</th>
-                        <th className="py-2 px-2.5 min-w-[140px]">Hasil Gambar</th>
-                        <th className="py-2 px-2.5 w-10"></th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-ui-border">
-                      {folderScenarios.map((scn) => {
-                        const extraPairs = Object.entries(scn.variables)
-                          .filter(([k]) => k !== 'email' && k !== 'password')
-                          .map(([k, v]) => `${k}=${v}`)
-                          .join(', ');
-                        const updateScn = (patch: Partial<TestScenario>) => {
-                          onChangeScenarios((prev) => prev.map((item) => (item.id === scn.id ? { ...item, ...patch } : item)));
-                        };
-                        return (
-                          <tr key={scn.id} className="hover:bg-ui-elevated/30">
-                            <td className="py-1.5 px-2.5">
-                              <input
-                                type="checkbox"
-                                checked={scn.enabled}
-                                onChange={(e) => updateScn({ enabled: e.target.checked })}
-                                className="ide-checkbox"
-                              />
-                            </td>
-                            <td className="py-1.5 px-2">
-                              <input
-                                type="text"
-                                value={scn.name}
-                                onChange={(e) => updateScn({ name: e.target.value })}
-                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas text-ui-ink focus:outline-none focus:border-ui-accent"
-                              />
-                            </td>
-                            <td className="py-1.5 px-2">
-                              <input
-                                type="text"
-                                value={scn.role ?? ''}
-                                placeholder="admin"
-                                onChange={(e) => updateScn({ role: e.target.value })}
-                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
-                              />
-                            </td>
-                            <td className="py-1.5 px-2">
-                              <input
-                                type="text"
-                                value={scn.variables.email ?? ''}
-                                placeholder="user@domain.com"
-                                onChange={(e) => updateScn({ variables: { ...scn.variables, email: e.target.value } })}
-                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
-                              />
-                            </td>
-                            <td className="py-1.5 px-2">
-                              <input
-                                type="text"
-                                value={scn.variables.password ?? ''}
-                                placeholder="password"
-                                onChange={(e) => updateScn({ variables: { ...scn.variables, password: e.target.value } })}
-                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
-                              />
-                            </td>
-                            <td className="py-1.5 px-2">
-                              <input
-                                type="text"
-                                value={extraPairs}
-                                placeholder="tenant=abc, utc=7"
-                                onChange={(e) => {
-                                  const nextVars: Record<string, string> = {};
-                                  if (scn.variables.email !== undefined) nextVars.email = scn.variables.email;
-                                  if (scn.variables.password !== undefined) nextVars.password = scn.variables.password;
-                                  for (const part of e.target.value.split(',')) {
-                                    const eq = part.indexOf('=');
-                                    if (eq <= 0) continue;
-                                    const k = part.slice(0, eq).trim();
-                                    const v = part.slice(eq + 1).trim();
-                                    if (k) nextVars[k] = v;
-                                  }
-                                  updateScn({ variables: nextVars });
-                                }}
-                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
-                              />
-                            </td>
-                            <td className="py-1.5 px-2">
-                              <input
-                                type="number"
-                                min={100}
-                                max={599}
-                                value={scn.expectedStatus ?? ''}
-                                placeholder="200"
-                                onChange={(e) => {
-                                  const val = Number(e.target.value);
-                                  updateScn({ expectedStatus: Number.isFinite(val) && val > 0 ? val : undefined });
-                                }}
-                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
-                              />
-                            </td>
-                            <td
-                              className="py-1.5 px-2"
-                              onPaste={(e: ClipboardEvent<HTMLTableCellElement>) => {
-                                const files = extractClipboardImages(e.clipboardData);
-                                if (files.length > 0) {
-                                  e.preventDefault();
-                                  void compressFilesList(files).then((imgs) =>
-                                    updateScn({ evidenceImages: [...(scn.evidenceImages ?? []), ...imgs].slice(0, 5) })
-                                  );
-                                }
-                              }}
+                <div className="space-y-3">
+                  {filteredFolderScenarios.map((scn) => {
+                    const updateScn = (patch: Partial<TestScenario>) => {
+                      onChangeScenarios((prev) => prev.map((item) => (item.id === scn.id ? { ...item, ...patch } : item)));
+                    };
+                    const normalizedImages = upsertScenarioEvidenceImages([], scn.evidenceImages ?? []);
+                    const beforeImg = normalizedImages.find((img) => img.stage === 'before');
+                    const afterImg = normalizedImages.find((img) => img.stage === 'after');
+                    const varEntries = Object.entries(scn.variables ?? {});
+                    const hasQaText = Boolean(
+                      scn.description || scn.expected || scn.testNote || scn.comment
+                    );
+                    const qaExpanded = expandedQaIds.has(scn.id) || hasQaText;
+                    const quickVarKeys = ['email', 'password', 'page'].filter(
+                      (k) => !(k in (scn.variables ?? {}))
+                    );
+
+                    const addVariable = (key = '', value = '') => {
+                      const nextKey = key || `var_${varEntries.length + 1}`;
+                      updateScn({ variables: { ...(scn.variables ?? {}), [nextKey]: value } });
+                    };
+                    const renameVariable = (oldKey: string, newKey: string) => {
+                      if (oldKey === newKey) return;
+                      const nextVars: Record<string, string> = {};
+                      for (const [k, v] of Object.entries(scn.variables ?? {})) {
+                        nextVars[k === oldKey ? newKey : k] = v;
+                      }
+                      updateScn({ variables: nextVars });
+                    };
+                    const setVariableValue = (key: string, value: string) => {
+                      updateScn({ variables: { ...(scn.variables ?? {}), [key]: value } });
+                    };
+                    const removeVariable = (key: string) => {
+                      const nextVars = { ...(scn.variables ?? {}) };
+                      delete nextVars[key];
+                      updateScn({ variables: nextVars });
+                    };
+
+                    const attachToSlot = (files: FileList | File[], stage: 'before' | 'after') => {
+                      void compressFilesList(files, stage).then((imgs) => {
+                        if (!imgs.length) return;
+                        updateScn({
+                          evidenceImages: upsertScenarioEvidenceImage(normalizedImages, imgs[0]),
+                        });
+                      });
+                    };
+                    const removeFromSlot = (stage: 'before' | 'after') => {
+                      updateScn({
+                        evidenceImages: normalizedImages.filter((img) => img.stage !== stage),
+                      });
+                    };
+
+                    const resultBadgeCls = scn.result
+                      ? STATUS_BADGE[scn.result].cls
+                      : 'bg-ui-canvas text-ui-secondary border-ui-border';
+
+                    return (
+                      <div
+                        key={scn.id}
+                        onPaste={(e: ClipboardEvent<HTMLDivElement>) => {
+                          const files = extractClipboardImages(e.clipboardData);
+                          if (files.length > 0) {
+                            e.preventDefault();
+                            const targetStage: 'before' | 'after' = beforeImg ? 'after' : 'before';
+                            attachToSlot(files, targetStage);
+                          }
+                        }}
+                        className={`rounded-[8px] border bg-ui-surface p-3.5 space-y-3 transition-colors ${
+                          scn.enabled ? 'border-ui-border' : 'border-ui-border/50 opacity-70'
+                        }`}
+                      >
+                        {/* Card Header: On + Test ID + Scenario Name + Result + Label + Actions */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="checkbox"
+                            title="Aktifkan skenario saat Run"
+                            checked={scn.enabled}
+                            onChange={(e) => updateScn({ enabled: e.target.checked })}
+                            className="ide-checkbox shrink-0"
+                          />
+                          <input
+                            type="text"
+                            value={scn.testId ?? ''}
+                            placeholder="ID (e.g. L-P01)"
+                            onChange={(e) => updateScn({ testId: e.target.value || undefined })}
+                            className="w-[96px] h-[30px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                          />
+                          <input
+                            type="text"
+                            value={scn.name}
+                            placeholder="Nama skenario..."
+                            onChange={(e) => updateScn({ name: e.target.value })}
+                            className="flex-1 min-w-[200px] h-[30px] px-2.5 rounded border border-ui-border bg-ui-canvas text-[12.5px] font-medium text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                          />
+                          <select
+                            aria-label="Scenario result"
+                            value={scn.result ?? ''}
+                            onChange={(e) =>
+                              updateScn({
+                                result: (e.target.value || undefined) as TestStatus | undefined,
+                              })
+                            }
+                            className={`h-[30px] px-2 rounded border text-[11.5px] font-semibold focus:outline-none ${resultBadgeCls}`}
+                          >
+                            <option value="">Result...</option>
+                            <option value="passed">Pass</option>
+                            <option value="failed">Fail</option>
+                            <option value="blocked">Blocked</option>
+                            <option value="retest">Retest</option>
+                            <option value="untested">Untested</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={scn.label ?? ''}
+                            placeholder="Label (Positif/Negatif)"
+                            onChange={(e) => updateScn({ label: e.target.value || undefined })}
+                            className="w-[130px] h-[30px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                          />
+                          {beforeImg && afterImg && (
+                            <button
+                              type="button"
+                              onClick={() => openImagePreview(afterImg, normalizedImages)}
+                              title="Bandingkan Before vs After secara side-by-side"
+                              className="inline-flex items-center gap-1 h-[30px] px-2.5 rounded border border-ui-accent/40 bg-ui-accent/10 hover:bg-ui-accent/20 text-[11.5px] font-medium text-ui-accent cursor-pointer shrink-0"
                             >
-                              {renderEvidenceStrip(
-                                scn.evidenceImages,
-                                (files, stage) =>
-                                  void compressFilesList(files, stage).then((imgs) =>
-                                    updateScn({ evidenceImages: [...(scn.evidenceImages ?? []), ...imgs].slice(0, 5) })
-                                  ),
-                                (imgId) =>
-                                  updateScn({
-                                    evidenceImages: (scn.evidenceImages ?? []).filter((img) => img.id !== imgId),
-                                  }),
-                                true,
+                              <Columns2 className="w-3.5 h-3.5" />
+                              Compare
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            aria-label={`Delete scenario ${scn.name}`}
+                            onClick={() => onChangeScenarios((prev) => prev.filter((item) => item.id !== scn.id))}
+                            className="p-1.5 text-ui-muted hover:text-ui-danger rounded hover:bg-ui-elevated cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {/* Card Body: Left (Meta + Flexible Variables + Optional QA Details) | Right (2-Slot Before/After) */}
+                        <div className="grid grid-cols-1 xl:grid-cols-[1fr_296px] gap-4 items-start">
+                          {/* Left Column */}
+                          <div className="space-y-3 min-w-0">
+                            {/* Compact Optional Metadata Row */}
+                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                              <div className="space-y-0.5">
+                                <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Role</label>
+                                <input
+                                  type="text"
+                                  value={scn.role ?? ''}
+                                  placeholder="manager / admin"
+                                  onChange={(e) => updateScn({ role: e.target.value })}
+                                  className="w-full h-[27px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                />
+                              </div>
+                              <div className="space-y-0.5">
+                                <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Platform</label>
+                                <input
+                                  type="text"
+                                  value={scn.platform ?? ''}
+                                  placeholder="InAct Web / API"
+                                  onChange={(e) => updateScn({ platform: e.target.value || undefined })}
+                                  className="w-full h-[27px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                />
+                              </div>
+                              <div className="space-y-0.5">
+                                <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">PIC</label>
+                                <input
+                                  type="text"
+                                  value={scn.pic ?? ''}
+                                  placeholder="QA / Dev"
+                                  onChange={(e) => updateScn({ pic: e.target.value || undefined })}
+                                  className="w-full h-[27px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                />
+                              </div>
+                              <div className="space-y-0.5">
+                                <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Test Date</label>
+                                <input
+                                  type="text"
+                                  value={scn.testedAt ?? ''}
+                                  placeholder="22-05-2026"
+                                  onChange={(e) => updateScn({ testedAt: e.target.value || undefined })}
+                                  className="w-full h-[27px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                />
+                              </div>
+                              <div className="space-y-0.5">
+                                <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Exp. HTTP</label>
+                                <input
+                                  type="number"
+                                  min={100}
+                                  max={599}
+                                  value={scn.expectedStatus ?? ''}
+                                  placeholder="200"
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    updateScn({ expectedStatus: Number.isFinite(val) && val > 0 ? val : undefined });
+                                  }}
+                                  className="w-full h-[27px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                />
+                              </div>
+                            </div>
+
+                            {/* Dynamic Key-Value Variables */}
+                            <div className="rounded-[6px] border border-ui-border/80 bg-ui-canvas p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-ui-secondary">
+                                  Variables ({varEntries.length})
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {quickVarKeys.map((k) => (
+                                    <button
+                                      key={k}
+                                      type="button"
+                                      onClick={() => addVariable(k, '')}
+                                      className="px-1.5 py-0.5 rounded border border-ui-border bg-ui-surface hover:bg-ui-elevated text-[10.5px] font-mono text-ui-secondary hover:text-ui-ink cursor-pointer"
+                                    >
+                                      + {k}
+                                    </button>
+                                  ))}
+                                  <button
+                                    type="button"
+                                    onClick={() => addVariable()}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-ui-accent/40 bg-ui-accent/10 hover:bg-ui-accent/20 text-[10.5px] font-medium text-ui-accent cursor-pointer"
+                                  >
+                                    <Plus className="w-2.5 h-2.5" />
+                                    Variable
+                                  </button>
+                                </div>
+                              </div>
+
+                              {varEntries.length === 0 ? (
+                                <div className="text-[11px] text-ui-muted">
+                                  Belum ada variabel. Tambahkan variabel seperti <code className="font-mono">email</code>,{' '}
+                                  <code className="font-mono">password</code>, atau <code className="font-mono">page</code> sesuai kebutuhan.
+                                </div>
+                              ) : (
+                                <div className="space-y-1.5">
+                                  {varEntries.map(([k, v], idx) => (
+                                    <div key={`${scn.id}-var-${idx}`} className="flex items-center gap-1.5">
+                                      <input
+                                        type="text"
+                                        value={k}
+                                        placeholder="key"
+                                        onChange={(e) => renameVariable(k, e.target.value)}
+                                        className="w-[130px] shrink-0 h-[26px] px-2 rounded border border-ui-border bg-ui-surface font-mono text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                      />
+                                      <span className="text-ui-muted text-[11px] font-mono">=</span>
+                                      <input
+                                        type="text"
+                                        value={v}
+                                        placeholder="value"
+                                        onChange={(e) => setVariableValue(k, e.target.value)}
+                                        className="flex-1 min-w-0 h-[26px] px-2 rounded border border-ui-border bg-ui-surface font-mono text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                      />
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove variable ${k}`}
+                                        onClick={() => removeVariable(k)}
+                                        className="p-1 text-ui-muted hover:text-ui-danger cursor-pointer shrink-0"
+                                      >
+                                        <X className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
                               )}
-                            </td>
-                            <td className="py-1.5 px-2 text-right">
+                            </div>
+
+                            {/* Collapsible QA Sheet Details (Description, Expected, Test Note, Comment) */}
+                            <div className="space-y-2">
                               <button
                                 type="button"
-                                aria-label={`Delete scenario ${scn.name}`}
-                                onClick={() => onChangeScenarios((prev) => prev.filter((item) => item.id !== scn.id))}
-                                className="p-1 text-ui-muted hover:text-ui-danger cursor-pointer"
+                                onClick={() => toggleQaDetails(scn.id)}
+                                className="inline-flex items-center gap-1.5 text-[11px] font-medium text-ui-secondary hover:text-ui-ink cursor-pointer"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                {qaExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                )}
+                                <span>QA Sheet Details (Description, Expected, Test Note, Comment)</span>
                               </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+
+                              {qaExpanded && (
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                                  <div className="space-y-1">
+                                    <label className="text-[10.5px] font-semibold text-ui-secondary">Description</label>
+                                    <textarea
+                                      rows={2}
+                                      value={scn.description ?? ''}
+                                      placeholder="Langkah uji / input field..."
+                                      onChange={(e) => updateScn({ description: e.target.value || undefined })}
+                                      className="w-full rounded border border-ui-border bg-ui-canvas p-2 text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                    />
+                                  </div>
+                                  <div className="space-y-1">
+                                    <label className="text-[10.5px] font-semibold text-ui-secondary">Expected</label>
+                                    <textarea
+                                      rows={2}
+                                      value={scn.expected ?? ''}
+                                      placeholder="Hasil yang diharapkan (misal: tampilan FE tidak berubah setelah refaktor)..."
+                                      onChange={(e) => updateScn({ expected: e.target.value || undefined })}
+                                      className="w-full rounded border border-ui-border bg-ui-canvas p-2 text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                    />
+                                  </div>
+                                  <div className="space-y-1">
+                                    <label className="text-[10.5px] font-semibold text-ui-secondary">Test Note</label>
+                                    <textarea
+                                      rows={2}
+                                      value={scn.testNote ?? ''}
+                                      placeholder="Catatan pengecekan / checklist..."
+                                      onChange={(e) => updateScn({ testNote: e.target.value || undefined })}
+                                      className="w-full rounded border border-ui-border bg-ui-canvas p-2 text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                    />
+                                  </div>
+                                  <div className="space-y-1">
+                                    <label className="text-[10.5px] font-semibold text-ui-secondary">Comment</label>
+                                    <textarea
+                                      rows={2}
+                                      value={scn.comment ?? ''}
+                                      placeholder="Komentar tambahan..."
+                                      onChange={(e) => updateScn({ comment: e.target.value || undefined })}
+                                      className="w-full rounded border border-ui-border bg-ui-canvas p-2 text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Right Column: Strictly 2-Slot Before / After Evidence */}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-semibold text-ui-secondary">
+                                Before / After (Max 2)
+                              </span>
+                              <span className="text-[10px] text-ui-muted">Ctrl+V untuk paste</span>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2.5">
+                              {(
+                                [
+                                  { stage: 'before' as const, label: 'BEFORE', img: beforeImg, borderCls: 'border-ui-amber/40', badgeCls: 'bg-ui-amber text-black', textCls: 'text-ui-amber' },
+                                  { stage: 'after' as const, label: 'AFTER', img: afterImg, borderCls: 'border-ui-green/40', badgeCls: 'bg-ui-green text-black', textCls: 'text-ui-green' },
+                                ]
+                              ).map(({ stage, label, img, borderCls, badgeCls, textCls }) => (
+                                <div
+                                  key={stage}
+                                  className={`rounded-[6px] border ${img ? borderCls : 'border-dashed border-ui-border'} bg-ui-canvas overflow-hidden flex flex-col`}
+                                >
+                                  {img ? (
+                                    <>
+                                      <div className="relative group/slot">
+                                        <img
+                                          src={img.dataUrl}
+                                          alt={img.name}
+                                          title={`[${label}] ${img.name} — klik untuk perbesar / bandingkan`}
+                                          onClick={() => openImagePreview(img, normalizedImages)}
+                                          className="h-24 w-full object-cover cursor-pointer hover:opacity-90 transition-opacity"
+                                        />
+                                        <span className={`pointer-events-none absolute top-1 left-1 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none ${badgeCls}`}>
+                                          {label}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center justify-between gap-1 px-1.5 py-1 border-t border-ui-border bg-ui-surface">
+                                        <label className="text-[10px] text-ui-secondary hover:text-ui-ink cursor-pointer truncate">
+                                          Replace
+                                          <input
+                                            type="file"
+                                            accept="image/*"
+                                            className="hidden"
+                                            onChange={(e) => {
+                                              if (e.target.files?.length) attachToSlot(e.target.files, stage);
+                                              e.target.value = '';
+                                            }}
+                                          />
+                                        </label>
+                                        <button
+                                          type="button"
+                                          aria-label={`Remove ${label} image`}
+                                          onClick={() => removeFromSlot(stage)}
+                                          className="text-ui-muted hover:text-ui-danger cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <label className="h-[121px] flex flex-col items-center justify-center gap-1.5 p-2 text-center cursor-pointer hover:bg-ui-elevated/40 transition-colors">
+                                      <ImagePlus className={`w-4 h-4 ${textCls}`} />
+                                      <span className={`text-[10.5px] font-semibold ${textCls}`}>+ {label}</span>
+                                      <span className="text-[9.5px] text-ui-muted">Upload gambar</span>
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        className="hidden"
+                                        onChange={(e) => {
+                                          if (e.target.files?.length) attachToSlot(e.target.files, stage);
+                                          e.target.value = '';
+                                        }}
+                                      />
+                                    </label>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -1625,7 +2314,7 @@ export function TestRailView({
                                   ...selectedRun,
                                   results: selectedRun.results.map((r) =>
                                     r.id === item.id
-                                      ? { ...r, evidenceImages: [...(r.evidenceImages ?? []), ...imgs].slice(0, 5) }
+                                      ? { ...r, evidenceImages: upsertScenarioEvidenceImages(r.evidenceImages, imgs) }
                                       : r
                                   ),
                                 });
@@ -1658,7 +2347,7 @@ export function TestRailView({
                                   ...selectedRun,
                                   results: selectedRun.results.map((r) =>
                                     r.id === item.id
-                                      ? { ...r, evidenceImages: [...(r.evidenceImages ?? []), ...imgs].slice(0, 5) }
+                                      ? { ...r, evidenceImages: upsertScenarioEvidenceImages(r.evidenceImages, imgs) }
                                       : r
                                   ),
                                 });

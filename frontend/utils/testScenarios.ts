@@ -2,6 +2,7 @@ import type {
   ApiEnvironment,
   ApiRequest,
   EnvironmentVariable,
+  TestEvidenceImage,
   TestRun,
   TestRunResultItem,
   TestScenario,
@@ -214,25 +215,56 @@ export function parseScenariosFromText(
     return out;
   }
 
+  const parseResultStatus = (val: string | undefined): TestScenario['result'] => {
+    const low = (val ?? '').trim().toLowerCase();
+    if (low === 'pass' || low === 'passed') return 'passed';
+    if (low === 'fail' || low === 'failed') return 'failed';
+    if (low === 'blocked') return 'blocked';
+    if (low === 'retest') return 'retest';
+    if (low === 'untested') return 'untested';
+    return undefined;
+  };
+
   const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) {
     throw new Error('CSV needs a header row and at least one scenario row.');
   }
   const headers = splitCsvLine(lines[0]);
+  const reservedKeys = new Set([
+    'name', 'scenario', 'role', 'expectedstatus', 'expected_status', 'status',
+    'testid', 'test id #', 'test id', 'testedat', 'test date/time', 'date',
+    'platform', 'description', 'expected', 'result', 'label',
+    'testnote', 'test note', 'pic', 'attachment', 'comment',
+  ]);
   const out: TestScenario[] = [];
   for (let i = 1; i < lines.length; i++) {
     const cells = splitCsvLine(lines[i]);
     const row: Record<string, string> = {};
+    const rowLower: Record<string, string> = {};
     headers.forEach((h, idx) => {
-      if (h) row[h] = cells[idx] ?? '';
+      if (h) {
+        row[h] = cells[idx] ?? '';
+        rowLower[h.trim().toLowerCase()] = cells[idx] ?? '';
+      }
     });
-    const name = (row.name || row.scenario || row.Scenario || `Scenario ${i}`).trim();
-    const role = (row.role || row.Role || '').trim() || undefined;
-    const expStr = (row.expectedStatus || row.expected_status || row.status || '').trim();
+    const name = (rowLower.name || rowLower.scenario || `Scenario ${i}`).trim();
+    const role = (rowLower.role || '').trim() || undefined;
+    const expStr = (rowLower.expectedstatus || rowLower.expected_status || rowLower.status || '').trim();
     const expNum = expStr ? Number(expStr) : Number.NaN;
+    const testId = (rowLower['test id #'] || rowLower['test id'] || rowLower.testid || '').trim() || undefined;
+    const testedAt = (rowLower['test date/time'] || rowLower.testedat || rowLower.date || '').trim() || undefined;
+    const platform = (rowLower.platform || '').trim() || undefined;
+    const description = (rowLower.description || '').trim() || undefined;
+    const expected = (rowLower.expected || '').trim() || undefined;
+    const result = parseResultStatus(rowLower.result);
+    const label = (rowLower.label || '').trim() || undefined;
+    const testNote = (rowLower['test note'] || rowLower.testnote || '').trim() || undefined;
+    const pic = (rowLower.pic || '').trim() || undefined;
+    const comment = (rowLower.comment || '').trim() || undefined;
+
     const variables: Record<string, string> = {};
     for (const [k, v] of Object.entries(row)) {
-      if (['name', 'scenario', 'Scenario', 'role', 'Role', 'expectedStatus', 'expected_status', 'status'].includes(k)) {
+      if (reservedKeys.has(k.trim().toLowerCase())) {
         continue;
       }
       variables[k] = v;
@@ -245,6 +277,16 @@ export function parseScenariosFromText(
       enabled: true,
       variables,
       ...(Number.isFinite(expNum) && expNum > 0 ? { expectedStatus: expNum } : {}),
+      ...(testId ? { testId } : {}),
+      ...(testedAt ? { testedAt } : {}),
+      ...(platform ? { platform } : {}),
+      ...(description ? { description } : {}),
+      ...(expected ? { expected } : {}),
+      ...(result ? { result } : {}),
+      ...(label ? { label } : {}),
+      ...(testNote ? { testNote } : {}),
+      ...(pic ? { pic } : {}),
+      ...(comment ? { comment } : {}),
     });
   }
   return out;
@@ -274,4 +316,99 @@ export function exportTestRunCsv(run: TestRun): string {
     csvCell(r.comment ?? r.error ?? ''),
   ]);
   return [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
+}
+
+const QA_RESULT_LABEL: Record<string, string> = {
+  passed: 'Pass',
+  failed: 'Fail',
+  blocked: 'Blocked',
+  retest: 'Retest',
+  untested: 'Untested',
+};
+
+export function exportScenariosQaCsv(scenarios: readonly TestScenario[]): string {
+  const header = [
+    'Test ID #',
+    'Test Date/Time',
+    'Platform',
+    'Scenario',
+    'Description',
+    'Expected',
+    'Result',
+    'Label',
+    'Test Note',
+    'PIC',
+    'Attachment',
+    'Comment',
+  ];
+  const rows = scenarios.map((s) => {
+    const imgs = upsertScenarioEvidenceImages([], s.evidenceImages ?? []);
+    const attachmentText = imgs
+      .map((img) => `${normalizeEvidenceStage(img.stage).toUpperCase()}: ${img.name}`)
+      .join(' | ');
+    return [
+      csvCell(s.testId ?? ''),
+      csvCell(s.testedAt ?? ''),
+      csvCell(s.platform ?? ''),
+      csvCell(s.name),
+      csvCell(s.description ?? ''),
+      csvCell(s.expected ?? ''),
+      csvCell(s.result ? QA_RESULT_LABEL[s.result] ?? s.result : ''),
+      csvCell(s.label ?? ''),
+      csvCell(s.testNote ?? ''),
+      csvCell(s.pic ?? ''),
+      csvCell(attachmentText),
+      csvCell(s.comment ?? ''),
+    ];
+  });
+  return [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
+}
+
+export function normalizeEvidenceStage(stage?: TestEvidenceImage['stage']): 'before' | 'after' {
+  return stage === 'before' ? 'before' : 'after';
+}
+
+/**
+ * Maintain strictly at most 2 evidence slots: [before?, after?].
+ * Attaching a 'before' image replaces any previous 'before' image;
+ * attaching an 'after' (or legacy 'result'/undefined) image replaces any previous 'after' image.
+ */
+export function upsertScenarioEvidenceImage(
+  existing: readonly TestEvidenceImage[] | undefined,
+  incoming: TestEvidenceImage,
+): TestEvidenceImage[] {
+  const slot = normalizeEvidenceStage(incoming.stage);
+  const normalizedIncoming: TestEvidenceImage = { ...incoming, stage: slot };
+  let before: TestEvidenceImage | undefined;
+  let after: TestEvidenceImage | undefined;
+
+  for (const img of existing ?? []) {
+    if (normalizeEvidenceStage(img.stage) === 'before') {
+      before = { ...img, stage: 'before' };
+    } else {
+      after = { ...img, stage: 'after' };
+    }
+  }
+
+  if (slot === 'before') {
+    before = normalizedIncoming;
+  } else {
+    after = normalizedIncoming;
+  }
+
+  const out: TestEvidenceImage[] = [];
+  if (before) out.push(before);
+  if (after) out.push(after);
+  return out;
+}
+
+export function upsertScenarioEvidenceImages(
+  existing: readonly TestEvidenceImage[] | undefined,
+  incomingList: readonly TestEvidenceImage[],
+): TestEvidenceImage[] {
+  let acc = existing ? [...existing] : [];
+  for (const img of incomingList) {
+    acc = upsertScenarioEvidenceImage(acc, img);
+  }
+  return acc;
 }

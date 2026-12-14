@@ -2244,7 +2244,6 @@ impl Mcp {
 
     fn tool_attach_scenario_image(&self, args: Value) -> Value {
         const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_IMAGES_PER_SCENARIO: usize = 5;
 
         let Some(scenario_id) = args
             .get("scenarioId")
@@ -2350,11 +2349,10 @@ impl Mcp {
             .as_deref()
         {
             Some("before") => "before",
-            Some("after") => "after",
-            Some("result") | None => "result",
+            Some("after") | Some("result") | None => "after",
             Some(other) => {
                 return tool_error(format!(
-                    "Invalid stage '{other}'. Use 'before', 'after', or 'result'."
+                    "Invalid stage '{other}'. Use 'before' or 'after'."
                 ));
             }
         };
@@ -2389,10 +2387,30 @@ impl Mcp {
         let Some(list) = arr.as_array_mut() else {
             return tool_error("Invalid evidenceImages field.".into());
         };
-        if list.len() >= MAX_IMAGES_PER_SCENARIO {
-            list.remove(0);
+        let mut before_img: Option<Value> = None;
+        let mut after_img: Option<Value> = None;
+        for existing in list.drain(..) {
+            let existing_stage = existing
+                .get("stage")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase);
+            if existing_stage.as_deref() == Some("before") {
+                before_img = Some(existing);
+            } else {
+                after_img = Some(existing);
+            }
         }
-        list.push(img_obj.clone());
+        if stage == "before" {
+            before_img = Some(img_obj.clone());
+        } else {
+            after_img = Some(img_obj.clone());
+        }
+        if let Some(b) = before_img {
+            list.push(b);
+        }
+        if let Some(a) = after_img {
+            list.push(a);
+        }
         let total = list.len();
         drop(guard);
 
@@ -2964,7 +2982,7 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "imagePath": { "type": "string", "description": "Local file path to PNG/JPG/WebP/GIF screenshot (max 2 MiB)." },
                         "imageBase64": { "type": "string", "description": "Base64-encoded image or data:image/... URL if not using imagePath." },
                         "name": { "type": "string", "description": "Optional display filename for the attachment." },
-                        "stage": { "type": "string", "enum": ["before", "after", "result"], "default": "result", "description": "Whether this screenshot represents 'before', 'after', or 'result'." }
+                        "stage": { "type": "string", "enum": ["before", "after"], "default": "after", "description": "Slot for this screenshot: 'before' or 'after' (replaces existing image in the same slot; max 2 images per scenario)." }
                     }
                 },
                 "annotations": { "readOnlyHint": false }
@@ -3711,6 +3729,44 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/png;base64,")
         );
+
+        // Attach 'before' twice: first adds before (total 2), second replaces before (still 2, ordered [before, after]).
+        for (req_id, fname) in [(131, "before-1.png"), (132, "before-2.png")] {
+            let res = client
+                .post(&endpoint)
+                .bearer_auth(&token)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "attach_scenario_image",
+                        "arguments": {
+                            "scenarioId": scn_id,
+                            "imagePath": ss_path.to_string_lossy().to_string(),
+                            "name": fname,
+                            "stage": "before"
+                        }
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(res["result"]["isError"], false, "before attach={res}");
+            assert_eq!(res["result"]["structuredContent"]["imageCount"], 2);
+        }
+        {
+            let guard = mcp.workspace.read().unwrap();
+            let imgs = guard.test_scenarios[0]["evidenceImages"].as_array().unwrap();
+            assert_eq!(imgs.len(), 2);
+            assert_eq!(imgs[0]["stage"], "before");
+            assert_eq!(imgs[0]["name"], "before-2.png");
+            assert_eq!(imgs[1]["stage"], "after");
+            assert_eq!(imgs[1]["name"], "login-failed.png");
+        }
 
         // Per-tool toggle: disable send_http_request individually while keeping others active.
         let toggled = mcp

@@ -192,6 +192,17 @@ export interface TestScenario {
   expectedStatus?: number;
   tags?: string[];
   evidenceImages?: TestEvidenceImage[];
+  // Optional QA sheet fields (shown/edited on demand)
+  testId?: string;
+  testedAt?: string;
+  platform?: string;
+  description?: string;
+  expected?: string;
+  result?: TestStatus;
+  label?: string;
+  testNote?: string;
+  pic?: string;
+  comment?: string;
 }
 
 export interface TestCase {
