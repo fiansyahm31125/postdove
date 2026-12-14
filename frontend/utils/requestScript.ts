@@ -25,7 +25,6 @@ export const DEFAULT_PRE_REQUEST_SCRIPT = `// Default Pre-request Script
 const now = new Date();
 const today = now.toISOString().slice(0, 10);
 if (pw.env.hasScope) {
-  pw.env.set("timestamp", String(Math.floor(now.getTime() / 1000)));
   if (!pw.env.get("endDate")) pw.env.set("endDate", today);
 }
 const token = pw.env.get("token") || pw.env.get("accessToken");
@@ -53,7 +52,6 @@ const endDate = now.toISOString().slice(0, 10);
 const weekAgo = new Date(now.getTime() - 7 * 86400000).toISOString().slice(0, 10);
 
 if (pw.env.hasScope) {
-  pw.env.set("timestamp", String(Math.floor(now.getTime() / 1000)));
   if (!pw.env.get("startDate")) pw.env.set("startDate", weekAgo);
   if (!pw.env.get("endDate")) pw.env.set("endDate", endDate);
   if (!pw.env.get("utc")) pw.env.set("utc", "7");

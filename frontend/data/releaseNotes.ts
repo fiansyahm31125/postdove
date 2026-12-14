@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.17',
+    title: 'Stop Auto-Creating timestamp Variable',
+    date: '2026-12-14',
+    summary: 'Default pre-request scripts no longer automatically write a timestamp variable into collection or environment variables.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Removed automatic pw.env.set("timestamp", ...) from DEFAULT_PRE_REQUEST_SCRIPT and VOC_PRE_REQUEST_EXAMPLE so collection variables stay clean.',
+      },
+    ],
+  },
+  {
     version: '0.2.16',
     title: 'Rename Collection & MCP rename_collection Tool',
     date: '2026-12-14',
