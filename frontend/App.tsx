@@ -2283,18 +2283,8 @@ export default function App({
         {/* Flexible Window Drag Area */}
         <div data-tauri-drag-region className="flex-1 self-stretch min-w-[8px]" />
 
-        {/* Right: Web Mode + Command Palette + Environment Selector + Window Controls */}
+        {/* Right: Command Palette + Environment Selector + Window Controls */}
         <div className={`flex items-center gap-1.5 shrink-0 ${isTauri() ? 'h-full' : ''}`}>
-          <WebModeControl />
-          {webMirror && !isTauri() && (
-            <span
-              title="Terhubung langsung ke PostDove Desktop (Web Mode Mirror)"
-              className="inline-flex items-center gap-1.5 h-[28px] px-2 rounded-[4px] border border-ui-green/40 bg-ui-green/12 text-[11px] font-medium text-ui-green whitespace-nowrap"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-ui-green" aria-hidden="true" />
-              Mirror · Desktop
-            </span>
-          )}
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -3113,6 +3103,8 @@ export default function App({
           <div className="flex-1 min-w-0 h-full overflow-hidden">
             <HistoryView
               history={history}
+              folders={folders}
+              requests={requests}
               onClearHistory={() => { if (history.length) { markChange("Clear history"); setHistory([]); } }}
               onOpenRequest={(reqId) => {
                 if (requests.some((r) => r.id === reqId)) {
@@ -3375,6 +3367,17 @@ export default function App({
               className={`h-3 w-3 text-ui-muted transition-transform ${sharingMenuOpen ? 'rotate-180' : ''}`}
             />
           </button>
+
+          <WebModeControl />
+          {webMirror && !isTauri() && (
+            <span
+              title="Terhubung langsung ke PostDove Desktop (Web Mode Mirror)"
+              className="inline-flex shrink-0 items-center gap-1.5 h-[20px] px-2 rounded-[4px] border border-ui-green/40 bg-ui-green/12 text-[11px] font-medium text-ui-green whitespace-nowrap"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-ui-green" aria-hidden="true" />
+              Mirror · Desktop
+            </span>
+          )}
 
           {activeScreen === 'workbench' && !isCompactViewport && (
             <button

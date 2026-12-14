@@ -1,25 +1,61 @@
 import { useMemo, useState } from 'react';
 import { Clock, ExternalLink, Search, Trash2 } from 'lucide-react';
-import type { HistoryEntry, HttpMethod } from '../types/api';
+import type { ApiRequest, CollectionFolder, HistoryEntry, HttpMethod } from '../types/api';
 import { formatBytes } from '../utils/httpUtils';
+import { folderAncestors } from '../utils/folderTree';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 import { JsonViewer } from './JsonViewer';
 
 interface HistoryViewProps {
   history: HistoryEntry[];
+  folders?: CollectionFolder[];
+  requests?: ApiRequest[];
   onClearHistory: () => void;
   onOpenRequest: (requestId: string) => void;
 }
 
-export function HistoryView({ history, onClearHistory, onOpenRequest }: HistoryViewProps) {
+export function HistoryView({
+  history,
+  folders = [],
+  requests = [],
+  onClearHistory,
+  onOpenRequest,
+}: HistoryViewProps) {
   const [search, setSearch] = useState('');
+  const [collectionFilter, setCollectionFilter] = useState<string>('ALL');
   const [methodFilter, setMethodFilter] = useState<'ALL' | HttpMethod>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | '2xx' | '4xx' | '5xx'>('ALL');
   const [selectedId, setSelectedId] = useState<string | null>(history[0]?.id || null);
 
+  const { folderById, requestFolderById, collectionOptions } = useMemo(() => {
+    const fMap = new Map(folders.map((folder) => [folder.id, folder]));
+    const rMap = new Map(requests.map((req) => [req.id, req.folderId]));
+    const options = folders.map((folder) => {
+      const ancestors = folderAncestors(folder.id, fMap);
+      const path = [...ancestors, folder].map((f) => f.name).join(' / ');
+      return { id: folder.id, label: path };
+    });
+    return { folderById: fMap, requestFolderById: rMap, collectionOptions: options };
+  }, [folders, requests]);
+
+  const getEntryFolderInfo = (requestId: string) => {
+    const folderId = requestFolderById.get(requestId);
+    if (!folderId) return null;
+    const folder = folderById.get(folderId);
+    if (!folder) return null;
+    const ancestors = folderAncestors(folderId, folderById);
+    const chainIds = new Set([...ancestors.map((a) => a.id), folder.id]);
+    const path = [...ancestors, folder].map((f) => f.name).join(' / ');
+    return { folderId, path, chainIds };
+  };
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return history.filter((item) => {
+      const info = getEntryFolderInfo(item.requestId);
+      if (collectionFilter !== 'ALL') {
+        if (!info || !info.chainIds.has(collectionFilter)) return false;
+      }
       if (methodFilter !== 'ALL' && item.method !== methodFilter) return false;
       if (statusFilter === '2xx' && (item.response.status < 200 || item.response.status >= 300))
         return false;
@@ -31,13 +67,15 @@ export function HistoryView({ history, onClearHistory, onOpenRequest }: HistoryV
       return (
         item.requestName.toLowerCase().includes(q) ||
         item.resolvedUrl.toLowerCase().includes(q) ||
-        String(item.response.status).includes(q)
+        String(item.response.status).includes(q) ||
+        (info?.path.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [history, search, methodFilter, statusFilter]);
+  }, [history, search, collectionFilter, methodFilter, statusFilter, folderById, requestFolderById]);
 
   const selectedEntry =
     filtered.find((h) => h.id === selectedId) || filtered[0] || null;
+  const selectedEntryFolder = selectedEntry ? getEntryFolderInfo(selectedEntry.requestId) : null;
 
   return (
     <div className="flex h-full min-h-0 bg-ui-canvas">
@@ -70,10 +108,26 @@ export function HistoryView({ history, onClearHistory, onOpenRequest }: HistoryV
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search URL, name, or status..."
+              placeholder="Search URL, name, collection, or status..."
               className="w-full h-[28px] pl-8 pr-2.5 bg-ui-canvas border border-ui-border rounded-[4px] text-[12px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
             />
           </div>
+
+          {collectionOptions.length > 0 && (
+            <select
+              aria-label="Filter by collection"
+              value={collectionFilter}
+              onChange={(e) => setCollectionFilter(e.target.value)}
+              className="w-full h-[26px] px-2 bg-ui-canvas border border-ui-border rounded-[4px] text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
+            >
+              <option value="ALL">All Collections</option>
+              {collectionOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          )}
 
           <div className="flex items-center gap-1.5">
             <select
@@ -114,6 +168,7 @@ export function HistoryView({ history, onClearHistory, onOpenRequest }: HistoryV
           ) : (
             filtered.map((item) => {
               const isSelected = selectedEntry?.id === item.id;
+              const entryFolder = getEntryFolderInfo(item.requestId);
               const statusStyle = item.response.error
                 ? { text: 'text-ui-danger', bg: 'bg-ui-danger/12' }
                 : getStatusColorClasses(item.response.status);
@@ -152,6 +207,11 @@ export function HistoryView({ history, onClearHistory, onOpenRequest }: HistoryV
                   <div className="mt-1 font-mono text-[11px] text-ui-secondary truncate">
                     {item.resolvedUrl}
                   </div>
+                  {entryFolder && (
+                    <div className="mt-0.5 text-[10.5px] text-ui-muted truncate" title={entryFolder.path}>
+                      {entryFolder.path}
+                    </div>
+                  )}
                   <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-ui-muted tabular-nums">
                     <span>{timeStr}</span>
                     <span>
@@ -177,7 +237,15 @@ export function HistoryView({ history, onClearHistory, onOpenRequest }: HistoryV
                     {selectedEntry.resolvedUrl}
                   </span>
                 </div>
-                <div className="mt-1 flex items-center gap-3 text-[11px] text-ui-secondary font-mono tabular-nums">
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ui-secondary font-mono tabular-nums">
+                  {selectedEntryFolder && (
+                    <>
+                      <span className="truncate max-w-[240px]" title={selectedEntryFolder.path}>
+                        Collection: {selectedEntryFolder.path}
+                      </span>
+                      <span>·</span>
+                    </>
+                  )}
                   <span>Env: {selectedEntry.environmentName}</span>
                   <span>·</span>
                   <span>

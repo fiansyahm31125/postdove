@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.15',
+    title: 'History Collection Search & Footer Web Mode',
+    date: '2026-12-14',
+    summary: 'Added collection filtering and search to Execution History, and moved the Web Mode toggle into the bottom status bar next to Sharing.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added an All Collections filter dropdown and collection/folder path matching in Execution History search (including nested subfolders).',
+      },
+      {
+        category: 'improved',
+        text: 'Moved the Web Mode toggle, localhost port badge, and Mirror · Desktop indicator from the top header to the bottom status bar inline with Sharing.',
+      },
+    ],
+  },
+  {
     version: '0.2.14',
     title: 'Local Web Mode Mirror',
     date: '2026-12-14',
