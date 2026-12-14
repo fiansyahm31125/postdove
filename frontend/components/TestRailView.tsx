@@ -1687,6 +1687,13 @@ export function TestRailView({
                         evidenceImages: normalizedImages.filter((img) => img.stage !== stage),
                       });
                     };
+                    const updateSlotCaption = (stage: 'before' | 'after', caption: string) => {
+                      updateScn({
+                        evidenceImages: normalizedImages.map((img) =>
+                          img.stage === stage ? { ...img, caption: caption || undefined } : img
+                        ),
+                      });
+                    };
 
                     const resultBadgeCls = scn.result
                       ? STATUS_BADGE[scn.result].cls
@@ -1737,6 +1744,7 @@ export function TestRailView({
                             className="h-[30px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink focus:outline-none focus:border-ui-accent"
                           >
                             <option value="">Jenis...</option>
+                            <option value="Implementasi">Implementasi</option>
                             <option value="Optimasi">Optimasi</option>
                             <option value="Refaktor">Refaktor</option>
                             <option value="Fix Bug">Fix Bug</option>
@@ -2046,6 +2054,13 @@ export function TestRailView({
                                           <Trash2 className="w-3 h-3" />
                                         </button>
                                       </div>
+                                      <input
+                                        type="text"
+                                        value={img.caption ?? ''}
+                                        placeholder={`Catatan ${stage === 'before' ? 'Before' : 'After'} (opsional)...`}
+                                        onChange={(e) => updateSlotCaption(stage, e.target.value)}
+                                        className="w-full h-[24px] px-1.5 border-t border-ui-border bg-ui-canvas text-[10.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:bg-ui-surface"
+                                      />
                                     </>
                                   ) : (
                                     <label className="h-[121px] flex flex-col items-center justify-center gap-1.5 p-2 text-center cursor-pointer hover:bg-ui-elevated/40 transition-colors">
@@ -2689,24 +2704,41 @@ export function TestRailView({
                   <img
                     src={previewPair.before.dataUrl}
                     alt={previewPair.before.name}
-                    className="max-h-[72dvh] w-full object-contain rounded border border-ui-amber/40 bg-black/20"
+                    className="max-h-[70dvh] w-full object-contain rounded border border-ui-amber/40 bg-black/20"
                   />
+                  {previewPair.before.caption && (
+                    <p className="text-[11.5px] text-ui-secondary bg-ui-canvas px-2.5 py-1.5 rounded border border-ui-border">
+                      {previewPair.before.caption}
+                    </p>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <div className="text-[11px] font-semibold uppercase text-ui-green">After · {previewPair.after.name}</div>
                   <img
                     src={previewPair.after.dataUrl}
                     alt={previewPair.after.name}
-                    className="max-h-[72dvh] w-full object-contain rounded border border-ui-green/40 bg-black/20"
+                    className="max-h-[70dvh] w-full object-contain rounded border border-ui-green/40 bg-black/20"
                   />
+                  {previewPair.after.caption && (
+                    <p className="text-[11.5px] text-ui-secondary bg-ui-canvas px-2.5 py-1.5 rounded border border-ui-border">
+                      {previewPair.after.caption}
+                    </p>
+                  )}
                 </div>
               </div>
             ) : (
-              <img
-                src={previewImage.dataUrl}
-                alt={previewImage.name}
-                className="max-h-[78dvh] max-w-[86vw] object-contain rounded border border-ui-border bg-black/20"
-              />
+              <div className="space-y-1.5">
+                <img
+                  src={previewImage.dataUrl}
+                  alt={previewImage.name}
+                  className="max-h-[76dvh] max-w-[86vw] object-contain rounded border border-ui-border bg-black/20"
+                />
+                {previewImage.caption && (
+                  <p className="text-[12px] text-ui-secondary bg-ui-canvas px-3 py-1.5 rounded border border-ui-border">
+                    {previewImage.caption}
+                  </p>
+                )}
+              </div>
             )}
           </div>
         )}

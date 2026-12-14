@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.24',
+    title: 'Before/After Image Captions & Implementasi Category',
+    date: '2026-12-14',
+    summary: 'Added optional per-image captions below Before and After screenshots (including side-by-side comparison preview and MCP support) plus Implementasi option in Jenis.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added optional caption inputs below each Before and After screenshot in TestRail, displayed in both the Scenario card and the full-size Compare modal (also supported via MCP attach_scenario_image caption argument).',
+      },
+      {
+        category: 'improved',
+        text: 'Added Implementasi to the Jenis selector alongside Optimasi, Refaktor, Fix Bug, and Testing.',
+      },
+    ],
+  },
+  {
     version: '0.2.23',
     title: 'TestRail File/Link Attachments & Jenis (Optimasi / Refaktor / Fix Bug / Testing)',
     date: '2026-12-14',

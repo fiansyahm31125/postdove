@@ -2866,14 +2866,23 @@ impl Mcp {
             }
         };
 
+        let caption = args
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let img_obj = json!({
+        let mut img_obj = json!({
             "id": generate_id("img", seq),
             "name": name,
             "dataUrl": data_url,
             "addedAt": now_ms().to_string(),
             "stage": stage
         });
+        if let Some(cap) = caption {
+            img_obj["caption"] = Value::String(cap.to_owned());
+        }
 
         let mut guard = match self.workspace.write() {
             Ok(g) => g,
@@ -3679,7 +3688,7 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "testId": { "type": "string", "description": "Optional QA Test ID (e.g. L-P02)." },
                         "testedAt": { "type": "string", "description": "Optional test date/time." },
                         "platform": { "type": "string", "description": "Optional platform (e.g. InAct Web, API)." },
-                        "category": { "type": "string", "description": "Optional context/type (Jenis): Optimasi, Refaktor, Fix Bug, Testing." },
+                        "category": { "type": "string", "description": "Optional context/type (Jenis): Implementasi, Optimasi, Refaktor, Fix Bug, Testing." },
                         "description": { "type": "string", "description": "Optional test steps / description." },
                         "expected": { "type": "string", "description": "Optional expected behavior." },
                         "result": { "type": "string", "enum": ["passed", "failed", "blocked", "retest", "untested", "Pass", "Fail"], "description": "Optional QA result status." },
@@ -3708,7 +3717,7 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "testId": { "type": "string" },
                         "testedAt": { "type": "string" },
                         "platform": { "type": "string" },
-                        "category": { "type": "string", "description": "Optional context/type (Jenis): Optimasi, Refaktor, Fix Bug, Testing." },
+                        "category": { "type": "string", "description": "Optional context/type (Jenis): Implementasi, Optimasi, Refaktor, Fix Bug, Testing." },
                         "description": { "type": "string" },
                         "expected": { "type": "string" },
                         "result": { "type": "string", "enum": ["passed", "failed", "blocked", "retest", "untested", "Pass", "Fail", ""] },
@@ -3745,7 +3754,8 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "imagePath": { "type": "string", "description": "Local file path to PNG/JPG/WebP/GIF screenshot (max 2 MiB)." },
                         "imageBase64": { "type": "string", "description": "Base64-encoded image or data:image/... URL if not using imagePath." },
                         "name": { "type": "string", "description": "Optional display filename for the attachment." },
-                        "stage": { "type": "string", "enum": ["before", "after"], "default": "after", "description": "Slot for this screenshot: 'before' or 'after' (replaces existing image in the same slot; max 2 images per scenario)." }
+                        "stage": { "type": "string", "enum": ["before", "after"], "default": "after", "description": "Slot for this screenshot: 'before' or 'after' (replaces existing image in the same slot; max 2 images per scenario)." },
+                        "caption": { "type": "string", "description": "Optional short note/caption describing this Before or After screenshot." }
                     }
                 },
                 "annotations": { "readOnlyHint": false }

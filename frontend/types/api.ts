@@ -180,6 +180,7 @@ export interface TestEvidenceImage {
   dataUrl: string;
   addedAt: string;
   stage?: 'before' | 'after' | 'result';
+  caption?: string;
 }
 
 export interface TestScenarioAttachment {
