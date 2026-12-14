@@ -172,6 +172,60 @@ export interface RunnerExecutionItem {
   error?: string;
 }
 
+export type TestStatus = 'passed' | 'failed' | 'blocked' | 'retest' | 'untested';
+
+export interface TestScenario {
+  id: string;
+  folderId: string;
+  name: string;
+  role?: string;
+  enabled: boolean;
+  variables: Record<string, string>;
+  expectedStatus?: number;
+  tags?: string[];
+}
+
+export interface TestCase {
+  id: string;
+  sectionId: string;
+  title: string;
+  priority: 'low' | 'medium' | 'high' | 'critical';
+  preconditions?: string;
+  requestId?: string;
+  expectedResult?: string;
+}
+
+export interface TestRunResultItem {
+  id: string;
+  testCaseId?: string;
+  requestId: string;
+  requestName: string;
+  method: HttpMethod;
+  resolvedUrl: string;
+  scenarioId?: string;
+  scenarioName?: string;
+  role?: string;
+  status: TestStatus;
+  httpStatus: number | null;
+  statusText: string;
+  durationMs: number;
+  sizeBytes: number;
+  passedCount: number;
+  failedCount: number;
+  assertionResults: AssertionResult[];
+  error?: string;
+  comment?: string;
+}
+
+export interface TestRun {
+  id: string;
+  name: string;
+  folderId: string;
+  createdAt: string;
+  environmentName: string;
+  results: TestRunResultItem[];
+}
+
 export interface McpLogEntry {
   id: string;
   timestampMs: number;

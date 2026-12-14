@@ -30,6 +30,7 @@ const WRITE_TOOLS: &[&str] = &[
     "create_request",
     "update_request",
     "set_environment_variable",
+    "create_scenario",
 ];
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -115,6 +116,8 @@ pub struct WorkspaceSnapshot {
     pub active_env_id: String,
     #[serde(default)]
     pub active_request_id: Option<String>,
+    #[serde(default)]
+    pub test_scenarios: Vec<Value>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1653,6 +1656,26 @@ impl Mcp {
                     "environments": build_environment_list(&workspace, include_values, mask_secrets)
                 }))
             }
+            "list_scenarios" => {
+                let folder_filter = args.get("folderId").and_then(Value::as_str);
+                let workspace = match self.workspace.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => return tool_error("Workspace unavailable".into()),
+                };
+                let items: Vec<Value> = workspace
+                    .test_scenarios
+                    .iter()
+                    .filter(|scn| match folder_filter {
+                        Some(fid) => scn["folderId"].as_str() == Some(fid),
+                        None => true,
+                    })
+                    .cloned()
+                    .collect();
+                tool_ok(json!({
+                    "count": items.len(),
+                    "scenarios": items
+                }))
+            }
             "send_saved_request" => self.tool_send_saved_request(args).await,
             "send_http_request" => self.tool_send_http_request(args).await,
             "create_collection" => self.tool_create_collection(args),
@@ -1660,6 +1683,7 @@ impl Mcp {
             "create_request" => self.tool_create_request(args),
             "update_request" => self.tool_update_request(args),
             "set_environment_variable" => self.tool_set_environment_variable(args),
+            "create_scenario" => self.tool_create_scenario(args),
             _ => tool_error(format!("Unknown tool: {name}")),
         }
     }
@@ -2152,6 +2176,70 @@ impl Mcp {
         tool_ok(json!({ "updated": true, "collection": updated_obj }))
     }
 
+    fn tool_create_scenario(&self, args: Value) -> Value {
+        let Some(name) = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            return tool_error("Missing required argument: name".into());
+        };
+        let role = args
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
+        let expected_status = args.get("expectedStatus").and_then(Value::as_u64);
+        let variables = args
+            .get("variables")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let folder_id = args
+            .get("folderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                guard
+                    .folders
+                    .first()
+                    .and_then(|f| f["id"].as_str().map(ToOwned::to_owned))
+            })
+            .unwrap_or_else(|| "global".to_owned());
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let new_id = generate_id("scn", seq);
+        let mut scn_obj = json!({
+            "id": new_id,
+            "folderId": folder_id,
+            "name": name,
+            "enabled": true,
+            "variables": Value::Object(variables),
+        });
+        if let Some(r) = role {
+            scn_obj["role"] = Value::String(r.to_owned());
+        }
+        if let Some(exp) = expected_status {
+            scn_obj["expectedStatus"] = Value::Number(exp.into());
+        }
+        guard.test_scenarios.push(scn_obj.clone());
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "create_scenario", "scenario": scn_obj }),
+        );
+        tool_ok(json!({ "created": true, "scenario": scn_obj }))
+    }
+
     fn tool_create_request(&self, args: Value) -> Value {
         let Some(name) = args
             .get("name")
@@ -2524,6 +2612,18 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
             "annotations": { "readOnlyHint": true }
         }),
         json!({
+            "name": "list_scenarios",
+            "description": "List TestRail-style test scenarios (role, email, password, expectedStatus, variables) in PostDove.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "folderId": { "type": "string", "description": "Optional collection/folder ID filter." }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
             "name": "send_saved_request",
             "description": "Execute a saved PostDove request using the active (or specified) environment and collection variables, recording the call in History.",
             "inputSchema": {
@@ -2655,6 +2755,23 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "value": { "type": "string" },
                         "environmentId": { "type": "string" },
                         "isSecret": { "type": "boolean", "default": false }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "create_scenario",
+                "description": "Create a TestRail-style test scenario (role, email, password, expectedStatus, variables) in PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": { "type": "string", "description": "Scenario name (e.g. Admin Valid, Wrong Password)." },
+                        "role": { "type": "string", "description": "Optional role label (e.g. admin, staff, guest)." },
+                        "folderId": { "type": "string", "description": "Optional collection/folder ID." },
+                        "variables": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "expectedStatus": { "type": "integer", "description": "Optional expected HTTP status code." }
                     }
                 },
                 "annotations": { "readOnlyHint": false }
@@ -2934,6 +3051,7 @@ mod tests {
             })],
             active_env_id: "env1".into(),
             active_request_id: Some("r1".into()),
+            test_scenarios: vec![],
         });
 
         let status = mcp.start_on_port(Some(0)).await.unwrap();
@@ -2974,7 +3092,7 @@ mod tests {
         // Self-test performs initialize + tools/list with auth.
         let self_test = mcp.self_test().await.unwrap();
         assert!(self_test.ok);
-        assert_eq!(self_test.tool_count, 6);
+        assert_eq!(self_test.tool_count, 7);
 
         // list_environments masks secret variables by default.
         let env_call = client
@@ -3311,6 +3429,58 @@ mod tests {
             .unwrap();
         assert_eq!(missing_rename["result"]["isError"], true);
 
+        // create_scenario & list_scenarios work when allow_write = true.
+        let created_scn = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 139,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_scenario",
+                    "arguments": {
+                        "name": "Admin Login",
+                        "role": "admin",
+                        "folderId": col_id,
+                        "variables": {"email": "admin@demo.com", "password": "secret"},
+                        "expectedStatus": 200
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(created_scn["result"]["isError"], false, "created_scn={created_scn}");
+        assert_eq!(
+            created_scn["result"]["structuredContent"]["scenario"]["role"],
+            "admin"
+        );
+
+        let listed_scn = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 140,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_scenarios",
+                    "arguments": {"folderId": col_id}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(listed_scn["result"]["isError"], false);
+        assert_eq!(listed_scn["result"]["structuredContent"]["count"], 1);
+
         // Per-tool toggle: disable send_http_request individually while keeping others active.
         let toggled = mcp
             .update_config(McpConfigPatch {
@@ -3328,7 +3498,7 @@ mod tests {
         assert!(toggled.allow_write);
 
         let after_toggle_test = mcp.self_test().await.unwrap();
-        assert_eq!(after_toggle_test.tool_count, 10);
+        assert_eq!(after_toggle_test.tool_count, 12);
 
         let disabled_call = client
             .post(&endpoint)

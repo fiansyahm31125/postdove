@@ -2,22 +2,36 @@ import { type OperationResult } from './OperationResultDialog';
 import { executeDesktop } from '../main';
 import { useMemo, useState } from 'react';
 import {
+  Ban,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
   Download,
   ExternalLink,
+  FileSpreadsheet,
   Folder,
+  History,
   Loader2,
   Play,
+  Plus,
   RotateCcw,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
   ApiEnvironment,
   ApiRequest,
+  AssertionResult,
   CollectionFolder,
-  RunnerExecutionItem,
+  TestCase,
+  TestRun,
+  TestRunResultItem,
+  TestScenario,
+  TestStatus,
 } from '../types/api';
 import {
   environmentForRequest,
@@ -28,12 +42,44 @@ import {
 } from '../utils/httpUtils';
 import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT, runRequestScript } from '../utils/requestScript';
 import { folderAncestors } from '../utils/folderTree';
+import {
+  applyScenarioToRequest,
+  computeTestRunSummary,
+  exportTestRunCsv,
+  mergeScenarioEnvironment,
+  parseScenariosFromText,
+} from '../utils/testScenarios';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
+
+type RunnerSubTab = 'execute' | 'cases' | 'runs';
+
+const STATUS_BADGE: Record<TestStatus, { label: string; cls: string }> = {
+  passed: { label: 'Passed', cls: 'bg-ui-green/15 text-ui-green border-ui-green/35' },
+  failed: { label: 'Failed', cls: 'bg-ui-danger/15 text-ui-danger border-ui-danger/35' },
+  blocked: { label: 'Blocked', cls: 'bg-ui-amber/15 text-ui-amber border-ui-amber/35' },
+  retest: { label: 'Retest', cls: 'bg-ui-sky/15 text-ui-sky border-ui-sky/35' },
+  untested: { label: 'Untested', cls: 'bg-ui-elevated text-ui-muted border-ui-border' },
+};
+
+const PRIORITY_BADGE: Record<TestCase['priority'], string> = {
+  critical: 'text-ui-danger border-ui-danger/40 bg-ui-danger/10',
+  high: 'text-ui-amber border-ui-amber/40 bg-ui-amber/10',
+  medium: 'text-ui-sky border-ui-sky/40 bg-ui-sky/10',
+  low: 'text-ui-muted border-ui-border bg-ui-elevated',
+};
 
 interface TestRunnerViewProps {
   folders: CollectionFolder[];
   requests: ApiRequest[];
   activeEnv: ApiEnvironment | undefined;
+  scenarios: TestScenario[];
+  onChangeScenarios: (next: TestScenario[] | ((prev: TestScenario[]) => TestScenario[])) => void;
+  testCases: TestCase[];
+  onChangeTestCases: (next: TestCase[] | ((prev: TestCase[]) => TestCase[])) => void;
+  testRuns: TestRun[];
+  onAddTestRun: (run: TestRun) => void;
+  onUpdateTestRun: (run: TestRun) => void;
+  onDeleteTestRun: (runId: string) => void;
   reportResult: (result: OperationResult) => void;
   onOpenRequest: (requestId: string) => void;
 }
@@ -42,21 +88,53 @@ export function TestRunnerView({
   folders,
   requests,
   activeEnv,
+  scenarios,
+  onChangeScenarios,
+  testCases,
+  onChangeTestCases,
+  testRuns,
+  onAddTestRun,
+  onUpdateTestRun,
+  onDeleteTestRun,
   reportResult,
   onOpenRequest,
 }: TestRunnerViewProps) {
+  const [subTab, setSubTab] = useState<RunnerSubTab>('execute');
   const [selectedFolderId, setSelectedFolderId] = useState<string>(folders[0]?.id || '');
+  const [runName, setRunName] = useState('');
   const [delayMs, setDelayMs] = useState<number>(100);
+  const [blockOnFail, setBlockOnFail] = useState<boolean>(false);
   const [running, setRunning] = useState(false);
-  const [results, setResults] = useState<RunnerExecutionItem[]>([]);
+  const [results, setResults] = useState<TestRunResultItem[]>([]);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
-  const [progressIndex, setProgressIndex] = useState<number>(0);
+  const [progressText, setProgressText] = useState<string>('');
+  const [selectedScenarioIds, setSelectedScenarioIds] = useState<Set<string> | null>(null);
 
-  const folderById = useMemo(() => new Map(folders.map(folder => [folder.id, folder])), [folders]);
+  // Scenarios & Cases tab state
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState(
+    'name,role,email,password,expectedStatus\nAdmin Valid,admin,admin@demo.com,Secret123!,200\nStaff Forbidden,staff,staff@demo.com,Staff123!,403\nWrong Password,admin,admin@demo.com,wrongpass,401'
+  );
+  const [newCaseTitle, setNewCaseTitle] = useState('');
+  const [newCasePriority, setNewCasePriority] = useState<TestCase['priority']>('medium');
+  const [newCaseRequestId, setNewCaseRequestId] = useState('');
+  const [newCaseExpected, setNewCaseExpected] = useState('');
+
+  // Test Runs tab state
+  const [activeRunId, setActiveRunId] = useState<string>(testRuns[0]?.id || '');
+  const [runStatusFilter, setRunStatusFilter] = useState<'all' | TestStatus>('all');
+  const [runRoleFilter, setRunRoleFilter] = useState<string>('all');
+
+  const folderById = useMemo(() => new Map(folders.map((folder) => [folder.id, folder])), [folders]);
+  const rootFolderId = useMemo(() => {
+    if (!selectedFolderId) return '';
+    return folderAncestors(selectedFolderId, folderById)[0]?.id ?? selectedFolderId;
+  }, [selectedFolderId, folderById]);
+
   const requestsByFolder = useMemo(() => {
     const grouped = new Map<string, ApiRequest[]>();
     for (const request of requests) {
-      const ids = [request.folderId, ...folderAncestors(request.folderId, folderById).map(folder => folder.id)];
+      const ids = [request.folderId, ...folderAncestors(request.folderId, folderById).map((folder) => folder.id)];
       for (const id of ids) {
         const group = grouped.get(id) ?? [];
         group.push(request);
@@ -65,16 +143,32 @@ export function TestRunnerView({
     }
     return grouped;
   }, [folderById, requests]);
+
   const targetRequests = requestsByFolder.get(selectedFolderId) ?? [];
 
-  const summary = useMemo(() => {
-    const total = results.length;
-    const passedAssertions = results.reduce((acc, r) => acc + r.passedCount, 0);
-    const failedAssertions = results.reduce((acc, r) => acc + r.failedCount, 0);
-    const totalLatency = results.reduce((acc, r) => acc + r.durationMs, 0);
-    const avgLatency = total > 0 ? Math.round(totalLatency / total) : 0;
-    return { total, passedAssertions, failedAssertions, avgLatency };
-  }, [results]);
+  const folderScenarios = useMemo(
+    () => scenarios.filter((s) => s.folderId === rootFolderId || s.folderId === selectedFolderId || s.folderId === 'global'),
+    [scenarios, rootFolderId, selectedFolderId]
+  );
+
+  const effectiveSelectedScenarioIds = useMemo(() => {
+    if (selectedScenarioIds !== null) return selectedScenarioIds;
+    return new Set(folderScenarios.filter((s) => s.enabled).map((s) => s.id));
+  }, [selectedScenarioIds, folderScenarios]);
+
+  const scenariosToRun = useMemo(
+    () => folderScenarios.filter((s) => effectiveSelectedScenarioIds.has(s.id)),
+    [folderScenarios, effectiveSelectedScenarioIds]
+  );
+
+  const folderCases = useMemo(() => {
+    const reqIds = new Set(targetRequests.map((r) => r.id));
+    return testCases.filter(
+      (tc) => tc.sectionId === selectedFolderId || tc.sectionId === rootFolderId || (tc.requestId && reqIds.has(tc.requestId))
+    );
+  }, [testCases, selectedFolderId, rootFolderId, targetRequests]);
+
+  const summary = useMemo(() => computeTestRunSummary(results), [results]);
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -85,179 +179,395 @@ export function TestRunnerView({
     });
   };
 
+  const toggleScenarioSelected = (id: string) => {
+    setSelectedScenarioIds((prev) => {
+      const base = prev ? new Set(prev) : new Set(folderScenarios.filter((s) => s.enabled).map((s) => s.id));
+      if (base.has(id)) base.delete(id);
+      else base.add(id);
+      return base;
+    });
+  };
+
   const handleRunCollection = async () => {
     if (running || targetRequests.length === 0) return;
+    const scenarioBatch: Array<TestScenario | undefined> = scenariosToRun.length > 0 ? scenariosToRun : [undefined];
+    const totalSteps = scenarioBatch.length * targetRequests.length;
+
     setRunning(true);
     setResults([]);
-    setProgressIndex(0);
+    setProgressText(`0/${totalSteps}`);
     setExpandedIds(new Set());
 
-    const collected: RunnerExecutionItem[] = [];
-    let runnerEnv = activeEnv ? { ...activeEnv, variables: [...activeEnv.variables] } : undefined;
-    const runnerCollectionVars = new Map<string, ApiEnvironment['variables']>();
+    const collected: TestRunResultItem[] = [];
+    let stepIndex = 0;
 
-    for (let i = 0; i < targetRequests.length; i++) {
-      let req = targetRequests[i];
-      const rootFolder = folderAncestors(req.folderId, folderById)[0]?.id ?? req.folderId;
-      if (req.collectionProfile && runnerCollectionVars.has(rootFolder)) {
-        req = { ...req, desktopVariables: runnerCollectionVars.get(rootFolder) };
-      }
-      setProgressIndex(i + 1);
-      try {
-        const mergeChanges = (changes: Map<string, string>) => {
-          if (!changes.size) return;
-          if (req.collectionProfile) {
-            const vars = [...(req.desktopVariables ?? [])];
-            for (const [key, value] of changes) {
-              if (!key.trim()) continue;
-              const idx = vars.findIndex((v) => v.key === key && v.enabled);
-              if (idx >= 0) vars[idx] = { ...vars[idx], currentValue: value };
-              else vars.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
-            }
-            req = { ...req, desktopVariables: vars };
-            runnerCollectionVars.set(rootFolder, vars);
-          } else if (runnerEnv) {
-            const vars = [...runnerEnv.variables];
-            for (const [key, value] of changes) {
-              if (!key.trim()) continue;
-              const idx = vars.findIndex((v) => v.key === key && v.enabled);
-              if (idx >= 0) vars[idx] = { ...vars[idx], currentValue: value };
-              else vars.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
-            }
-            runnerEnv = { ...runnerEnv, variables: vars };
-          }
-        };
-        const preScript = req.preRequestScript === undefined ? DEFAULT_PRE_REQUEST_SCRIPT : req.preRequestScript;
-        const preRes = await runRequestScript(preScript, environmentForRequest(req, runnerEnv), undefined, {
-          hasScope: Boolean(req.collectionProfile || runnerEnv),
-          onHttpRequest: async (httpReq) => {
-            const res = await executeDesktop(httpReq);
-            return { status: res.data.status, statusText: res.data.statusText, headers: res.data.headers, body: res.data.body, error: res.data.error };
-          },
-        });
-        mergeChanges(preRes.changes);
+    for (const scenario of scenarioBatch) {
+      // Isolate environment & collection variables per scenario so tokens/roles never bleed across scenarios.
+      let runnerEnv = mergeScenarioEnvironment(activeEnv, scenario);
+      const runnerCollectionVars = new Map<string, ApiEnvironment['variables']>();
+      let scenarioBlocked = false;
 
-        const resolved = resolveRequestPayload(req, runnerEnv);
-        const { ok, data } = await executeDesktop(resolved);
-        if (ok && !data.error) {
-          const postScript = req.postRequestScript === undefined ? DEFAULT_POST_REQUEST_SCRIPT : req.postRequestScript;
-          const postRes = await runRequestScript(
-            postScript,
-            environmentForRequest(req, runnerEnv),
-            { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
-            { hasScope: Boolean(req.collectionProfile || runnerEnv) }
-          );
-          mergeChanges(postRes.changes);
-        }
+      for (let i = 0; i < targetRequests.length; i++) {
+        stepIndex += 1;
+        setProgressText(`${stepIndex}/${totalSteps}`);
+        const baseReq = targetRequests[i];
+        const linkedCase = folderCases.find((tc) => tc.requestId === baseReq.id);
 
-        if (!ok || data.error) {
+        if (scenarioBlocked) {
           collected.push({
-            requestId: req.id,
-            requestName: req.name,
-            method: req.method,
-            resolvedUrl: resolved.url,
-            status: null,
-            statusText: 'Error',
-            durationMs: data.durationMs || 0,
+            id: uid('res'),
+            testCaseId: linkedCase?.id,
+            requestId: baseReq.id,
+            requestName: baseReq.name,
+            method: baseReq.method,
+            resolvedUrl: baseReq.url,
+            scenarioId: scenario?.id,
+            scenarioName: scenario?.name,
+            role: scenario?.role,
+            status: 'blocked',
+            httpStatus: null,
+            statusText: 'Blocked',
+            durationMs: 0,
             sizeBytes: 0,
             passedCount: 0,
-            failedCount: req.assertions.filter((a) => a.enabled).length || 1,
+            failedCount: 0,
             assertionResults: [],
-            error: data.error || 'Proxy execution failed',
+            comment: 'Blocked because a previous step in this scenario failed.',
           });
-        } else {
-          const assertionResults = evaluateAssertions(
-            req.assertions,
-            data.status,
-            data.durationMs,
-            data.headers || {},
-            data.body || ''
-          );
-          const passedCount = assertionResults.filter((a) => a.passed).length;
-          const failedCount = assertionResults.length - passedCount;
+          setResults([...collected]);
+          continue;
+        }
+
+        let req = applyScenarioToRequest(baseReq, scenario);
+        const reqRootFolder = folderAncestors(req.folderId, folderById)[0]?.id ?? req.folderId;
+        if (req.collectionProfile && runnerCollectionVars.has(reqRootFolder)) {
+          const prevVars = runnerCollectionVars.get(reqRootFolder) ?? [];
+          req = applyScenarioToRequest({ ...req, desktopVariables: prevVars }, scenario);
+        }
+
+        try {
+          const mergeChanges = (changes: Map<string, string>) => {
+            if (!changes.size) return;
+            if (req.collectionProfile) {
+              const vars = [...(req.desktopVariables ?? [])];
+              for (const [key, value] of changes) {
+                if (!key.trim()) continue;
+                const idx = vars.findIndex((v) => v.key === key && v.enabled);
+                if (idx >= 0) vars[idx] = { ...vars[idx], currentValue: value };
+                else vars.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
+              }
+              req = { ...req, desktopVariables: vars };
+              runnerCollectionVars.set(reqRootFolder, vars);
+            } else if (runnerEnv) {
+              const vars = [...runnerEnv.variables];
+              for (const [key, value] of changes) {
+                if (!key.trim()) continue;
+                const idx = vars.findIndex((v) => v.key === key && v.enabled);
+                if (idx >= 0) vars[idx] = { ...vars[idx], currentValue: value };
+                else vars.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
+              }
+              runnerEnv = { ...runnerEnv, variables: vars };
+            }
+          };
+
+          const preScript = req.preRequestScript === undefined ? DEFAULT_PRE_REQUEST_SCRIPT : req.preRequestScript;
+          const preRes = await runRequestScript(preScript, environmentForRequest(req, runnerEnv), undefined, {
+            hasScope: Boolean(req.collectionProfile || runnerEnv),
+            onHttpRequest: async (httpReq) => {
+              const res = await executeDesktop(httpReq);
+              return { status: res.data.status, statusText: res.data.statusText, headers: res.data.headers, body: res.data.body, error: res.data.error };
+            },
+          });
+          mergeChanges(preRes.changes);
+
+          const resolved = resolveRequestPayload(req, runnerEnv);
+          const { ok, data } = await executeDesktop(resolved);
+          if (ok && !data.error) {
+            const postScript = req.postRequestScript === undefined ? DEFAULT_POST_REQUEST_SCRIPT : req.postRequestScript;
+            const postRes = await runRequestScript(
+              postScript,
+              environmentForRequest(req, runnerEnv),
+              { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
+              { hasScope: Boolean(req.collectionProfile || runnerEnv) }
+            );
+            mergeChanges(postRes.changes);
+          }
+
+          if (!ok || data.error) {
+            collected.push({
+              id: uid('res'),
+              testCaseId: linkedCase?.id,
+              requestId: req.id,
+              requestName: req.name,
+              method: req.method,
+              resolvedUrl: resolved.url,
+              scenarioId: scenario?.id,
+              scenarioName: scenario?.name,
+              role: scenario?.role,
+              status: 'failed',
+              httpStatus: null,
+              statusText: 'Error',
+              durationMs: data.durationMs || 0,
+              sizeBytes: 0,
+              passedCount: 0,
+              failedCount: Math.max(1, req.assertions.filter((a) => a.enabled).length),
+              assertionResults: [],
+              error: data.error || 'Network or proxy failure',
+            });
+            if (blockOnFail) scenarioBlocked = true;
+          } else {
+            const assertionResults: AssertionResult[] = evaluateAssertions(
+              req.assertions,
+              data.status,
+              data.durationMs,
+              data.headers || {},
+              data.body || ''
+            );
+
+            if (scenario?.expectedStatus && scenario.expectedStatus > 0) {
+              assertionResults.push({
+                ruleId: `scn_status_${scenario.id}`,
+                label: `Scenario "${scenario.name}" status == ${scenario.expectedStatus}`,
+                passed: data.status === scenario.expectedStatus,
+                actual: String(data.status),
+                expected: String(scenario.expectedStatus),
+              });
+            }
+
+            const passedCount = assertionResults.filter((a) => a.passed).length;
+            const failedCount = assertionResults.length - passedCount;
+            const status: TestStatus = failedCount > 0 ? 'failed' : 'passed';
+
+            collected.push({
+              id: uid('res'),
+              testCaseId: linkedCase?.id,
+              requestId: req.id,
+              requestName: req.name,
+              method: req.method,
+              resolvedUrl: resolved.url,
+              scenarioId: scenario?.id,
+              scenarioName: scenario?.name,
+              role: scenario?.role,
+              status,
+              httpStatus: data.status,
+              statusText: data.statusText,
+              durationMs: data.durationMs,
+              sizeBytes: data.sizeBytes,
+              passedCount,
+              failedCount,
+              assertionResults,
+            });
+
+            if (status === 'failed' && blockOnFail) {
+              scenarioBlocked = true;
+            }
+          }
+        } catch (err) {
           collected.push({
+            id: uid('res'),
+            testCaseId: linkedCase?.id,
             requestId: req.id,
             requestName: req.name,
             method: req.method,
-            resolvedUrl: data.finalUrl || resolved.url,
-            status: data.status,
-            statusText: data.statusText || 'OK',
-            durationMs: data.durationMs || 0,
-            sizeBytes: data.sizeBytes || 0,
-            passedCount,
-            failedCount,
-            assertionResults,
+            resolvedUrl: req.url,
+            scenarioId: scenario?.id,
+            scenarioName: scenario?.name,
+            role: scenario?.role,
+            status: 'failed',
+            httpStatus: null,
+            statusText: 'Error',
+            durationMs: 0,
+            sizeBytes: 0,
+            passedCount: 0,
+            failedCount: Math.max(1, req.assertions.filter((a) => a.enabled).length),
+            assertionResults: [],
+            error: err instanceof Error ? err.message : String(err),
           });
+          if (blockOnFail) scenarioBlocked = true;
         }
-      } catch (err) {
-        collected.push({
-          requestId: req.id,
-          requestName: req.name,
-          method: req.method,
-          resolvedUrl: req.url,
-          status: null,
-          statusText: 'Network Error',
-          durationMs: 0,
-          sizeBytes: 0,
-          passedCount: 0,
-          failedCount: 1,
-          assertionResults: [],
-          error: err instanceof Error ? err.message : 'Network failure',
-        });
-      }
 
-      setResults([...collected]);
+        setResults([...collected]);
 
-      if (delayMs > 0 && i < targetRequests.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (delayMs > 0 && stepIndex < totalSteps) {
+          await new Promise((res) => setTimeout(res, delayMs));
+        }
       }
     }
 
+    const folderTitle = folderById.get(selectedFolderId)?.name || 'Collection';
+    const savedRun: TestRun = {
+      id: uid('run'),
+      name: runName.trim() || `${folderTitle} · ${new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit' })}`,
+      folderId: selectedFolderId,
+      createdAt: new Date().toISOString(),
+      environmentName: activeEnv?.name || 'None',
+      results: collected,
+    };
+    onAddTestRun(savedRun);
+    setActiveRunId(savedRun.id);
     setRunning(false);
+    setProgressText('');
   };
 
-  const handleExportReport = () => {
-    const folder = folders.find((f) => f.id === selectedFolderId);
-    const payload = {
-      collection: folder?.name || selectedFolderId,
-      environment: activeEnv?.name || 'None',
-      executedAt: new Date().toISOString(),
-      summary,
-      results,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const downloadFile = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `test-run-${Date.now()}.json`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   };
 
+  const handleAddScenario = (preset?: Partial<TestScenario>) => {
+    const targetFolder = rootFolderId || selectedFolderId || 'global';
+    const next: TestScenario = {
+      id: uid('scn'),
+      folderId: targetFolder,
+      name: preset?.name ?? `Scenario ${folderScenarios.length + 1}`,
+      role: preset?.role ?? 'user',
+      enabled: true,
+      variables: preset?.variables ?? { email: '', password: '' },
+      ...(preset?.expectedStatus ? { expectedStatus: preset.expectedStatus } : {}),
+    };
+    onChangeScenarios((prev) => [...prev, next]);
+  };
+
+  const handleAddAuthPresets = () => {
+    const targetFolder = rootFolderId || selectedFolderId || 'global';
+    const existingNames = new Set(folderScenarios.map((s) => s.name.toLowerCase()));
+    const presets: Array<Partial<TestScenario>> = [
+      { name: 'Admin Valid', role: 'admin', variables: { email: 'admin@demo.com', password: 'Password123!' }, expectedStatus: 200 },
+      { name: 'Staff Read-Only', role: 'staff', variables: { email: 'staff@demo.com', password: 'Password123!' }, expectedStatus: 403 },
+      { name: 'Wrong Password', role: 'admin', variables: { email: 'admin@demo.com', password: 'wrong_password' }, expectedStatus: 401 },
+    ];
+    const toAdd = presets
+      .filter((p) => p.name && !existingNames.has(p.name.toLowerCase()))
+      .map((p) => ({
+        id: uid('scn'),
+        folderId: targetFolder,
+        name: p.name!,
+        role: p.role,
+        enabled: true,
+        variables: p.variables ?? {},
+        expectedStatus: p.expectedStatus,
+      }));
+    if (toAdd.length === 0) {
+      reportResult({ action: 'Add preset scenarios', ok: true, detail: 'Preset scenarios already exist in this collection.' });
+      return;
+    }
+    onChangeScenarios((prev) => [...prev, ...toAdd]);
+  };
+
+  const handleImportScenarios = () => {
+    try {
+      const targetFolder = rootFolderId || selectedFolderId || 'global';
+      const parsed = parseScenariosFromText(importText, targetFolder, () => uid('scn'));
+      if (parsed.length === 0) {
+        reportResult({ action: 'Import scenarios', ok: false, detail: 'No valid scenario rows found.' });
+        return;
+      }
+      onChangeScenarios((prev) => [...prev, ...parsed]);
+      setImportOpen(false);
+    } catch (err) {
+      reportResult({ action: 'Import scenarios', ok: false, detail: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleGenerateCasesFromEndpoints = () => {
+    const existingReqIds = new Set(testCases.map((tc) => tc.requestId).filter(Boolean));
+    const generated: TestCase[] = targetRequests
+      .filter((req) => !existingReqIds.has(req.id))
+      .map((req) => ({
+        id: uid('tc'),
+        sectionId: req.folderId || selectedFolderId,
+        title: `${req.method} ${req.name}`,
+        priority: 'medium',
+        requestId: req.id,
+        expectedResult: 'Status & assertions pass across active scenarios',
+      }));
+    if (generated.length === 0) {
+      reportResult({ action: 'Generate test cases', ok: true, detail: 'All endpoints in this folder already have Test Cases.' });
+      return;
+    }
+    onChangeTestCases((prev) => [...prev, ...generated]);
+  };
+
+  const selectedRun = testRuns.find((r) => r.id === activeRunId) ?? testRuns[0] ?? null;
+  const selectedRunSummary = useMemo(
+    () => computeTestRunSummary(selectedRun?.results ?? []),
+    [selectedRun]
+  );
+
+  const selectedRunRoles = useMemo(() => {
+    if (!selectedRun) return [];
+    return Array.from(new Set(selectedRun.results.map((r) => r.role).filter(Boolean) as string[]));
+  }, [selectedRun]);
+
+  const filteredRunResults = useMemo(() => {
+    if (!selectedRun) return [];
+    return selectedRun.results.filter((item) => {
+      if (runStatusFilter !== 'all' && item.status !== runStatusFilter) return false;
+      if (runRoleFilter !== 'all' && (item.role || '') !== runRoleFilter) return false;
+      return true;
+    });
+  }, [selectedRun, runStatusFilter, runRoleFilter]);
+
+  const renderProgressBar = (sum: ReturnType<typeof computeTestRunSummary>) => {
+    if (sum.total === 0) return null;
+    const pPass = (sum.passed / sum.total) * 100;
+    const pFail = (sum.failed / sum.total) * 100;
+    const pBlock = (sum.blocked / sum.total) * 100;
+    const pRetest = (sum.retest / sum.total) * 100;
+    return (
+      <div className="space-y-1.5">
+        <div className="h-2 w-full rounded-full bg-ui-elevated overflow-hidden flex">
+          {pPass > 0 && <div style={{ width: `${pPass}%` }} className="bg-ui-green h-full" title={`Passed: ${sum.passed}`} />}
+          {pFail > 0 && <div style={{ width: `${pFail}%` }} className="bg-ui-danger h-full" title={`Failed: ${sum.failed}`} />}
+          {pBlock > 0 && <div style={{ width: `${pBlock}%` }} className="bg-ui-amber h-full" title={`Blocked: ${sum.blocked}`} />}
+          {pRetest > 0 && <div style={{ width: `${pRetest}%` }} className="bg-ui-sky h-full" title={`Retest: ${sum.retest}`} />}
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums">
+          <span className="text-ui-ink font-semibold">{sum.passRate}% Passed</span>
+          <span className="text-ui-green">{sum.passed} Passed</span>
+          <span className="text-ui-danger">{sum.failed} Failed</span>
+          {sum.blocked > 0 && <span className="text-ui-amber">{sum.blocked} Blocked</span>}
+          {sum.retest > 0 && <span className="text-ui-sky">{sum.retest} Retest</span>}
+          {sum.untested > 0 && <span className="text-ui-muted">{sum.untested} Untested</span>}
+          <span className="text-ui-muted ml-auto">Avg {sum.avgLatency} ms</span>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="flex h-full min-h-0 bg-ui-canvas">
-      {/* Left Configuration Panel */}
-      <aside className="w-[290px] bg-ui-surface border-r border-ui-border flex flex-col shrink-0">
-        <div className="px-3.5 h-[42px] flex items-center border-b border-ui-border">
-          <h2 className="text-[13px] font-semibold text-ui-ink">Collection Runner</h2>
+      {/* Left Configuration / Section Panel */}
+      <aside className="w-[300px] bg-ui-surface border-r border-ui-border flex flex-col shrink-0">
+        <div className="px-3.5 h-[42px] flex items-center justify-between border-b border-ui-border">
+          <h2 className="text-[13px] font-semibold text-ui-ink">TestRail & Runner</h2>
+          <span className="font-mono text-[10.5px] text-ui-muted">
+            {folderScenarios.length} scn
+          </span>
         </div>
 
         <div className="p-3.5 space-y-4 flex-1 overflow-y-auto">
           <div className="space-y-1.5">
             <label className="block text-[11px] font-semibold text-ui-secondary">
-              Collection or folder
+              Section (Collection / Folder)
             </label>
             <div className="space-y-1.5">
               {folders.map((f) => {
                 const count = requestsByFolder.get(f.id)?.length ?? 0;
                 const active = f.id === selectedFolderId;
-                const path = [...folderAncestors(f.id, folderById), f].map(folder => folder.name).join(' / ');
+                const path = [...folderAncestors(f.id, folderById), f].map((folder) => folder.name).join(' / ');
                 return (
                   <button
                     key={f.id}
                     type="button"
                     onClick={() => {
                       setSelectedFolderId(f.id);
+                      setSelectedScenarioIds(null);
                       setResults([]);
                     }}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-[6px] border text-left transition-colors cursor-pointer ${
@@ -279,69 +589,164 @@ export function TestRunnerView({
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <label className="block text-[11px] font-semibold text-ui-secondary">
-              Inter-Request Delay (ms)
-            </label>
-            <input
-              type="number"
-              min={0}
-              max={5000}
-              step={50}
-              value={delayMs}
-              onChange={(e) => setDelayMs(Math.max(0, Number(e.target.value) || 0))}
-              className="w-full h-[32px] px-2.5 bg-ui-canvas border border-ui-border rounded-[4px] font-mono text-[12px] text-ui-ink tabular-nums focus:outline-none focus:border-ui-accent"
-            />
-          </div>
+          {subTab === 'execute' && (
+            <>
+              {/* Scenario Picker for Run */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-semibold text-ui-secondary">
+                    Scenarios ({scenariosToRun.length}/{folderScenarios.length})
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('cases')}
+                    className="text-[11px] text-ui-accent hover:underline cursor-pointer"
+                  >
+                    Manage
+                  </button>
+                </div>
+                {folderScenarios.length === 0 ? (
+                  <div className="p-2.5 rounded-[6px] border border-dashed border-ui-border bg-ui-canvas text-[11px] text-ui-muted space-y-2">
+                    <p>Belum ada skenario (role/email/password). Runner akan jalan 1× pakai Environment aktif.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleAddAuthPresets();
+                        setSubTab('cases');
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-ui-accent hover:underline cursor-pointer"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      Buat contoh skenario Auth
+                    </button>
+                  </div>
+                ) : (
+                  <div className="max-h-40 overflow-y-auto space-y-1 rounded-[6px] border border-ui-border bg-ui-canvas p-1.5">
+                    {folderScenarios.map((scn) => {
+                      const checked = effectiveSelectedScenarioIds.has(scn.id);
+                      return (
+                        <label
+                          key={scn.id}
+                          className="flex items-center justify-between gap-2 px-1.5 py-1 rounded hover:bg-ui-elevated/60 cursor-pointer text-[11.5px]"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleScenarioSelected(scn.id)}
+                              className="ide-checkbox"
+                            />
+                            <span className="truncate text-ui-ink">{scn.name}</span>
+                          </span>
+                          {scn.role && (
+                            <span className="shrink-0 rounded bg-ui-elevated px-1.5 py-0.5 font-mono text-[10px] text-ui-secondary">
+                              {scn.role}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
 
-          <div className="p-3 rounded-[8px] bg-ui-canvas border border-ui-border space-y-1">
-            <div className="text-[11px] font-semibold text-ui-secondary">Active Environment</div>
-            <div className="text-[12px] font-medium text-ui-ink">
-              {activeEnv?.name || 'None'}
-            </div>
-            <div className="text-[11px] text-ui-muted">
-              {targetRequests.length} endpoints queued with{' '}
-              {targetRequests.reduce(
-                (acc, r) => acc + r.assertions.filter((a) => a.enabled).length,
-                0
-              )}{' '}
-              assertions
-            </div>
-          </div>
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-semibold text-ui-secondary">
+                  Test Run Name (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={runName}
+                  onChange={(e) => setRunName(e.target.value)}
+                  placeholder="e.g. Sprint 14 Auth Regression"
+                  className="w-full h-[30px] px-2.5 bg-ui-canvas border border-ui-border rounded-[4px] text-[12px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                />
+              </div>
 
-          <button
-            type="button"
-            disabled={running || targetRequests.length === 0}
-            onClick={handleRunCollection}
-            className="w-full h-[34px] inline-flex items-center justify-center gap-2 bg-ui-accent hover:bg-ui-accent-hover disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13px] font-semibold rounded-[4px] transition-colors cursor-pointer"
-          >
-            {running ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Running ({progressIndex}/{targetRequests.length})...
-              </>
-            ) : (
-              <>
-                <Play className="w-3.5 h-3.5 fill-current" />
-                Run Collection
-              </>
-            )}
-          </button>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-semibold text-ui-secondary">Delay (ms)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={5000}
+                    step={50}
+                    value={delayMs}
+                    onChange={(e) => setDelayMs(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full h-[30px] px-2 bg-ui-canvas border border-ui-border rounded-[4px] font-mono text-[12px] text-ui-ink tabular-nums focus:outline-none focus:border-ui-accent"
+                  />
+                </div>
+                <label className="flex items-end gap-2 pb-1.5 cursor-pointer text-[11px] text-ui-secondary">
+                  <input
+                    type="checkbox"
+                    checked={blockOnFail}
+                    onChange={(e) => setBlockOnFail(e.target.checked)}
+                    className="ide-checkbox"
+                  />
+                  <span>Block on fail</span>
+                </label>
+              </div>
+
+              <div className="p-2.5 rounded-[8px] bg-ui-canvas border border-ui-border space-y-1">
+                <div className="text-[11px] font-semibold text-ui-secondary">Active Environment</div>
+                <div className="text-[12px] font-medium text-ui-ink">{activeEnv?.name || 'None'}</div>
+                <div className="text-[11px] text-ui-muted">
+                  {targetRequests.length} endpoints × {Math.max(1, scenariosToRun.length)} {scenariosToRun.length > 0 ? 'scenarios' : 'default run'} ={' '}
+                  <span className="text-ui-ink font-medium">{targetRequests.length * Math.max(1, scenariosToRun.length)} executions</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={running || targetRequests.length === 0}
+                onClick={() => void handleRunCollection()}
+                className="w-full h-[34px] inline-flex items-center justify-center gap-2 bg-ui-accent hover:bg-ui-accent-hover disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13px] font-semibold rounded-[4px] transition-colors cursor-pointer"
+              >
+                {running ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Running ({progressText})...
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    {scenariosToRun.length > 0 ? `Run ${scenariosToRun.length} Scenarios` : 'Run Collection'}
+                  </>
+                )}
+              </button>
+            </>
+          )}
         </div>
       </aside>
 
-      {/* Right Execution Results */}
+      {/* Right Main Area */}
       <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
-        {/* Top Action Bar */}
-        <div className="flex items-center justify-between px-5 h-[42px] bg-ui-surface border-b border-ui-border shrink-0">
-          <div className="flex items-center gap-2 text-[12px]">
-            <span className="font-semibold text-ui-ink">Execution Report</span>
-            <span className="text-ui-muted">·</span>
-            <span className="text-ui-secondary">
-              {folders.find((f) => f.id === selectedFolderId)?.name}
-            </span>
-          </div>
-          {results.length > 0 && (
+        {/* Sub-tab Navigation Bar */}
+        <div className="flex items-center justify-between px-4 h-[42px] bg-ui-surface border-b border-ui-border shrink-0">
+          <nav aria-label="TestRail views" className="flex items-center gap-1">
+            {[
+              { id: 'execute' as const, label: 'Run & Execute', icon: <Play className="w-3.5 h-3.5" /> },
+              { id: 'cases' as const, label: `Scenarios & Cases (${folderScenarios.length})`, icon: <ClipboardList className="w-3.5 h-3.5" /> },
+              { id: 'runs' as const, label: `Test Runs (${testRuns.length})`, icon: <History className="w-3.5 h-3.5" /> },
+            ].map((tab) => {
+              const active = subTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setSubTab(tab.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] text-[12px] font-medium transition-colors cursor-pointer ${
+                    active ? 'bg-ui-elevated text-ui-ink' : 'text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated/50'
+                  }`}
+                >
+                  <span className={active ? 'text-ui-accent' : 'text-ui-muted'}>{tab.icon}</span>
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {subTab === 'execute' && results.length > 0 && (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -353,184 +758,696 @@ export function TestRunnerView({
               </button>
               <button
                 type="button"
-                onClick={handleExportReport}
+                onClick={() =>
+                  downloadFile(
+                    JSON.stringify({ runAt: new Date().toISOString(), summary, results }, null, 2),
+                    `test-run-${Date.now()}.json`,
+                    'application/json'
+                  )
+                }
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-[11px] font-medium text-ui-ink cursor-pointer"
               >
                 <Download className="w-3 h-3" />
-                Export JSON
+                JSON
               </button>
             </div>
           )}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          {/* Summary Cards */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="p-3 rounded-[8px] bg-ui-surface border border-ui-border">
-              <div className="text-[11px] font-medium text-ui-secondary">Endpoints Executed</div>
-              <div className="mt-1 font-mono text-[20px] font-semibold text-ui-ink tabular-nums">
-                {summary.total}
-                <span className="text-[12px] text-ui-muted font-normal">
-                  {' '}
-                  / {targetRequests.length}
-                </span>
+        {/* SUB-TAB 1: RUN & EXECUTE */}
+        {subTab === 'execute' && (
+          <div className="flex-1 overflow-auto p-5 space-y-4">
+            {results.length > 0 && (
+              <div className="p-3.5 rounded-[8px] bg-ui-surface border border-ui-border space-y-3">
+                {renderProgressBar(summary)}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+                  <div className="p-2.5 rounded-[6px] bg-ui-canvas border border-ui-border">
+                    <div className="text-[11px] text-ui-secondary">Executions</div>
+                    <div className="text-[18px] font-semibold text-ui-ink font-mono tabular-nums mt-0.5">{summary.total}</div>
+                  </div>
+                  <div className="p-2.5 rounded-[6px] bg-ui-canvas border border-ui-border">
+                    <div className="text-[11px] text-ui-secondary">Assertions Passed</div>
+                    <div className="text-[18px] font-semibold text-ui-green font-mono tabular-nums mt-0.5">{summary.passedAssertions}</div>
+                  </div>
+                  <div className="p-2.5 rounded-[6px] bg-ui-canvas border border-ui-border">
+                    <div className="text-[11px] text-ui-secondary">Assertions Failed</div>
+                    <div className="text-[18px] font-semibold text-ui-danger font-mono tabular-nums mt-0.5">{summary.failedAssertions}</div>
+                  </div>
+                  <div className="p-2.5 rounded-[6px] bg-ui-canvas border border-ui-border">
+                    <div className="text-[11px] text-ui-secondary">Avg Latency</div>
+                    <div className="text-[18px] font-semibold text-ui-ink font-mono tabular-nums mt-0.5">{summary.avgLatency} ms</div>
+                  </div>
+                </div>
               </div>
-            </div>
-            <div className="p-3 rounded-[8px] bg-ui-surface border border-ui-border">
-              <div className="text-[11px] font-medium text-ui-secondary">Assertions Passed</div>
-              <div className="mt-1 font-mono text-[20px] font-semibold text-ui-green tabular-nums">
-                {summary.passedAssertions}
-              </div>
-            </div>
-            <div className="p-3 rounded-[8px] bg-ui-surface border border-ui-border">
-              <div className="text-[11px] font-medium text-ui-secondary">Assertions Failed</div>
-              <div
-                className={`mt-1 font-mono text-[20px] font-semibold tabular-nums ${
-                  summary.failedAssertions > 0 ? 'text-ui-danger' : 'text-ui-secondary'
-                }`}
-              >
-                {summary.failedAssertions}
-              </div>
-            </div>
-            <div className="p-3 rounded-[8px] bg-ui-surface border border-ui-border">
-              <div className="text-[11px] font-medium text-ui-secondary">Avg Response Time</div>
-              <div className="mt-1 font-mono text-[20px] font-semibold text-ui-ink tabular-nums">
-                {summary.avgLatency} <span className="text-[12px] text-ui-muted font-normal">ms</span>
-              </div>
-            </div>
-          </div>
+            )}
 
-          {/* Progress bar when running */}
-          {running && (
-            <div className="w-full h-1 bg-ui-elevated rounded-full overflow-hidden">
-              <div
-                className="h-full bg-ui-accent transition-all duration-150"
-                style={{
-                  width: `${Math.round((progressIndex / Math.max(1, targetRequests.length)) * 100)}%`,
-                }}
-              />
-            </div>
-          )}
-
-          {/* Results List */}
-          {results.length === 0 && !running ? (
-            <div className="p-10 rounded-[8px] border border-dashed border-ui-border bg-ui-surface/40 text-center space-y-2">
-              <p className="text-[13px] font-semibold text-ui-ink">
-                Ready to execute {targetRequests.length} endpoints
-              </p>
-              <p className="text-[12px] text-ui-secondary max-w-md mx-auto">
-                Each endpoint in the selected collection will run sequentially against{' '}
-                <span className="font-mono text-ui-ink">{activeEnv?.name}</span> and verify all configured status, latency, header, and JSONPath assertions.
-              </p>
-            </div>
-          ) : (
-            <div className="border border-ui-border rounded-[6px] overflow-hidden bg-ui-surface">
-              {results.map((item) => {
-                const isExpanded = expandedIds.has(item.requestId);
-                const statusStyle = item.status
-                  ? getStatusColorClasses(item.status)
-                  : { text: 'text-ui-danger', bg: 'bg-ui-danger/12' };
-                const allPassed = item.failedCount === 0 && !item.error;
-                return (
-                  <div
-                    key={item.requestId}
-                    className="border-b last:border-b-0 border-ui-border"
-                  >
+            {results.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-20 text-center">
+                <div className="w-11 h-11 rounded-[8px] bg-ui-surface border border-ui-border flex items-center justify-center mb-3">
+                  <Play className="w-5 h-5 text-ui-accent" />
+                </div>
+                <h3 className="text-[14px] font-semibold text-ui-ink">Ready to run TestRail Scenarios</h3>
+                <p className="text-[12px] text-ui-secondary mt-1 max-w-[440px]">
+                  Pilih Section di kiri, centang skenario (role, email, password, expected status), lalu klik{' '}
+                  <strong className="text-ui-ink">Run Scenarios</strong> untuk menguji seluruh kombinasi endpoint secara berurutan.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {results.map((item) => {
+                  const expanded = expandedIds.has(item.id);
+                  const statusStyle = item.httpStatus !== null ? getStatusColorClasses(item.httpStatus) : null;
+                  const badge = STATUS_BADGE[item.status];
+                  return (
                     <div
-                      onClick={() => toggleExpand(item.requestId)}
-                      className="flex items-center gap-3 px-3.5 py-2.5 hover:bg-ui-elevated cursor-pointer transition-colors"
+                      key={item.id}
+                      className="rounded-[6px] border border-ui-border bg-ui-surface overflow-hidden"
                     >
-                      <span className="text-ui-muted shrink-0">
-                        {isExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        )}
-                      </span>
-                      {allPassed ? (
-                        <CheckCircle2 className="w-4 h-4 text-ui-green shrink-0" />
-                      ) : (
-                        <XCircle className="w-4 h-4 text-ui-danger shrink-0" />
-                      )}
-                      <MethodBadge method={item.method} compact />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[12px] font-medium text-ui-ink truncate">
-                          {item.requestName}
-                        </div>
-                        <div className="font-mono text-[11px] text-ui-muted truncate">
-                          {item.resolvedUrl}
-                        </div>
-                      </div>
-                      <span
-                        className={`font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded-[4px] tabular-nums shrink-0 ${statusStyle.bg} ${statusStyle.text}`}
+                      <div
+                        onClick={() => toggleExpand(item.id)}
+                        className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-ui-elevated/50 transition-colors"
                       >
-                        {item.status ? `${item.status} ${item.statusText}` : item.statusText}
-                      </span>
-                      <span className="font-mono text-[11px] text-ui-secondary tabular-nums w-[62px] text-right shrink-0">
-                        {item.durationMs} ms
-                      </span>
-                      <span className="font-mono text-[11px] text-ui-muted tabular-nums w-[68px] text-right shrink-0">
-                        {formatBytes(item.sizeBytes)}
-                      </span>
-                      <span className="font-mono text-[11px] tabular-nums w-[54px] text-right shrink-0">
-                        <span className="text-ui-green">{item.passedCount}</span>
-                        <span className="text-ui-muted">/</span>
-                        <span className={item.failedCount > 0 ? 'text-ui-danger' : 'text-ui-secondary'}>
-                          {item.passedCount + item.failedCount}
-                        </span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenRequest(item.requestId);
-                        }}
-                        title="Open in Workbench"
-                        className="p-1 rounded-[4px] text-ui-muted hover:text-ui-ink hover:bg-ui-border cursor-pointer shrink-0"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {isExpanded && (
-                      <div className="px-10 py-2.5 bg-ui-canvas border-t border-ui-border space-y-1.5">
-                        {item.error && (
-                          <div className="font-mono text-[12px] text-ui-danger">{item.error}</div>
-                        )}
-                        {item.assertionResults.length === 0 && !item.error && (
-                          <div className="text-[12px] text-ui-muted">
-                            No assertions configured for this endpoint.
-                          </div>
-                        )}
-                        {item.assertionResults.map((asr) => (
-                          <div
-                            key={asr.ruleId}
-                            className="flex items-center justify-between gap-3 py-1 text-[12px]"
-                          >
-                            <div className="flex items-center gap-2 min-w-0">
-                              {asr.passed ? (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-ui-green shrink-0" />
-                              ) : (
-                                <XCircle className="w-3.5 h-3.5 text-ui-danger shrink-0" />
-                              )}
-                              <span className="text-ui-ink truncate">{asr.label}</span>
-                            </div>
-                            <span className="font-mono text-[11px] text-ui-secondary shrink-0">
-                              Actual:{' '}
-                              <span className={asr.passed ? 'text-ui-green' : 'text-ui-danger'}>
-                                {asr.actual}
-                              </span>
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          {expanded ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-ui-muted shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-ui-muted shrink-0" />
+                          )}
+                          {item.status === 'passed' ? (
+                            <CheckCircle2 className="w-4 h-4 text-ui-green shrink-0" />
+                          ) : item.status === 'blocked' ? (
+                            <Ban className="w-4 h-4 text-ui-amber shrink-0" />
+                          ) : (
+                            <XCircle className="w-4 h-4 text-ui-danger shrink-0" />
+                          )}
+                          <MethodBadge method={item.method} compact />
+                          <span className="text-[12.5px] font-medium text-ui-ink truncate">
+                            {item.requestName}
+                          </span>
+                          {item.scenarioName && (
+                            <span className="inline-flex items-center gap-1 rounded border border-ui-accent/35 bg-ui-accent/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ui-accent shrink-0">
+                              {item.scenarioName}
+                              {item.role ? ` (${item.role})` : ''}
                             </span>
-                          </div>
-                        ))}
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2.5 shrink-0 font-mono text-[11px] tabular-nums">
+                          <span className={`px-1.5 py-0.5 rounded-[4px] border text-[10px] font-semibold ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          {statusStyle ? (
+                            <span className={`px-1.5 py-0.5 rounded-[4px] ${statusStyle.bg} ${statusStyle.text}`}>
+                              {item.httpStatus}
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded-[4px] bg-ui-elevated text-ui-muted">
+                              {item.statusText}
+                            </span>
+                          )}
+                          <span className="text-ui-secondary">{item.durationMs} ms</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenRequest(item.requestId);
+                            }}
+                            title="Open in Workbench"
+                            className="p-1 text-ui-secondary hover:text-ui-ink rounded hover:bg-ui-elevated cursor-pointer"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
+
+                      {expanded && (
+                        <div className="px-4 py-3 border-t border-ui-border bg-ui-canvas space-y-2">
+                          <div className="font-mono text-[11px] text-ui-secondary break-all">
+                            {item.resolvedUrl}
+                          </div>
+                          {(item.error || item.comment) && (
+                            <div className="text-[12px] text-ui-danger font-mono">
+                              {item.error || item.comment}
+                            </div>
+                          )}
+                          {item.assertionResults.length === 0 ? (
+                            <div className="text-[11px] text-ui-muted">
+                              No assertions configured for this endpoint.
+                            </div>
+                          ) : (
+                            <div className="space-y-1">
+                              {item.assertionResults.map((a) => (
+                                <div key={a.ruleId} className="flex items-center justify-between text-[12px]">
+                                  <span className={a.passed ? 'text-ui-green' : 'text-ui-danger'}>
+                                    {a.passed ? 'PASS' : 'FAIL'} · {a.label}
+                                  </span>
+                                  <span className="font-mono text-[11px] text-ui-secondary">
+                                    actual: {a.actual}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* SUB-TAB 2: SCENARIOS & TEST CASES */}
+        {subTab === 'cases' && (
+          <div className="flex-1 overflow-auto p-5 space-y-6">
+            {/* Scenarios Section */}
+            <section className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold text-ui-ink">
+                    Test Scenarios (Role, Email, Password & Data Matrix)
+                  </h3>
+                  <p className="text-[11.5px] text-ui-secondary">
+                    Variabel tiap skenario otomatis menggantikan <code className="font-mono text-ui-ink">{'{{role}}'}</code>,{' '}
+                    <code className="font-mono text-ui-ink">{'{{email}}'}</code>,{' '}
+                    <code className="font-mono text-ui-ink">{'{{password}}'}</code> saat request dijalankan.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleAddAuthPresets}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11.5px] text-ui-ink cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-ui-accent" />
+                    Add Auth Presets
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImportOpen((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11.5px] text-ui-ink cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    Import CSV/JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddScenario()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] bg-ui-accent hover:bg-ui-accent-hover text-white text-[11.5px] font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Scenario
+                  </button>
+                </div>
+              </div>
+
+              {importOpen && (
+                <div className="p-3 rounded-[6px] border border-ui-border bg-ui-surface space-y-2">
+                  <div className="flex items-center justify-between text-[11.5px]">
+                    <span className="font-semibold text-ui-ink">Paste CSV (header: name,role,email,password,expectedStatus,...) or JSON Array</span>
+                    <button type="button" onClick={() => setImportOpen(false)} className="text-ui-muted hover:text-ui-ink cursor-pointer">
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <textarea
+                    rows={5}
+                    value={importText}
+                    onChange={(e) => setImportText(e.target.value)}
+                    className="w-full rounded border border-ui-border bg-ui-canvas p-2 font-mono text-[11.5px] text-ui-ink focus:outline-none focus:border-ui-accent"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={handleImportScenarios}
+                      className="px-3 py-1 rounded bg-ui-accent text-white text-[11.5px] font-semibold hover:bg-ui-accent-hover cursor-pointer"
+                    >
+                      Import Rows
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {folderScenarios.length === 0 ? (
+                <div className="p-6 rounded-[6px] border border-dashed border-ui-border bg-ui-surface text-center text-[12px] text-ui-muted">
+                  Belum ada skenario untuk collection ini. Klik <strong className="text-ui-ink">Add Auth Presets</strong> atau{' '}
+                  <strong className="text-ui-ink">Add Scenario</strong> untuk mulai.
+                </div>
+              ) : (
+                <div className="rounded-[6px] border border-ui-border bg-ui-surface overflow-x-auto">
+                  <table className="w-full text-left text-[12px] border-collapse">
+                    <thead>
+                      <tr className="border-b border-ui-border bg-ui-elevated/60 text-[11px] font-semibold text-ui-secondary">
+                        <th className="py-2 px-2.5 w-8">On</th>
+                        <th className="py-2 px-2.5 min-w-[150px]">Scenario Name</th>
+                        <th className="py-2 px-2.5 w-[110px]">Role</th>
+                        <th className="py-2 px-2.5 min-w-[170px]">Email</th>
+                        <th className="py-2 px-2.5 min-w-[140px]">Password</th>
+                        <th className="py-2 px-2.5 min-w-[160px]">Extra Vars (k=v, ...)</th>
+                        <th className="py-2 px-2.5 w-[90px]">Exp. HTTP</th>
+                        <th className="py-2 px-2.5 w-10"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-ui-border">
+                      {folderScenarios.map((scn) => {
+                        const extraPairs = Object.entries(scn.variables)
+                          .filter(([k]) => k !== 'email' && k !== 'password')
+                          .map(([k, v]) => `${k}=${v}`)
+                          .join(', ');
+                        const updateScn = (patch: Partial<TestScenario>) => {
+                          onChangeScenarios((prev) => prev.map((item) => (item.id === scn.id ? { ...item, ...patch } : item)));
+                        };
+                        return (
+                          <tr key={scn.id} className="hover:bg-ui-elevated/30">
+                            <td className="py-1.5 px-2.5">
+                              <input
+                                type="checkbox"
+                                checked={scn.enabled}
+                                onChange={(e) => updateScn({ enabled: e.target.checked })}
+                                className="ide-checkbox"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <input
+                                type="text"
+                                value={scn.name}
+                                onChange={(e) => updateScn({ name: e.target.value })}
+                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas text-ui-ink focus:outline-none focus:border-ui-accent"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <input
+                                type="text"
+                                value={scn.role ?? ''}
+                                placeholder="admin"
+                                onChange={(e) => updateScn({ role: e.target.value })}
+                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <input
+                                type="text"
+                                value={scn.variables.email ?? ''}
+                                placeholder="user@domain.com"
+                                onChange={(e) => updateScn({ variables: { ...scn.variables, email: e.target.value } })}
+                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <input
+                                type="text"
+                                value={scn.variables.password ?? ''}
+                                placeholder="password"
+                                onChange={(e) => updateScn({ variables: { ...scn.variables, password: e.target.value } })}
+                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <input
+                                type="text"
+                                value={extraPairs}
+                                placeholder="tenant=abc, utc=7"
+                                onChange={(e) => {
+                                  const nextVars: Record<string, string> = {};
+                                  if (scn.variables.email !== undefined) nextVars.email = scn.variables.email;
+                                  if (scn.variables.password !== undefined) nextVars.password = scn.variables.password;
+                                  for (const part of e.target.value.split(',')) {
+                                    const eq = part.indexOf('=');
+                                    if (eq <= 0) continue;
+                                    const k = part.slice(0, eq).trim();
+                                    const v = part.slice(eq + 1).trim();
+                                    if (k) nextVars[k] = v;
+                                  }
+                                  updateScn({ variables: nextVars });
+                                }}
+                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <input
+                                type="number"
+                                min={100}
+                                max={599}
+                                value={scn.expectedStatus ?? ''}
+                                placeholder="200"
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  updateScn({ expectedStatus: Number.isFinite(val) && val > 0 ? val : undefined });
+                                }}
+                                className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2 text-right">
+                              <button
+                                type="button"
+                                aria-label={`Delete scenario ${scn.name}`}
+                                onClick={() => onChangeScenarios((prev) => prev.filter((item) => item.id !== scn.id))}
+                                className="p-1 text-ui-muted hover:text-ui-danger cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Test Cases Repository Section */}
+            <section className="space-y-3 border-t border-ui-border pt-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold text-ui-ink">Test Cases Repository</h3>
+                  <p className="text-[11.5px] text-ui-secondary">
+                    Dokumentasi kasus uji terstruktur ala TestRail (Priority, Preconditions, Expected Result) yang terhubung ke endpoint.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleGenerateCasesFromEndpoints}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11.5px] text-ui-ink cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-ui-accent" />
+                  Generate from Endpoints
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const title = newCaseTitle.trim();
+                  if (!title) return;
+                  onChangeTestCases((prev) => [
+                    ...prev,
+                    {
+                      id: uid('tc'),
+                      sectionId: selectedFolderId || rootFolderId,
+                      title,
+                      priority: newCasePriority,
+                      requestId: newCaseRequestId || undefined,
+                      expectedResult: newCaseExpected.trim() || undefined,
+                    },
+                  ]);
+                  setNewCaseTitle('');
+                  setNewCaseExpected('');
+                }}
+                className="grid grid-cols-1 md:grid-cols-[1.5fr_110px_1fr_1.2fr_auto] gap-2 p-2.5 rounded-[6px] border border-ui-border bg-ui-surface"
+              >
+                <input
+                  type="text"
+                  value={newCaseTitle}
+                  onChange={(e) => setNewCaseTitle(e.target.value)}
+                  placeholder="Test case title (e.g. Login with valid & invalid roles)..."
+                  className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[12px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                />
+                <select
+                  value={newCasePriority}
+                  onChange={(e) => setNewCasePriority(e.target.value as TestCase['priority'])}
+                  className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink focus:outline-none"
+                >
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="critical">Critical</option>
+                </select>
+                <select
+                  value={newCaseRequestId}
+                  onChange={(e) => setNewCaseRequestId(e.target.value)}
+                  className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink focus:outline-none"
+                >
+                  <option value="">(No linked endpoint)</option>
+                  {targetRequests.map((req) => (
+                    <option key={req.id} value={req.id}>
+                      {req.method} {req.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={newCaseExpected}
+                  onChange={(e) => setNewCaseExpected(e.target.value)}
+                  placeholder="Expected result..."
+                  className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[12px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                />
+                <button
+                  type="submit"
+                  className="h-[28px] px-3 rounded bg-ui-accent hover:bg-ui-accent-hover text-white text-[11.5px] font-semibold cursor-pointer"
+                >
+                  Add Case
+                </button>
+              </form>
+
+              {folderCases.length === 0 ? (
+                <div className="p-5 rounded-[6px] border border-dashed border-ui-border bg-ui-surface text-center text-[12px] text-ui-muted">
+                  Belum ada Test Case di section ini.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {folderCases.map((tc) => {
+                    const linkedReq = requests.find((r) => r.id === tc.requestId);
+                    return (
+                      <div
+                        key={tc.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[6px] border border-ui-border bg-ui-surface"
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase ${PRIORITY_BADGE[tc.priority]}`}>
+                              {tc.priority}
+                            </span>
+                            <span className="text-[12.5px] font-medium text-ui-ink truncate">{tc.title}</span>
+                          </div>
+                          {(tc.expectedResult || linkedReq) && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-ui-secondary">
+                              {linkedReq && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenRequest(linkedReq.id)}
+                                  className="inline-flex items-center gap-1 font-mono text-ui-accent hover:underline cursor-pointer"
+                                >
+                                  {linkedReq.method} {linkedReq.name}
+                                </button>
+                              )}
+                              {tc.expectedResult && <span>· Expected: {tc.expectedResult}</span>}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`Delete test case ${tc.title}`}
+                          onClick={() => onChangeTestCases((prev) => prev.filter((item) => item.id !== tc.id))}
+                          className="p-1 text-ui-muted hover:text-ui-danger cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* SUB-TAB 3: TEST RUNS (HISTORY & MANUAL TRIAGE) */}
+        {subTab === 'runs' && (
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {/* Run List */}
+            <div className="w-[260px] border-r border-ui-border bg-ui-surface overflow-y-auto shrink-0">
+              {testRuns.length === 0 ? (
+                <div className="p-6 text-center text-[12px] text-ui-muted">
+                  Belum ada Test Run tersimpan. Jalankan skenario di tab <strong className="text-ui-ink">Run & Execute</strong>.
+                </div>
+              ) : (
+                testRuns.map((run) => {
+                  const sum = computeTestRunSummary(run.results);
+                  const active = selectedRun?.id === run.id;
+                  return (
+                    <div
+                      key={run.id}
+                      onClick={() => setActiveRunId(run.id)}
+                      className={`p-3 border-b border-ui-border cursor-pointer transition-colors ${
+                        active ? 'bg-ui-elevated' : 'hover:bg-ui-elevated/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] font-semibold text-ui-ink truncate">{run.name}</span>
+                        <button
+                          type="button"
+                          aria-label={`Delete run ${run.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteTestRun(run.id);
+                          }}
+                          className="p-0.5 text-ui-muted hover:text-ui-danger cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between text-[10.5px] font-mono text-ui-muted">
+                        <span>{new Date(run.createdAt).toLocaleString()}</span>
+                        <span className={sum.failed > 0 ? 'text-ui-danger' : 'text-ui-green'}>
+                          {sum.passRate}%
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Selected Run Inspector */}
+            <div className="flex-1 overflow-auto p-5 space-y-4">
+              {!selectedRun ? (
+                <div className="py-16 text-center text-[12px] text-ui-muted">
+                  Pilih Test Run di sebelah kiri untuk melihat laporan dan mengubah status/catatan manual.
+                </div>
+              ) : (
+                <>
+                  <div className="p-3.5 rounded-[8px] bg-ui-surface border border-ui-border space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-[14px] font-semibold text-ui-ink">{selectedRun.name}</h3>
+                        <p className="text-[11px] text-ui-secondary">
+                          Env: {selectedRun.environmentName} · {new Date(selectedRun.createdAt).toLocaleString()}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadFile(
+                              exportTestRunCsv(selectedRun),
+                              `test-run-${selectedRun.id}.csv`,
+                              'text/csv;charset=utf-8'
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] text-ui-ink cursor-pointer"
+                        >
+                          <FileSpreadsheet className="w-3.5 h-3.5" />
+                          Export CSV
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadFile(
+                              JSON.stringify(selectedRun, null, 2),
+                              `test-run-${selectedRun.id}.json`,
+                              'application/json'
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] text-ui-ink cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Export JSON
+                        </button>
+                      </div>
+                    </div>
+                    {renderProgressBar(selectedRunSummary)}
+                  </div>
+
+                  {/* Filters */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={runStatusFilter}
+                      onChange={(e) => setRunStatusFilter(e.target.value as 'all' | TestStatus)}
+                      className="h-[28px] px-2 rounded border border-ui-border bg-ui-surface text-[11.5px] text-ui-ink"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="passed">Passed</option>
+                      <option value="failed">Failed</option>
+                      <option value="blocked">Blocked</option>
+                      <option value="retest">Retest</option>
+                      <option value="untested">Untested</option>
+                    </select>
+                    {selectedRunRoles.length > 0 && (
+                      <select
+                        value={runRoleFilter}
+                        onChange={(e) => setRunRoleFilter(e.target.value)}
+                        className="h-[28px] px-2 rounded border border-ui-border bg-ui-surface text-[11.5px] text-ui-ink"
+                      >
+                        <option value="all">All Roles</option>
+                        {selectedRunRoles.map((role) => (
+                          <option key={role} value={role}>
+                            Role: {role}
+                          </option>
+                        ))}
+                      </select>
                     )}
                   </div>
-                );
-              })}
+
+                  <div className="space-y-2">
+                    {filteredRunResults.map((item) => (
+                      <div
+                        key={item.id}
+                        className="p-3 rounded-[6px] border border-ui-border bg-ui-surface space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <MethodBadge method={item.method} compact />
+                            <span className="text-[12.5px] font-medium text-ui-ink truncate">{item.requestName}</span>
+                            {item.scenarioName && (
+                              <span className="rounded border border-ui-accent/35 bg-ui-accent/10 px-1.5 py-0.5 text-[10.5px] text-ui-accent">
+                                {item.scenarioName}
+                                {item.role ? ` (${item.role})` : ''}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {item.httpStatus !== null && (
+                              <span className="font-mono text-[11px] text-ui-secondary">
+                                HTTP {item.httpStatus} · {item.durationMs} ms · {formatBytes(item.sizeBytes)}
+                              </span>
+                            )}
+                            <select
+                              aria-label={`Status for ${item.requestName}`}
+                              value={item.status}
+                              onChange={(e) => {
+                                const nextStatus = e.target.value as TestStatus;
+                                onUpdateTestRun({
+                                  ...selectedRun,
+                                  results: selectedRun.results.map((r) =>
+                                    r.id === item.id ? { ...r, status: nextStatus } : r
+                                  ),
+                                });
+                              }}
+                              className={`h-[26px] px-2 rounded border text-[11px] font-semibold ${STATUS_BADGE[item.status].cls}`}
+                            >
+                              <option value="passed">Passed</option>
+                              <option value="failed">Failed</option>
+                              <option value="blocked">Blocked</option>
+                              <option value="retest">Retest</option>
+                              <option value="untested">Untested</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <input
+                          type="text"
+                          value={item.comment ?? ''}
+                          placeholder="Tambahkan catatan tester / komentar (opsional)..."
+                          onChange={(e) => {
+                            const comment = e.target.value;
+                            onUpdateTestRun({
+                              ...selectedRun,
+                              results: selectedRun.results.map((r) =>
+                                r.id === item.id ? { ...r, comment } : r
+                              ),
+                            });
+                          }}
+                          className="w-full h-[26px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </main>
     </div>
   );

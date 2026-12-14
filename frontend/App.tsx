@@ -56,6 +56,9 @@ import type {
   McpStatus,
   SplitOrientation,
   StoredCookie,
+  TestCase,
+  TestRun,
+  TestScenario,
 } from './types/api';
 import {
   buildUrlWithParams,
@@ -87,6 +90,7 @@ import { DevToolsDrawer, type DevToolsTab } from './components/DevToolsDrawer';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
 import { buildCookieHeader, mergeCapturedCookies } from './utils/cookieJar';
 import { hydrateResponsesById, serializeResponsesForWorkspace } from './utils/responsePersistence';
+import { applyScenarioToRequest, mergeScenarioEnvironment } from './utils/testScenarios';
 import { fetchWebMirrorWorkspace, getLastPushedMirrorVersion, subscribeWebMirrorEvents } from './utils/webMirror';
 import { parseOnlineConflict } from './utils/onlineConflict';
 import {
@@ -258,6 +262,10 @@ export default function App({
   const [environmentDrafts, setEnvironmentDrafts] = useState<Record<string, ApiEnvironment>>({});
   const [activeEnvId, setActiveEnvId] = useState<string>(initial.activeEnvId);
   const [history, setHistory] = useState<HistoryEntry[]>(initial.history);
+  const [testScenarios, setTestScenarios] = useState<TestScenario[]>(initial.testScenarios ?? []);
+  const [testCases, setTestCases] = useState<TestCase[]>(initial.testCases ?? []);
+  const [testRuns, setTestRuns] = useState<TestRun[]>(initial.testRuns ?? []);
+  const [activeScenarioId, setActiveScenarioId] = useState<string>('');
 
   // Workbench tabs & drafts
   const [openTabIds, setOpenTabIds] = useState<string[]>(() => [
@@ -602,6 +610,7 @@ export default function App({
         action: string;
         folder?: CollectionFolder;
         request?: ApiRequest;
+        scenario?: TestScenario;
         environmentId?: string;
         key?: string;
         value?: string;
@@ -609,7 +618,11 @@ export default function App({
       }>('mcp://workspace-mutated', (ev) => {
         if (!active) return;
         const payload = ev.payload;
-        if (payload.action === 'create_collection' && payload.folder) {
+        if (payload.action === 'create_scenario' && payload.scenario) {
+          const created = payload.scenario;
+          markChange('Create test scenario via MCP');
+          setTestScenarios((prev) => (prev.some((s) => s.id === created.id) ? prev : [...prev, created]));
+        } else if (payload.action === 'create_collection' && payload.folder) {
           const created = payload.folder;
           markChange(created.desktopParent ? 'Create folder via MCP' : 'Create collection via MCP');
           setFolders((prev) =>
@@ -874,6 +887,9 @@ export default function App({
       activeEnvId,
       history: history.slice(0, 60),
       responsesById: serializeResponsesForWorkspace(responsesById, requests),
+      testScenarios,
+      testCases,
+      testRuns: testRuns.slice(0, 30),
       cookies,
       autoCookies,
       appearance,
@@ -902,7 +918,7 @@ export default function App({
         saveTimerRef.current = undefined;
       }
     };
-  }, [folders, requests, environments, activeEnvId, history, responsesById, cookies, autoCookies, appearance, initial.driveSession, enqueueSave]);
+  }, [folders, requests, environments, activeEnvId, history, responsesById, testScenarios, testCases, testRuns, cookies, autoCookies, appearance, initial.driveSession, enqueueSave]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -915,11 +931,12 @@ export default function App({
           environments,
           activeEnvId,
           activeRequestId,
+          testScenarios,
         },
       }).catch(() => {});
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [folders, requests, drafts, environments, activeEnvId, activeRequestId]);
+  }, [folders, requests, drafts, environments, activeEnvId, activeRequestId, testScenarios]);
 
   // Desktop -> Web Mode Mirror: push live workspace snapshot whenever Desktop state changes.
   useEffect(() => {
@@ -933,7 +950,7 @@ export default function App({
       void invoke('web_mode_sync_workspace', { workspace: clean }).catch(() => {});
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [folders, requests, environments, activeEnvId, history, responsesById, cookies, autoCookies, appearance]);
+  }, [folders, requests, environments, activeEnvId, history, responsesById, testScenarios, testCases, testRuns, cookies, autoCookies, appearance]);
 
   // Web Mode Mirror -> Desktop: apply live edits sent from mirrored browser tabs.
   useEffect(() => {
@@ -950,6 +967,9 @@ export default function App({
       setActiveEnvId(incoming.activeEnvId ?? '');
       setHistory(incoming.history ?? []);
       setResponsesById(hydrateResponsesById(incoming.responsesById, incoming.history ?? [], incoming.requests ?? []));
+      if (incoming.testScenarios) setTestScenarios(incoming.testScenarios);
+      if (incoming.testCases) setTestCases(incoming.testCases);
+      if (incoming.testRuns) setTestRuns(incoming.testRuns);
       if (incoming.cookies) setCookies(incoming.cookies);
       if (typeof incoming.autoCookies === 'boolean') setAutoCookies(incoming.autoCookies);
       if (incoming.appearance || incoming.theme) {
@@ -995,6 +1015,9 @@ export default function App({
           setActiveEnvId(incoming.activeEnvId ?? '');
           setHistory(incoming.history ?? []);
           setResponsesById(hydrateResponsesById(incoming.responsesById, incoming.history ?? [], incoming.requests ?? []));
+          if (incoming.testScenarios) setTestScenarios(incoming.testScenarios);
+          if (incoming.testCases) setTestCases(incoming.testCases);
+          if (incoming.testRuns) setTestRuns(incoming.testRuns);
           if (incoming.cookies) setCookies(incoming.cookies);
           if (typeof incoming.autoCookies === 'boolean') setAutoCookies(incoming.autoCookies);
           if (incoming.appearance || incoming.theme) {
@@ -1195,20 +1218,41 @@ export default function App({
   }, [activeRequestId, drafts, requestsById, onlineRequests]);
 
   const dirtyRequestIds = useMemo(() => new Set(Object.keys(drafts)), [drafts]);
+  const folderById = useMemo(() => new Map(folders.map(folder => [folder.id, folder])), [folders]);
+
+  function collectionRoot(id: string) {
+    return folderAncestors(id, folderById)[0]?.id ?? id;
+  }
+
+  const activeRequestRootId = activeRequest ? collectionRoot(activeRequest.folderId) : '';
+  const workbenchScenarios = useMemo(
+    () =>
+      testScenarios.filter(
+        (s) =>
+          s.enabled &&
+          (!activeRequest ||
+            s.folderId === activeRequestRootId ||
+            s.folderId === activeRequest.folderId ||
+            s.folderId === 'global')
+      ),
+    [testScenarios, activeRequest, activeRequestRootId]
+  );
+  const activeScenario = useMemo(
+    () => workbenchScenarios.find((s) => s.id === activeScenarioId),
+    [workbenchScenarios, activeScenarioId]
+  );
+
   const displayedEnv = activeScreen === 'workbench' && activeRequest
-    ? environmentForRequest(activeRequest, activeEnv)
+    ? environmentForRequest(
+        applyScenarioToRequest(activeRequest, activeScenario),
+        mergeScenarioEnvironment(activeEnv, activeScenario)
+      )
     : activeEnv;
 
   const activeFolder = useMemo(
     () => folders.find((f) => f.id === activeRequest?.folderId) ?? onlineSnapshot?.folders.find(f => f.id === activeRequest?.folderId) ?? null,
     [folders, activeRequest, onlineSnapshot]
   );
-
-  const folderById = useMemo(() => new Map(folders.map(folder => [folder.id, folder])), [folders]);
-
-  function collectionRoot(id: string) {
-    return folderAncestors(id, folderById)[0]?.id ?? id;
-  }
 
   function profilesForCollection(root: string): CollectionVariableProfiles {
     return folders.find(folder => folder.id === root)?.collectionProfiles ?? localProfiles();
@@ -1934,20 +1978,22 @@ export default function App({
             error: res.data.error,
           };
         };
-        const preScriptSource = reqToRun.preRequestScript === undefined ? DEFAULT_PRE_REQUEST_SCRIPT : reqToRun.preRequestScript;
-        const preEffectiveEnv = environmentForRequest(reqToRun, activeEnv);
+        const scenarioEnv = mergeScenarioEnvironment(activeEnv, activeScenario);
+        const scenarioReq = applyScenarioToRequest(reqToRun, activeScenario);
+        const preScriptSource = scenarioReq.preRequestScript === undefined ? DEFAULT_PRE_REQUEST_SCRIPT : scenarioReq.preRequestScript;
+        const preEffectiveEnv = environmentForRequest(scenarioReq, scenarioEnv);
         const preResult = await runRequestScript(preScriptSource, preEffectiveEnv, undefined, {
-          hasScope: Boolean(reqToRun.collectionProfile || activeEnv),
+          hasScope: Boolean(scenarioReq.collectionProfile || scenarioEnv),
           request: {
-            method: reqToRun.method,
-            url: reqToRun.url,
-            headers: Object.fromEntries(reqToRun.headers.filter((h) => h.enabled && h.key.trim()).map((h) => [h.key.trim(), h.value])),
-            body: reqToRun.bodyContent,
+            method: scenarioReq.method,
+            url: scenarioReq.url,
+            headers: Object.fromEntries(scenarioReq.headers.filter((h) => h.enabled && h.key.trim()).map((h) => [h.key.trim(), h.value])),
+            body: scenarioReq.bodyContent,
           },
           onHttpRequest: scriptHttpBridge,
         });
-        appendConsoleLogs('Pre-request', reqToRun.name, preResult.logs);
-        const afterPre = applyScriptChanges(preResult.changes, reqToRun, activeEnv);
+        appendConsoleLogs('Pre-request', scenarioReq.name, preResult.logs);
+        const afterPre = applyScriptChanges(preResult.changes, scenarioReq, scenarioEnv);
         const resolved = resolveRequestPayload(afterPre.request, afterPre.env);
         if (autoCookiesRef.current && !Object.keys(resolved.headers).some((k) => k.toLowerCase() === 'cookie')) {
           const cookieHeader = buildCookieHeader(cookiesRef.current, resolved.url);
@@ -1969,7 +2015,7 @@ export default function App({
               onHttpRequest: scriptHttpBridge,
             }
           );
-          appendConsoleLogs('Post-request', reqToRun.name, postResult.logs);
+          appendConsoleLogs('Post-request', scenarioReq.name, postResult.logs);
           applyScriptChanges(postResult.changes, afterPre.request, afterPre.env);
         }
 
@@ -2003,6 +2049,15 @@ export default function App({
             data.headers || {},
             data.body || ''
           );
+          if (activeScenario?.expectedStatus && activeScenario.expectedStatus > 0) {
+            assertionResults.push({
+              ruleId: `scn_status_${activeScenario.id}`,
+              label: `Scenario "${activeScenario.name}" status == ${activeScenario.expectedStatus}`,
+              passed: data.status === activeScenario.expectedStatus,
+              actual: String(data.status),
+              expected: String(activeScenario.expectedStatus),
+            });
+          }
           apiResponse = {
             status: data.status,
             statusText: data.statusText || 'OK',
@@ -2079,7 +2134,7 @@ export default function App({
         if (abortControllerRef.current === controller) setLoadingRequestId(null);
       }
     },
-    [activeEnv, appendConsoleLogs]
+    [activeEnv, activeScenario, appendConsoleLogs]
   );
 
   // Global keyboard shortcuts (Cmd+K, Cmd+Enter, Cmd+S, Escape)
@@ -2957,15 +3012,33 @@ export default function App({
                         />
                       </div>
 
-                      {resolvedPreview && (
-                        <div
-                          className="hidden md:flex items-center gap-1.5 font-mono text-[11px] text-ui-muted truncate max-w-[45%]"
-                          title={resolvedPreview}
-                        >
-                          <span className="shrink-0">Resolved:</span>
-                          <span className="text-ui-secondary truncate">{resolvedPreview}</span>
-                        </div>
-                      )}
+                      <div className="flex items-center gap-2 min-w-0">
+                        {workbenchScenarios.length > 0 && (
+                          <select
+                            aria-label="Active test scenario"
+                            value={activeScenario?.id ?? ''}
+                            onChange={(e) => setActiveScenarioId(e.target.value)}
+                            className="h-[24px] px-2 rounded-[4px] border border-ui-border bg-ui-canvas text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent shrink-0"
+                            title="Pilih skenario data (role, email, password) untuk mengetes endpoint ini"
+                          >
+                            <option value="">Scenario: Default</option>
+                            {workbenchScenarios.map((scn) => (
+                              <option key={scn.id} value={scn.id}>
+                                {scn.name}{scn.role ? ` (${scn.role})` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        {resolvedPreview && (
+                          <div
+                            className="hidden md:flex items-center gap-1.5 font-mono text-[11px] text-ui-muted truncate max-w-[340px]"
+                            title={resolvedPreview}
+                          >
+                            <span className="shrink-0">Resolved:</span>
+                            <span className="text-ui-secondary truncate">{resolvedPreview}</span>
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     {/* Unified Method + URL + Save + Send Group */}
@@ -3130,6 +3203,29 @@ export default function App({
               folders={folders}
               requests={requests}
               activeEnv={activeEnv}
+              scenarios={testScenarios}
+              onChangeScenarios={(next) => {
+                markChange('Update test scenarios');
+                setTestScenarios(next);
+              }}
+              testCases={testCases}
+              onChangeTestCases={(next) => {
+                markChange('Update test cases');
+                setTestCases(next);
+              }}
+              testRuns={testRuns}
+              onAddTestRun={(run) => {
+                markChange('Save test run');
+                setTestRuns((prev) => [run, ...prev].slice(0, 30));
+              }}
+              onUpdateTestRun={(updated) => {
+                markChange('Update test run');
+                setTestRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+              }}
+              onDeleteTestRun={(runId) => {
+                markChange('Delete test run');
+                setTestRuns((prev) => prev.filter((r) => r.id !== runId));
+              }}
               onOpenRequest={(reqId) => {
                 handleSelectRequest(reqId);
                 setActiveScreen('workbench');

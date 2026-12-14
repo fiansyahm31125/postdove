@@ -65,6 +65,7 @@ const MCP_TOOLS: Array<{ name: string; desc: string; write: boolean }> = [
   { name: 'list_requests', desc: 'Cari request berdasarkan nama/URL/method', write: false },
   { name: 'get_request', desc: 'Inspeksi detail headers, params, body, scripts', write: false },
   { name: 'list_environments', desc: 'Lihat daftar environment & variables', write: false },
+  { name: 'list_scenarios', desc: 'Lihat daftar skenario TestRail (role, email, password)', write: false },
   { name: 'send_saved_request', desc: 'Jalankan request tersimpan + env aktif', write: false },
   { name: 'send_http_request', desc: 'Kirim HTTP request ad-hoc langsung', write: false },
   { name: 'create_collection', desc: 'Buat koleksi atau subfolder baru di PostDove', write: true },
@@ -72,6 +73,7 @@ const MCP_TOOLS: Array<{ name: string; desc: string; write: boolean }> = [
   { name: 'create_request', desc: 'Buat request baru ke koleksi PostDove', write: true },
   { name: 'update_request', desc: 'Ubah URL/headers/body request tersimpan', write: true },
   { name: 'set_environment_variable', desc: 'Simpan variable/token ke environment', write: true },
+  { name: 'create_scenario', desc: 'Tambah skenario test (role, email, password, expectedStatus)', write: true },
 ];
 
 const DEFAULT_DISABLED_TOOLS = MCP_TOOLS.filter((t) => t.write).map((t) => t.name);

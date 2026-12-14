@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.18',
+    title: 'TestRail-Style Scenarios, Test Cases & Test Runs',
+    date: '2026-12-14',
+    summary: 'Added TestRail-inspired test cases, multi-scenario data-driven execution (role, email, password, expected status), Workbench scenario switcher, and MCP scenario tools.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added Scenarios & Cases management in Runner with role, email, password, extra variables, expected HTTP status, Auth Presets, CSV/JSON import, and Test Cases repository.',
+      },
+      {
+        category: 'new',
+        text: 'Added multi-scenario Runner execution with isolated per-scenario tokens, Block-on-fail mode, TestRail status progress bars (Passed/Failed/Blocked/Retest/Untested), saved Test Runs with manual triage comments, CSV/JSON export, Workbench Scenario picker, and MCP list_scenarios/create_scenario tools.',
+      },
+    ],
+  },
+  {
     version: '0.2.17',
     title: 'Stop Auto-Creating timestamp Variable',
     date: '2026-12-14',
