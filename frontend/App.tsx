@@ -612,10 +612,16 @@ export default function App({
       listen<{
         action: string;
         folder?: CollectionFolder;
+        folderId?: string;
+        deletedFolderIds?: string[];
         request?: ApiRequest;
+        requestId?: string;
         scenario?: TestScenario;
         scenarioId?: string;
         image?: TestEvidenceImage;
+        imageId?: string;
+        stage?: string;
+        environment?: ApiEnvironment;
         environmentId?: string;
         key?: string;
         value?: string;
@@ -634,10 +640,36 @@ export default function App({
               return { ...s, evidenceImages: upsertScenarioEvidenceImage(existing, image) };
             })
           );
+        } else if (payload.action === 'delete_scenario_image' && payload.scenarioId) {
+          const { scenarioId, stage, imageId } = payload;
+          markChange('Delete scenario image via MCP');
+          setTestScenarios((prev) =>
+            prev.map((s) => {
+              if (s.id !== scenarioId) return s;
+              const nextImgs = (s.evidenceImages ?? []).filter((img) => {
+                if (imageId && img.id === imageId) return false;
+                if (stage) {
+                  const want = stage.toLowerCase() === 'before' ? 'before' : 'after';
+                  const cur = img.stage === 'before' ? 'before' : 'after';
+                  if (cur === want) return false;
+                }
+                return true;
+              });
+              return { ...s, evidenceImages: nextImgs };
+            })
+          );
         } else if (payload.action === 'create_scenario' && payload.scenario) {
           const created = payload.scenario;
           markChange('Create test scenario via MCP');
           setTestScenarios((prev) => (prev.some((s) => s.id === created.id) ? prev : [...prev, created]));
+        } else if (payload.action === 'update_scenario' && payload.scenario) {
+          const updated = payload.scenario;
+          markChange('Update test scenario via MCP');
+          setTestScenarios((prev) => prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s)));
+        } else if (payload.action === 'delete_scenario' && payload.scenarioId) {
+          const targetId = payload.scenarioId;
+          markChange('Delete test scenario via MCP');
+          setTestScenarios((prev) => prev.filter((s) => s.id !== targetId));
         } else if (payload.action === 'create_collection' && payload.folder) {
           const created = payload.folder;
           markChange(created.desktopParent ? 'Create folder via MCP' : 'Create collection via MCP');
@@ -661,6 +693,23 @@ export default function App({
                 : f
             )
           );
+        } else if (payload.action === 'delete_collection' && payload.folderId) {
+          const deletedSet = new Set(payload.deletedFolderIds?.length ? payload.deletedFolderIds : [payload.folderId]);
+          markChange('Delete collection via MCP');
+          setFolders((prev) => prev.filter((f) => !deletedSet.has(f.id)));
+          setRequests((prev) => {
+            const removedReqIds = new Set(prev.filter((r) => deletedSet.has(r.folderId)).map((r) => r.id));
+            if (removedReqIds.size > 0) {
+              setOpenTabIds((tabs) => tabs.filter((id) => !removedReqIds.has(id)));
+              setDrafts((d) => {
+                const copy = { ...d };
+                for (const id of removedReqIds) delete copy[id];
+                return copy;
+              });
+            }
+            return prev.filter((r) => !deletedSet.has(r.folderId));
+          });
+          setTestScenarios((prev) => prev.filter((s) => !deletedSet.has(s.folderId)));
         } else if (payload.action === 'create_request' && payload.request) {
           const created = payload.request;
           markChange('Create request via MCP');
@@ -671,6 +720,35 @@ export default function App({
           setRequests((prev) => prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)));
           setDrafts((prev) =>
             prev[updated.id] ? { ...prev, [updated.id]: { ...prev[updated.id], ...updated } } : prev
+          );
+        } else if (payload.action === 'delete_request' && payload.requestId) {
+          const targetId = payload.requestId;
+          markChange('Delete request via MCP');
+          setRequests((prev) => prev.filter((r) => r.id !== targetId));
+          setOpenTabIds((tabs) => tabs.filter((id) => id !== targetId));
+          setDrafts((prev) => {
+            if (!(targetId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[targetId];
+            return copy;
+          });
+        } else if (payload.action === 'create_environment' && payload.environment) {
+          const created = payload.environment;
+          markChange('Create environment via MCP');
+          setEnvironments((prev) => (prev.some((e) => e.id === created.id) ? prev : [...prev, created]));
+        } else if (
+          payload.action === 'delete_environment_variable' &&
+          payload.environmentId &&
+          payload.key
+        ) {
+          const { environmentId, key } = payload;
+          markChange('Delete environment variable via MCP');
+          setEnvironments((prev) =>
+            prev.map((env) =>
+              env.id === environmentId
+                ? { ...env, variables: env.variables.filter((v) => v.key.trim() !== key) }
+                : env
+            )
           );
         } else if (
           payload.action === 'set_environment_variable' &&

@@ -27,11 +27,18 @@ pub const DEFAULT_PORT: u16 = 46330;
 const WRITE_TOOLS: &[&str] = &[
     "create_collection",
     "rename_collection",
+    "delete_collection",
     "create_request",
     "update_request",
+    "delete_request",
+    "create_environment",
     "set_environment_variable",
+    "delete_environment_variable",
     "create_scenario",
+    "update_scenario",
+    "delete_scenario",
     "attach_scenario_image",
+    "delete_scenario_image",
 ];
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -1681,11 +1688,18 @@ impl Mcp {
             "send_http_request" => self.tool_send_http_request(args).await,
             "create_collection" => self.tool_create_collection(args),
             "rename_collection" => self.tool_rename_collection(args),
+            "delete_collection" => self.tool_delete_collection(args),
             "create_request" => self.tool_create_request(args),
             "update_request" => self.tool_update_request(args),
+            "delete_request" => self.tool_delete_request(args),
+            "create_environment" => self.tool_create_environment(args),
             "set_environment_variable" => self.tool_set_environment_variable(args),
+            "delete_environment_variable" => self.tool_delete_environment_variable(args),
             "create_scenario" => self.tool_create_scenario(args),
+            "update_scenario" => self.tool_update_scenario(args),
+            "delete_scenario" => self.tool_delete_scenario(args),
             "attach_scenario_image" => self.tool_attach_scenario_image(args),
+            "delete_scenario_image" => self.tool_delete_scenario_image(args),
             _ => tool_error(format!("Unknown tool: {name}")),
         }
     }
@@ -2178,6 +2192,121 @@ impl Mcp {
         tool_ok(json!({ "updated": true, "collection": updated_obj }))
     }
 
+    fn tool_delete_collection(&self, args: Value) -> Value {
+        let Some(folder_id) = args
+            .get("folderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: folderId".into());
+        };
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+
+        if !guard
+            .folders
+            .iter()
+            .any(|f| f["id"].as_str() == Some(folder_id))
+        {
+            return tool_error(format!("Collection or folder '{folder_id}' not found."));
+        }
+
+        // Collect target folder and all nested descendant folders.
+        let mut to_delete: HashSet<String> = HashSet::new();
+        to_delete.insert(folder_id.to_owned());
+        loop {
+            let mut added = false;
+            for f in &guard.folders {
+                let fid = f["id"].as_str().unwrap_or("");
+                let pid = f["desktopParent"].as_str().unwrap_or("");
+                if !fid.is_empty() && !to_delete.contains(fid) && to_delete.contains(pid) {
+                    to_delete.insert(fid.to_owned());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        let before_reqs = guard.requests.len();
+        let before_scns = guard.test_scenarios.len();
+        guard
+            .folders
+            .retain(|f| !to_delete.contains(f["id"].as_str().unwrap_or("")));
+        guard
+            .requests
+            .retain(|r| !to_delete.contains(r["folderId"].as_str().unwrap_or("")));
+        guard
+            .test_scenarios
+            .retain(|s| !to_delete.contains(s["folderId"].as_str().unwrap_or("")));
+        let deleted_requests = before_reqs.saturating_sub(guard.requests.len());
+        let deleted_scenarios = before_scns.saturating_sub(guard.test_scenarios.len());
+        let mut deleted_folder_ids: Vec<String> = to_delete.into_iter().collect();
+        deleted_folder_ids.sort();
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "delete_collection",
+                "folderId": folder_id,
+                "deletedFolderIds": deleted_folder_ids
+            }),
+        );
+        tool_ok(json!({
+            "deleted": true,
+            "folderId": folder_id,
+            "deletedFolderIds": deleted_folder_ids,
+            "deletedRequestCount": deleted_requests,
+            "deletedScenarioCount": deleted_scenarios
+        }))
+    }
+
+    fn apply_optional_qa_fields(target: &mut serde_json::Map<String, Value>, args: &Value) {
+        const QA_STR_FIELDS: &[&str] = &[
+            "testId",
+            "testedAt",
+            "platform",
+            "description",
+            "expected",
+            "label",
+            "testNote",
+            "pic",
+            "comment",
+        ];
+        for key in QA_STR_FIELDS {
+            if let Some(val) = args.get(*key).and_then(Value::as_str) {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    target.remove(*key);
+                } else {
+                    target.insert((*key).to_owned(), Value::String(trimmed.to_owned()));
+                }
+            }
+        }
+        if let Some(res) = args.get("result").and_then(Value::as_str) {
+            let norm = match res.trim().to_ascii_lowercase().as_str() {
+                "pass" | "passed" => Some("passed"),
+                "fail" | "failed" => Some("failed"),
+                "blocked" => Some("blocked"),
+                "retest" => Some("retest"),
+                "untested" => Some("untested"),
+                "" => None,
+                _ => None,
+            };
+            if let Some(status) = norm {
+                target.insert("result".into(), Value::String(status.to_owned()));
+            } else {
+                target.remove("result");
+            }
+        }
+    }
+
     fn tool_create_scenario(&self, args: Value) -> Value {
         let Some(name) = args
             .get("name")
@@ -2226,11 +2355,14 @@ impl Mcp {
             "enabled": true,
             "variables": Value::Object(variables),
         });
-        if let Some(r) = role {
-            scn_obj["role"] = Value::String(r.to_owned());
-        }
-        if let Some(exp) = expected_status {
-            scn_obj["expectedStatus"] = Value::Number(exp.into());
+        if let Some(obj) = scn_obj.as_object_mut() {
+            if let Some(r) = role {
+                obj.insert("role".into(), Value::String(r.to_owned()));
+            }
+            if let Some(exp) = expected_status {
+                obj.insert("expectedStatus".into(), Value::Number(exp.into()));
+            }
+            Self::apply_optional_qa_fields(obj, &args);
         }
         guard.test_scenarios.push(scn_obj.clone());
         drop(guard);
@@ -2240,6 +2372,184 @@ impl Mcp {
             json!({ "action": "create_scenario", "scenario": scn_obj }),
         );
         tool_ok(json!({ "created": true, "scenario": scn_obj }))
+    }
+
+    fn tool_update_scenario(&self, args: Value) -> Value {
+        let Some(scenario_id) = args
+            .get("scenarioId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: scenarioId".into());
+        };
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(scn) = guard
+            .test_scenarios
+            .iter_mut()
+            .find(|s| s["id"].as_str() == Some(scenario_id))
+        else {
+            return tool_error(format!("Scenario '{scenario_id}' not found."));
+        };
+        let Some(obj) = scn.as_object_mut() else {
+            return tool_error("Invalid scenario entry.".into());
+        };
+
+        if let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim) {
+            if !name.is_empty() {
+                obj.insert("name".into(), Value::String(name.to_owned()));
+            }
+        }
+        if let Some(role) = args.get("role").and_then(Value::as_str).map(str::trim) {
+            if role.is_empty() {
+                obj.remove("role");
+            } else {
+                obj.insert("role".into(), Value::String(role.to_owned()));
+            }
+        }
+        if let Some(enabled) = args.get("enabled").and_then(Value::as_bool) {
+            obj.insert("enabled".into(), Value::Bool(enabled));
+        }
+        if let Some(exp) = args.get("expectedStatus").and_then(Value::as_u64) {
+            if exp > 0 {
+                obj.insert("expectedStatus".into(), Value::Number(exp.into()));
+            } else {
+                obj.remove("expectedStatus");
+            }
+        }
+        if let Some(vars) = args.get("variables").and_then(Value::as_object) {
+            obj.insert("variables".into(), Value::Object(vars.clone()));
+        }
+        Self::apply_optional_qa_fields(obj, &args);
+        let updated = Value::Object(obj.clone());
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "update_scenario", "scenario": updated }),
+        );
+        tool_ok(json!({ "updated": true, "scenario": updated }))
+    }
+
+    fn tool_delete_scenario(&self, args: Value) -> Value {
+        let Some(scenario_id) = args
+            .get("scenarioId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: scenarioId".into());
+        };
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let before = guard.test_scenarios.len();
+        guard
+            .test_scenarios
+            .retain(|s| s["id"].as_str() != Some(scenario_id));
+        if guard.test_scenarios.len() == before {
+            return tool_error(format!("Scenario '{scenario_id}' not found."));
+        }
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "delete_scenario", "scenarioId": scenario_id }),
+        );
+        tool_ok(json!({ "deleted": true, "scenarioId": scenario_id }))
+    }
+
+    fn tool_delete_scenario_image(&self, args: Value) -> Value {
+        let Some(scenario_id) = args
+            .get("scenarioId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: scenarioId".into());
+        };
+        let stage_filter = args
+            .get("stage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|s| !s.is_empty());
+        let image_id_filter = args
+            .get("imageId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+
+        if stage_filter.is_none() && image_id_filter.is_none() {
+            return tool_error("Provide either stage ('before' or 'after') or imageId.".into());
+        }
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(scn) = guard
+            .test_scenarios
+            .iter_mut()
+            .find(|s| s["id"].as_str() == Some(scenario_id))
+        else {
+            return tool_error(format!("Scenario '{scenario_id}' not found."));
+        };
+        let removed_count = if let Some(list) = scn
+            .get_mut("evidenceImages")
+            .and_then(Value::as_array_mut)
+        {
+            let before = list.len();
+            list.retain(|img| {
+                if let Some(target_id) = image_id_filter {
+                    if img["id"].as_str() == Some(target_id) {
+                        return false;
+                    }
+                }
+                if let Some(target_stage) = stage_filter.as_deref() {
+                    let img_stage = img["stage"]
+                        .as_str()
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_else(|| "after".to_owned());
+                    let normalized = if img_stage == "before" { "before" } else { "after" };
+                    let want = if target_stage == "before" { "before" } else { "after" };
+                    if normalized == want {
+                        return false;
+                    }
+                }
+                true
+            });
+            before.saturating_sub(list.len())
+        } else {
+            0
+        };
+        let remaining = scn
+            .get("evidenceImages")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "delete_scenario_image",
+                "scenarioId": scenario_id,
+                "stage": stage_filter,
+                "imageId": image_id_filter
+            }),
+        );
+        tool_ok(json!({
+            "deleted": removed_count > 0,
+            "removedCount": removed_count,
+            "remainingCount": remaining,
+            "scenarioId": scenario_id
+        }))
     }
 
     fn tool_attach_scenario_image(&self, args: Value) -> Value {
@@ -2664,6 +2974,152 @@ impl Mcp {
             "key": key
         }))
     }
+
+    fn tool_delete_request(&self, args: Value) -> Value {
+        let Some(request_id) = args
+            .get("requestId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: requestId".into());
+        };
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let before = guard.requests.len();
+        guard
+            .requests
+            .retain(|r| r["id"].as_str() != Some(request_id));
+        if guard.requests.len() == before {
+            return tool_error(format!("Request '{request_id}' not found."));
+        }
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "delete_request", "requestId": request_id }),
+        );
+        tool_ok(json!({ "deleted": true, "requestId": request_id }))
+    }
+
+    fn tool_create_environment(&self, args: Value) -> Value {
+        let Some(name) = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            return tool_error("Missing required argument: name".into());
+        };
+        let description = args
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let vars_obj = args
+            .get("variables")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let env_id = generate_id("env", seq);
+        let mut variables: Vec<Value> = Vec::new();
+        for (idx, (k, v)) in vars_obj.into_iter().enumerate() {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val_str = v.as_str().map(ToOwned::to_owned).unwrap_or_else(|| v.to_string());
+            variables.push(json!({
+                "id": format!("var_{seq}_{idx}"),
+                "key": trimmed,
+                "initialValue": val_str,
+                "currentValue": val_str,
+                "isSecret": false,
+                "enabled": true
+            }));
+        }
+
+        let env_obj = json!({
+            "id": env_id,
+            "name": name,
+            "description": description,
+            "variables": variables
+        });
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        guard.environments.push(env_obj.clone());
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "create_environment", "environment": env_obj }),
+        );
+        tool_ok(json!({ "created": true, "environment": env_obj }))
+    }
+
+    fn tool_delete_environment_variable(&self, args: Value) -> Value {
+        let Some(key) = args
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return tool_error("Missing required argument: key".into());
+        };
+        let target_env_id = args.get("environmentId").and_then(Value::as_str);
+
+        let env_id_used: String;
+        let mut removed = false;
+        if let Ok(mut guard) = self.workspace.write() {
+            let desired = target_env_id
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&guard.active_env_id)
+                .to_owned();
+            if let Some(env) = guard
+                .environments
+                .iter_mut()
+                .find(|e| e["id"].as_str() == Some(desired.as_str()))
+            {
+                env_id_used = env["id"].as_str().unwrap_or("").to_owned();
+                if let Some(vars) = env.get_mut("variables").and_then(Value::as_array_mut) {
+                    let before = vars.len();
+                    vars.retain(|v| v["key"].as_str().map(str::trim) != Some(key));
+                    removed = vars.len() < before;
+                }
+            } else {
+                return tool_error("Target environment not found.".into());
+            }
+        } else {
+            return tool_error("Workspace unavailable".into());
+        }
+
+        if !removed {
+            return tool_error(format!("Variable '{key}' not found in environment '{env_id_used}'."));
+        }
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "delete_environment_variable",
+                "environmentId": env_id_used,
+                "key": key
+            }),
+        );
+        tool_ok(json!({
+            "deleted": true,
+            "environmentId": env_id_used,
+            "key": key
+        }))
+    }
 }
 
 fn build_environment_list(
@@ -2900,6 +3356,19 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false }
             }),
             json!({
+                "name": "delete_collection",
+                "description": "Delete an existing collection or subfolder (and all nested subfolders, requests, and scenarios inside it) in PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["folderId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "folderId": { "type": "string", "description": "Collection or folder ID from list_collections." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            }),
+            json!({
                 "name": "create_request",
                 "description": "Create a new saved request in a PostDove collection/folder.",
                 "inputSchema": {
@@ -2938,6 +3407,34 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false }
             }),
             json!({
+                "name": "delete_request",
+                "description": "Delete a saved request from PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["requestId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "requestId": { "type": "string", "description": "Request ID from list_requests." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            }),
+            json!({
+                "name": "create_environment",
+                "description": "Create a new environment in PostDove with optional initial variables.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "name": { "type": "string", "description": "Environment name (e.g. Staging, Production)." },
+                        "description": { "type": "string", "description": "Optional description." },
+                        "variables": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional initial key-value variables." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
                 "name": "set_environment_variable",
                 "description": "Set or update a variable in the active or target environment.",
                 "inputSchema": {
@@ -2954,21 +3451,86 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false }
             }),
             json!({
+                "name": "delete_environment_variable",
+                "description": "Delete a variable by key from the active or target environment.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["key"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "key": { "type": "string", "description": "Variable key to delete." },
+                        "environmentId": { "type": "string", "description": "Optional environment ID (defaults to active environment)." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            }),
+            json!({
                 "name": "create_scenario",
-                "description": "Create a TestRail-style test scenario (role, email, password, expectedStatus, variables) in PostDove.",
+                "description": "Create a TestRail-style test scenario (role, variables, expectedStatus, and optional QA sheet fields) in PostDove.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["name"],
                     "additionalProperties": false,
                     "properties": {
-                        "name": { "type": "string", "description": "Scenario name (e.g. Admin Valid, Wrong Password)." },
-                        "role": { "type": "string", "description": "Optional role label (e.g. admin, staff, guest)." },
+                        "name": { "type": "string", "description": "Scenario name (e.g. Admin Valid, Refactor Visual Check)." },
+                        "role": { "type": "string", "description": "Optional role label (e.g. admin, staff, manager)." },
                         "folderId": { "type": "string", "description": "Optional collection/folder ID." },
                         "variables": { "type": "object", "additionalProperties": { "type": "string" } },
-                        "expectedStatus": { "type": "integer", "description": "Optional expected HTTP status code." }
+                        "expectedStatus": { "type": "integer", "description": "Optional expected HTTP status code." },
+                        "testId": { "type": "string", "description": "Optional QA Test ID (e.g. L-P02)." },
+                        "testedAt": { "type": "string", "description": "Optional test date/time." },
+                        "platform": { "type": "string", "description": "Optional platform (e.g. InAct Web, API)." },
+                        "description": { "type": "string", "description": "Optional test steps / description." },
+                        "expected": { "type": "string", "description": "Optional expected behavior." },
+                        "result": { "type": "string", "enum": ["passed", "failed", "blocked", "retest", "untested", "Pass", "Fail"], "description": "Optional QA result status." },
+                        "label": { "type": "string", "description": "Optional label (e.g. Positif, Negatif, Refactor)." },
+                        "testNote": { "type": "string", "description": "Optional QA test note." },
+                        "pic": { "type": "string", "description": "Optional PIC (person in charge)." },
+                        "comment": { "type": "string", "description": "Optional comment." }
                     }
                 },
                 "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "update_scenario",
+                "description": "Update an existing TestRail scenario (name, role, enabled, variables, expectedStatus, or QA sheet fields) in PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["scenarioId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "scenarioId": { "type": "string", "description": "Target scenario ID from list_scenarios." },
+                        "name": { "type": "string" },
+                        "role": { "type": "string" },
+                        "enabled": { "type": "boolean" },
+                        "variables": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "expectedStatus": { "type": "integer" },
+                        "testId": { "type": "string" },
+                        "testedAt": { "type": "string" },
+                        "platform": { "type": "string" },
+                        "description": { "type": "string" },
+                        "expected": { "type": "string" },
+                        "result": { "type": "string", "enum": ["passed", "failed", "blocked", "retest", "untested", "Pass", "Fail", ""] },
+                        "label": { "type": "string" },
+                        "testNote": { "type": "string" },
+                        "pic": { "type": "string" },
+                        "comment": { "type": "string" }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "delete_scenario",
+                "description": "Delete a TestRail scenario from PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["scenarioId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "scenarioId": { "type": "string", "description": "Scenario ID from list_scenarios." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
             }),
             json!({
                 "name": "attach_scenario_image",
@@ -2986,6 +3548,21 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                     }
                 },
                 "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "delete_scenario_image",
+                "description": "Remove an attached Before or After screenshot from a TestRail scenario.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["scenarioId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "scenarioId": { "type": "string", "description": "Target scenario ID from list_scenarios." },
+                        "stage": { "type": "string", "enum": ["before", "after"], "description": "Remove the image in the 'before' or 'after' slot." },
+                        "imageId": { "type": "string", "description": "Optional specific image ID to remove." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
             }),
         ]);
     tools
@@ -3768,6 +4345,244 @@ mod tests {
             assert_eq!(imgs[1]["name"], "login-failed.png");
         }
 
+        // update_scenario (QA sheet fields + variables)
+        let updated_scn = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 133,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_scenario",
+                    "arguments": {
+                        "scenarioId": scn_id,
+                        "testId": "L-P01",
+                        "platform": "InAct Web",
+                        "result": "Pass",
+                        "label": "Positif"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(updated_scn["result"]["isError"], false, "updated_scn={updated_scn}");
+        assert_eq!(updated_scn["result"]["structuredContent"]["scenario"]["testId"], "L-P01");
+        assert_eq!(updated_scn["result"]["structuredContent"]["scenario"]["result"], "passed");
+
+        // delete_scenario_image (remove 'before' slot)
+        let del_img = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 134,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_scenario_image",
+                    "arguments": {
+                        "scenarioId": scn_id,
+                        "stage": "before"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(del_img["result"]["isError"], false, "del_img={del_img}");
+        assert_eq!(del_img["result"]["structuredContent"]["remainingCount"], 1);
+
+        // delete_scenario
+        let del_scn = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 135,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_scenario",
+                    "arguments": { "scenarioId": scn_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(del_scn["result"]["isError"], false, "del_scn={del_scn}");
+        assert!(mcp.workspace.read().unwrap().test_scenarios.is_empty());
+
+        // create_environment + delete_environment_variable
+        let created_env = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 136,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_environment",
+                    "arguments": {
+                        "name": "Staging",
+                        "variables": { "baseUrl": "https://staging.example.com", "tempKey": "123" }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(created_env["result"]["isError"], false, "created_env={created_env}");
+        let new_env_id = created_env["result"]["structuredContent"]["environment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let del_env_var = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 137,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_environment_variable",
+                    "arguments": { "environmentId": new_env_id, "key": "tempKey" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(del_env_var["result"]["isError"], false, "del_env_var={del_env_var}");
+
+        // delete_request + delete_collection (cascading child folders & requests)
+        let temp_col = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 138,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_collection",
+                    "arguments": { "name": "TempToDelete" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let temp_col_id = temp_col["result"]["structuredContent"]["collection"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let temp_sub = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 139,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_collection",
+                    "arguments": { "name": "NestedChild", "parentId": temp_col_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let temp_sub_id = temp_sub["result"]["structuredContent"]["collection"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let temp_req = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 140,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_request",
+                    "arguments": { "name": "TempReq", "url": "https://example.com", "folderId": temp_sub_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let temp_req_id = temp_req["result"]["structuredContent"]["request"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let del_req = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 142,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_request",
+                    "arguments": { "requestId": temp_req_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(del_req["result"]["isError"], false, "del_req={del_req}");
+
+        let del_col = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 143,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_collection",
+                    "arguments": { "folderId": temp_col_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(del_col["result"]["isError"], false, "del_col={del_col}");
+        assert_eq!(
+            del_col["result"]["structuredContent"]["deletedFolderIds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
         // Per-tool toggle: disable send_http_request individually while keeping others active.
         let toggled = mcp
             .update_config(McpConfigPatch {
@@ -3785,7 +4600,7 @@ mod tests {
         assert!(toggled.allow_write);
 
         let after_toggle_test = mcp.self_test().await.unwrap();
-        assert_eq!(after_toggle_test.tool_count, 13);
+        assert_eq!(after_toggle_test.tool_count, 20);
 
         let disabled_call = client
             .post(&endpoint)

@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.22',
+    title: 'Complete MCP CRUD Tools (21 Tools)',
+    date: '2026-12-14',
+    summary: 'Completed the PostDove MCP Server toolset with full CRUD support across collections, requests, environments, and TestRail scenarios/screenshots.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added delete_collection (cascading nested folders, requests, and scenarios) and delete_request MCP tools with automatic UI/tab cleanup.',
+      },
+      {
+        category: 'new',
+        text: 'Added create_environment and delete_environment_variable MCP tools for full environment management.',
+      },
+      {
+        category: 'new',
+        text: 'Added update_scenario, delete_scenario, and delete_scenario_image MCP tools, plus optional QA Sheet fields support in create_scenario and update_scenario.',
+      },
+    ],
+  },
+  {
     version: '0.2.21',
     title: 'Flexible TestRail Cards, Resizable Sidebar, Filters & QA Sheet Fields',
     date: '2026-12-14',
