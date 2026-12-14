@@ -6,6 +6,7 @@ import type {
   TestRun,
   TestRunResultItem,
   TestScenario,
+  TestScenarioAttachment,
 } from '../types/api';
 
 function scenarioVarsMap(scenario: TestScenario): Record<string, string> {
@@ -233,7 +234,7 @@ export function parseScenariosFromText(
   const reservedKeys = new Set([
     'name', 'scenario', 'role', 'expectedstatus', 'expected_status', 'status',
     'testid', 'test id #', 'test id', 'testedat', 'test date/time', 'date',
-    'platform', 'description', 'expected', 'result', 'label',
+    'platform', 'jenis', 'category', 'type', 'description', 'expected', 'result', 'label',
     'testnote', 'test note', 'pic', 'attachment', 'comment',
   ]);
   const out: TestScenario[] = [];
@@ -254,6 +255,7 @@ export function parseScenariosFromText(
     const testId = (rowLower['test id #'] || rowLower['test id'] || rowLower.testid || '').trim() || undefined;
     const testedAt = (rowLower['test date/time'] || rowLower.testedat || rowLower.date || '').trim() || undefined;
     const platform = (rowLower.platform || '').trim() || undefined;
+    const category = (rowLower.jenis || rowLower.category || rowLower.type || '').trim() || undefined;
     const description = (rowLower.description || '').trim() || undefined;
     const expected = (rowLower.expected || '').trim() || undefined;
     const result = parseResultStatus(rowLower.result);
@@ -261,6 +263,23 @@ export function parseScenariosFromText(
     const testNote = (rowLower['test note'] || rowLower.testnote || '').trim() || undefined;
     const pic = (rowLower.pic || '').trim() || undefined;
     const comment = (rowLower.comment || '').trim() || undefined;
+    const attachmentRaw = (rowLower.attachment || '').trim();
+    const attachments: TestScenarioAttachment[] | undefined = attachmentRaw
+      ? attachmentRaw
+          .split('|')
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .map((part, idx) => {
+            const isUrl = /^https?:\/\//i.test(part);
+            return {
+              id: `att_csv_${i}_${idx}`,
+              name: isUrl ? part.replace(/^https?:\/\//i, '').slice(0, 60) : part,
+              kind: 'link' as const,
+              ...(isUrl ? { url: part } : {}),
+              addedAt: new Date().toISOString(),
+            };
+          })
+      : undefined;
 
     const variables: Record<string, string> = {};
     for (const [k, v] of Object.entries(row)) {
@@ -280,6 +299,7 @@ export function parseScenariosFromText(
       ...(testId ? { testId } : {}),
       ...(testedAt ? { testedAt } : {}),
       ...(platform ? { platform } : {}),
+      ...(category ? { category } : {}),
       ...(description ? { description } : {}),
       ...(expected ? { expected } : {}),
       ...(result ? { result } : {}),
@@ -287,6 +307,7 @@ export function parseScenariosFromText(
       ...(testNote ? { testNote } : {}),
       ...(pic ? { pic } : {}),
       ...(comment ? { comment } : {}),
+      ...(attachments?.length ? { attachments } : {}),
     });
   }
   return out;
@@ -331,6 +352,7 @@ export function exportScenariosQaCsv(scenarios: readonly TestScenario[]): string
     'Test ID #',
     'Test Date/Time',
     'Platform',
+    'Jenis',
     'Scenario',
     'Description',
     'Expected',
@@ -343,13 +365,14 @@ export function exportScenariosQaCsv(scenarios: readonly TestScenario[]): string
   ];
   const rows = scenarios.map((s) => {
     const imgs = upsertScenarioEvidenceImages([], s.evidenceImages ?? []);
-    const attachmentText = imgs
-      .map((img) => `${normalizeEvidenceStage(img.stage).toUpperCase()}: ${img.name}`)
-      .join(' | ');
+    const imgParts = imgs.map((img) => `${normalizeEvidenceStage(img.stage).toUpperCase()}: ${img.name}`);
+    const attParts = (s.attachments ?? []).map((att) => (att.kind === 'link' && att.url ? att.url : att.name));
+    const attachmentText = [...imgParts, ...attParts].join(' | ');
     return [
       csvCell(s.testId ?? ''),
       csvCell(s.testedAt ?? ''),
       csvCell(s.platform ?? ''),
+      csvCell(s.category ?? ''),
       csvCell(s.name),
       csvCell(s.description ?? ''),
       csvCell(s.expected ?? ''),

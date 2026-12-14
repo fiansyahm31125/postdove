@@ -39,6 +39,8 @@ const WRITE_TOOLS: &[&str] = &[
     "delete_scenario",
     "attach_scenario_image",
     "delete_scenario_image",
+    "attach_scenario_attachment",
+    "delete_scenario_attachment",
 ];
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -1700,6 +1702,8 @@ impl Mcp {
             "delete_scenario" => self.tool_delete_scenario(args),
             "attach_scenario_image" => self.tool_attach_scenario_image(args),
             "delete_scenario_image" => self.tool_delete_scenario_image(args),
+            "attach_scenario_attachment" => self.tool_attach_scenario_attachment(args),
+            "delete_scenario_attachment" => self.tool_delete_scenario_attachment(args),
             _ => tool_error(format!("Unknown tool: {name}")),
         }
     }
@@ -2272,6 +2276,7 @@ impl Mcp {
             "testId",
             "testedAt",
             "platform",
+            "category",
             "description",
             "expected",
             "label",
@@ -2549,6 +2554,200 @@ impl Mcp {
             "removedCount": removed_count,
             "remainingCount": remaining,
             "scenarioId": scenario_id
+        }))
+    }
+
+    fn tool_attach_scenario_attachment(&self, args: Value) -> Value {
+        const MAX_ATT_BYTES: usize = 5 * 1024 * 1024;
+        let Some(scenario_id) = args
+            .get("scenarioId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: scenarioId".into());
+        };
+
+        let file_path = args
+            .get("filePath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let link_url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty());
+        let custom_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let att_id = generate_id("att", seq);
+        let added_at = now_ms().to_string();
+
+        let att_obj = if let Some(path_str) = file_path {
+            let path = Path::new(path_str);
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => return tool_error(format!("Could not read filePath '{path_str}': {e}")),
+            };
+            if bytes.len() > MAX_ATT_BYTES {
+                return tool_error("Attachment file exceeds 5 MiB limit.".into());
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                "pdf" => "application/pdf",
+                "json" => "application/json",
+                "csv" => "text/csv",
+                "txt" | "log" | "md" => "text/plain",
+                "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "zip" => "application/zip",
+                _ => "application/octet-stream",
+            };
+            let default_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment");
+            let name = custom_name.unwrap_or(default_name);
+            let data_url = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+            json!({
+                "id": att_id,
+                "name": name,
+                "kind": "file",
+                "dataUrl": data_url,
+                "mimeType": mime,
+                "sizeBytes": bytes.len(),
+                "addedAt": added_at
+            })
+        } else if let Some(url_str) = link_url {
+            let name = custom_name.unwrap_or(url_str);
+            json!({
+                "id": att_id,
+                "name": name,
+                "kind": "link",
+                "url": url_str,
+                "addedAt": added_at
+            })
+        } else {
+            return tool_error("Provide either filePath or url.".into());
+        };
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(scn) = guard
+            .test_scenarios
+            .iter_mut()
+            .find(|s| s["id"].as_str() == Some(scenario_id))
+        else {
+            return tool_error(format!("Scenario '{scenario_id}' not found."));
+        };
+        let Some(scn_obj) = scn.as_object_mut() else {
+            return tool_error("Invalid scenario entry.".into());
+        };
+        let arr = scn_obj
+            .entry("attachments")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Some(list) = arr.as_array_mut() else {
+            return tool_error("Invalid attachments field.".into());
+        };
+        list.push(att_obj.clone());
+        let total = list.len();
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "attach_scenario_attachment",
+                "scenarioId": scenario_id,
+                "attachment": att_obj
+            }),
+        );
+        tool_ok(json!({
+            "attached": true,
+            "scenarioId": scenario_id,
+            "attachmentCount": total,
+            "attachment": {
+                "id": att_obj["id"],
+                "name": att_obj["name"],
+                "kind": att_obj["kind"]
+            }
+        }))
+    }
+
+    fn tool_delete_scenario_attachment(&self, args: Value) -> Value {
+        let Some(scenario_id) = args
+            .get("scenarioId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: scenarioId".into());
+        };
+        let Some(attachment_id) = args
+            .get("attachmentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: attachmentId".into());
+        };
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(scn) = guard
+            .test_scenarios
+            .iter_mut()
+            .find(|s| s["id"].as_str() == Some(scenario_id))
+        else {
+            return tool_error(format!("Scenario '{scenario_id}' not found."));
+        };
+        let removed = if let Some(list) = scn.get_mut("attachments").and_then(Value::as_array_mut) {
+            let before = list.len();
+            list.retain(|a| a["id"].as_str() != Some(attachment_id));
+            list.len() < before
+        } else {
+            false
+        };
+        let remaining = scn
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        drop(guard);
+
+        if !removed {
+            return tool_error(format!(
+                "Attachment '{attachment_id}' not found on scenario '{scenario_id}'."
+            ));
+        }
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "delete_scenario_attachment",
+                "scenarioId": scenario_id,
+                "attachmentId": attachment_id
+            }),
+        );
+        tool_ok(json!({
+            "deleted": true,
+            "scenarioId": scenario_id,
+            "attachmentId": attachment_id,
+            "remainingCount": remaining
         }))
     }
 
@@ -3480,6 +3679,7 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "testId": { "type": "string", "description": "Optional QA Test ID (e.g. L-P02)." },
                         "testedAt": { "type": "string", "description": "Optional test date/time." },
                         "platform": { "type": "string", "description": "Optional platform (e.g. InAct Web, API)." },
+                        "category": { "type": "string", "description": "Optional context/type (Jenis): Optimasi, Refaktor, Fix Bug, Testing." },
                         "description": { "type": "string", "description": "Optional test steps / description." },
                         "expected": { "type": "string", "description": "Optional expected behavior." },
                         "result": { "type": "string", "enum": ["passed", "failed", "blocked", "retest", "untested", "Pass", "Fail"], "description": "Optional QA result status." },
@@ -3508,6 +3708,7 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "testId": { "type": "string" },
                         "testedAt": { "type": "string" },
                         "platform": { "type": "string" },
+                        "category": { "type": "string", "description": "Optional context/type (Jenis): Optimasi, Refaktor, Fix Bug, Testing." },
                         "description": { "type": "string" },
                         "expected": { "type": "string" },
                         "result": { "type": "string", "enum": ["passed", "failed", "blocked", "retest", "untested", "Pass", "Fail", ""] },
@@ -3560,6 +3761,36 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "scenarioId": { "type": "string", "description": "Target scenario ID from list_scenarios." },
                         "stage": { "type": "string", "enum": ["before", "after"], "description": "Remove the image in the 'before' or 'after' slot." },
                         "imageId": { "type": "string", "description": "Optional specific image ID to remove." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            }),
+            json!({
+                "name": "attach_scenario_attachment",
+                "description": "Attach a file (PDF, CSV, JSON, log, image, ZIP up to 5 MiB) or a URL link to a TestRail scenario's Attachments list.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["scenarioId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "scenarioId": { "type": "string", "description": "Target scenario ID from list_scenarios." },
+                        "filePath": { "type": "string", "description": "Local file path to upload (max 5 MiB)." },
+                        "url": { "type": "string", "description": "External link URL (e.g. Google Drive, Loom, issue tracker) if not uploading a file." },
+                        "name": { "type": "string", "description": "Optional display filename or link label." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "delete_scenario_attachment",
+                "description": "Remove a file or link attachment from a TestRail scenario.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["scenarioId", "attachmentId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "scenarioId": { "type": "string", "description": "Target scenario ID from list_scenarios." },
+                        "attachmentId": { "type": "string", "description": "Attachment ID to remove." }
                     }
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": true }
@@ -4359,6 +4590,7 @@ mod tests {
                         "scenarioId": scn_id,
                         "testId": "L-P01",
                         "platform": "InAct Web",
+                        "category": "Optimasi",
                         "result": "Pass",
                         "label": "Positif"
                     }
@@ -4372,7 +4604,62 @@ mod tests {
             .unwrap();
         assert_eq!(updated_scn["result"]["isError"], false, "updated_scn={updated_scn}");
         assert_eq!(updated_scn["result"]["structuredContent"]["scenario"]["testId"], "L-P01");
+        assert_eq!(updated_scn["result"]["structuredContent"]["scenario"]["category"], "Optimasi");
         assert_eq!(updated_scn["result"]["structuredContent"]["scenario"]["result"], "passed");
+
+        // attach_scenario_attachment (URL link) + delete_scenario_attachment
+        let att_res = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1331,
+                "method": "tools/call",
+                "params": {
+                    "name": "attach_scenario_attachment",
+                    "arguments": {
+                        "scenarioId": scn_id,
+                        "url": "https://drive.google.com/file/d/demo",
+                        "name": "QA Recording"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(att_res["result"]["isError"], false, "att_res={att_res}");
+        assert_eq!(att_res["result"]["structuredContent"]["attachmentCount"], 1);
+        let att_id = att_res["result"]["structuredContent"]["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let del_att = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1332,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_scenario_attachment",
+                    "arguments": {
+                        "scenarioId": scn_id,
+                        "attachmentId": att_id
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(del_att["result"]["isError"], false, "del_att={del_att}");
+        assert_eq!(del_att["result"]["structuredContent"]["remainingCount"], 0);
 
         // delete_scenario_image (remove 'before' slot)
         let del_img = client
@@ -4600,7 +4887,7 @@ mod tests {
         assert!(toggled.allow_write);
 
         let after_toggle_test = mcp.self_test().await.unwrap();
-        assert_eq!(after_toggle_test.tool_count, 20);
+        assert_eq!(after_toggle_test.tool_count, 22);
 
         let disabled_call = client
             .post(&endpoint)

@@ -61,6 +61,7 @@ import type {
   TestEvidenceImage,
   TestRun,
   TestScenario,
+  TestScenarioAttachment,
 } from './types/api';
 import {
   buildUrlWithParams,
@@ -621,6 +622,8 @@ export default function App({
         image?: TestEvidenceImage;
         imageId?: string;
         stage?: string;
+        attachment?: TestScenarioAttachment;
+        attachmentId?: string;
         environment?: ApiEnvironment;
         environmentId?: string;
         key?: string;
@@ -657,6 +660,27 @@ export default function App({
               });
               return { ...s, evidenceImages: nextImgs };
             })
+          );
+        } else if (payload.action === 'attach_scenario_attachment' && payload.scenarioId && payload.attachment) {
+          const { scenarioId, attachment } = payload;
+          markChange('Attach scenario file/link via MCP');
+          setTestScenarios((prev) =>
+            prev.map((s) => {
+              if (s.id !== scenarioId) return s;
+              const existing = s.attachments ?? [];
+              if (existing.some((a) => a.id === attachment.id)) return s;
+              return { ...s, attachments: [...existing, attachment] };
+            })
+          );
+        } else if (payload.action === 'delete_scenario_attachment' && payload.scenarioId && payload.attachmentId) {
+          const { scenarioId, attachmentId } = payload;
+          markChange('Delete scenario attachment via MCP');
+          setTestScenarios((prev) =>
+            prev.map((s) =>
+              s.id === scenarioId
+                ? { ...s, attachments: (s.attachments ?? []).filter((a) => a.id !== attachmentId) }
+                : s
+            )
           );
         } else if (payload.action === 'create_scenario' && payload.scenario) {
           const created = payload.scenario;

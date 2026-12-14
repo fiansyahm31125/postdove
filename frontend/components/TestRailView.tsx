@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardList,
+  Clock,
   Columns2,
   Download,
   ExternalLink,
@@ -15,7 +16,9 @@ import {
   FolderPlus,
   History,
   ImagePlus,
+  Link2,
   Loader2,
+  Paperclip,
   Play,
   Plus,
   RotateCcw,
@@ -36,6 +39,7 @@ import type {
   TestRun,
   TestRunResultItem,
   TestScenario,
+  TestScenarioAttachment,
   TestStatus,
 } from '../types/api';
 import {
@@ -249,6 +253,8 @@ export function TestRailView({
           (s) =>
             s.name.toLowerCase().includes(q) ||
             (s.role ?? '').toLowerCase().includes(q) ||
+            (s.category ?? '').toLowerCase().includes(q) ||
+            (s.testId ?? '').toLowerCase().includes(q) ||
             Object.entries(s.variables).some(([k, v]) => k.toLowerCase().includes(q) || v.toLowerCase().includes(q))
         );
         const matchesCase = directCases.some((tc) => tc.title.toLowerCase().includes(q));
@@ -295,6 +301,8 @@ export function TestRailView({
         return (
           s.name.toLowerCase().includes(q) ||
           (s.role ?? '').toLowerCase().includes(q) ||
+          (s.category ?? '').toLowerCase().includes(q) ||
+          (s.testId ?? '').toLowerCase().includes(q) ||
           Object.entries(s.variables).some(([k, v]) => k.toLowerCase().includes(q) || v.toLowerCase().includes(q))
         );
       }
@@ -736,6 +744,7 @@ export function TestRailView({
       folderId: targetFolder,
       name: `Visual / Refactor Check #${folderScenarios.length + 1}`,
       role: '',
+      category: 'Refaktor',
       enabled: true,
       variables: { page: '' },
     };
@@ -850,6 +859,8 @@ export function TestRailView({
   };
 
   const [expandedQaIds, setExpandedQaIds] = useState<Set<string>>(() => new Set());
+  const [linkDraftByScn, setLinkDraftByScn] = useState<Record<string, { open: boolean; url: string; name: string }>>({});
+
   const toggleQaDetails = (id: string) => {
     setExpandedQaIds((prev) => {
       const next = new Set(prev);
@@ -857,6 +868,51 @@ export function TestRailView({
       else next.add(id);
       return next;
     });
+  };
+
+  const formatNowQaDate = (): string => {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  const readAttachmentFiles = async (files: FileList | File[]): Promise<TestScenarioAttachment[]> => {
+    const MAX_ATT_BYTES = 5 * 1024 * 1024;
+    const out: TestScenarioAttachment[] = [];
+    for (const file of Array.from(files).slice(0, 5)) {
+      if (file.size > MAX_ATT_BYTES) {
+        reportResult({
+          action: 'Upload attachment',
+          ok: false,
+          detail: `File "${file.name}" melebihi batas 5 MiB.`,
+        });
+        continue;
+      }
+      try {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error(`Gagal membaca file ${file.name}`));
+          reader.readAsDataURL(file);
+        });
+        out.push({
+          id: uid('att'),
+          name: file.name,
+          kind: 'file',
+          dataUrl,
+          mimeType: file.type || 'application/octet-stream',
+          sizeBytes: file.size,
+          addedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        reportResult({
+          action: 'Upload attachment',
+          ok: false,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return out;
   };
 
   return (
@@ -1675,6 +1731,18 @@ export function TestRailView({
                             className="flex-1 min-w-[200px] h-[30px] px-2.5 rounded border border-ui-border bg-ui-canvas text-[12.5px] font-medium text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                           />
                           <select
+                            aria-label="Jenis skenario"
+                            value={scn.category ?? ''}
+                            onChange={(e) => updateScn({ category: e.target.value || undefined })}
+                            className="h-[30px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink focus:outline-none focus:border-ui-accent"
+                          >
+                            <option value="">Jenis...</option>
+                            <option value="Optimasi">Optimasi</option>
+                            <option value="Refaktor">Refaktor</option>
+                            <option value="Fix Bug">Fix Bug</option>
+                            <option value="Testing">Testing</option>
+                          </select>
+                          <select
                             aria-label="Scenario result"
                             value={scn.result ?? ''}
                             onChange={(e) =>
@@ -1693,6 +1761,7 @@ export function TestRailView({
                           </select>
                           <input
                             type="text"
+                            list="testrail-label-suggestions"
                             value={scn.label ?? ''}
                             placeholder="Label (Positif/Negatif)"
                             onChange={(e) => updateScn({ label: e.target.value || undefined })}
@@ -1739,6 +1808,7 @@ export function TestRailView({
                                 <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Platform</label>
                                 <input
                                   type="text"
+                                  list="testrail-platform-suggestions"
                                   value={scn.platform ?? ''}
                                   placeholder="InAct Web / API"
                                   onChange={(e) => updateScn({ platform: e.target.value || undefined })}
@@ -1756,7 +1826,18 @@ export function TestRailView({
                                 />
                               </div>
                               <div className="space-y-0.5">
-                                <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Test Date</label>
+                                <div className="flex items-center justify-between">
+                                  <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Test Date/Time</label>
+                                  <button
+                                    type="button"
+                                    title="Isi tanggal & waktu sekarang"
+                                    onClick={() => updateScn({ testedAt: formatNowQaDate() })}
+                                    className="inline-flex items-center gap-0.5 text-[9.5px] text-ui-accent hover:underline cursor-pointer"
+                                  >
+                                    <Clock className="w-2.5 h-2.5" />
+                                    Now
+                                  </button>
+                                </div>
                                 <input
                                   type="text"
                                   value={scn.testedAt ?? ''}
@@ -1985,6 +2066,185 @@ export function TestRailView({
                                 </div>
                               ))}
                             </div>
+
+                            {/* Dedicated Attachments (Files & Links — matching QA Sheet Attachment column) */}
+                            <div className="pt-2 border-t border-ui-border/70 space-y-1.5">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-ui-secondary">
+                                  <Paperclip className="w-3 h-3" />
+                                  Attachments ({scn.attachments?.length ?? 0})
+                                </span>
+                                <div className="flex items-center gap-1">
+                                  <label className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-ui-border bg-ui-canvas hover:bg-ui-elevated text-[10.5px] text-ui-secondary hover:text-ui-ink cursor-pointer">
+                                    <Upload className="w-2.5 h-2.5" />
+                                    File
+                                    <input
+                                      type="file"
+                                      multiple
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        if (e.target.files?.length) {
+                                          void readAttachmentFiles(e.target.files).then((added) => {
+                                            if (added.length > 0) {
+                                              updateScn({ attachments: [...(scn.attachments ?? []), ...added] });
+                                            }
+                                          });
+                                        }
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLinkDraftByScn((prev) => ({
+                                        ...prev,
+                                        [scn.id]: {
+                                          open: !prev[scn.id]?.open,
+                                          url: prev[scn.id]?.url ?? '',
+                                          name: prev[scn.id]?.name ?? '',
+                                        },
+                                      }))
+                                    }
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-ui-border bg-ui-canvas hover:bg-ui-elevated text-[10.5px] text-ui-secondary hover:text-ui-ink cursor-pointer"
+                                  >
+                                    <Link2 className="w-2.5 h-2.5" />
+                                    Link
+                                  </button>
+                                </div>
+                              </div>
+
+                              {linkDraftByScn[scn.id]?.open && (
+                                <div className="p-2 rounded-[6px] border border-ui-accent/40 bg-ui-canvas space-y-1.5">
+                                  <input
+                                    type="url"
+                                    value={linkDraftByScn[scn.id]?.url ?? ''}
+                                    placeholder="https://drive.google.com/..."
+                                    onChange={(e) =>
+                                      setLinkDraftByScn((prev) => ({
+                                        ...prev,
+                                        [scn.id]: { ...prev[scn.id], open: true, url: e.target.value },
+                                      }))
+                                    }
+                                    className="w-full h-[25px] px-2 rounded border border-ui-border bg-ui-surface text-[11px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                  />
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      value={linkDraftByScn[scn.id]?.name ?? ''}
+                                      placeholder="Label (opsional)"
+                                      onChange={(e) =>
+                                        setLinkDraftByScn((prev) => ({
+                                          ...prev,
+                                          [scn.id]: { ...prev[scn.id], open: true, name: e.target.value },
+                                        }))
+                                      }
+                                      className="flex-1 min-w-0 h-[25px] px-2 rounded border border-ui-border bg-ui-surface text-[11px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const draft = linkDraftByScn[scn.id];
+                                        const rawUrl = draft?.url?.trim() ?? '';
+                                        if (!rawUrl) return;
+                                        const att: TestScenarioAttachment = {
+                                          id: uid('att'),
+                                          name: draft?.name?.trim() || rawUrl.replace(/^https?:\/\//i, '').slice(0, 48),
+                                          kind: 'link',
+                                          url: rawUrl,
+                                          addedAt: new Date().toISOString(),
+                                        };
+                                        updateScn({ attachments: [...(scn.attachments ?? []), att] });
+                                        setLinkDraftByScn((prev) => ({
+                                          ...prev,
+                                          [scn.id]: { open: false, url: '', name: '' },
+                                        }));
+                                      }}
+                                      className="h-[25px] px-2 rounded bg-ui-accent hover:bg-ui-accent-hover text-white text-[10.5px] font-semibold cursor-pointer shrink-0"
+                                    >
+                                      Add
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {(scn.attachments?.length ?? 0) > 0 && (
+                                <div className="space-y-1 max-h-28 overflow-y-auto">
+                                  {(scn.attachments ?? []).map((att) => {
+                                    const isImageFile = Boolean(att.dataUrl && att.mimeType?.startsWith('image/'));
+                                    return (
+                                      <div
+                                        key={att.id}
+                                        className="flex items-center justify-between gap-1.5 px-2 py-1 rounded border border-ui-border bg-ui-canvas text-[11px]"
+                                      >
+                                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                          {att.kind === 'link' ? (
+                                            <Link2 className="w-3 h-3 text-ui-sky shrink-0" />
+                                          ) : (
+                                            <Paperclip className="w-3 h-3 text-ui-secondary shrink-0" />
+                                          )}
+                                          {att.kind === 'link' && att.url ? (
+                                            <a
+                                              href={att.url}
+                                              target="_blank"
+                                              rel="noreferrer"
+                                              title={att.url}
+                                              className="truncate text-ui-accent hover:underline"
+                                            >
+                                              {att.name}
+                                            </a>
+                                          ) : isImageFile && att.dataUrl ? (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                openImagePreview({
+                                                  id: att.id,
+                                                  name: att.name,
+                                                  dataUrl: att.dataUrl!,
+                                                  addedAt: att.addedAt,
+                                                })
+                                              }
+                                              title={`${att.name} — klik untuk preview`}
+                                              className="truncate text-left text-ui-ink hover:text-ui-accent cursor-pointer"
+                                            >
+                                              {att.name}
+                                            </button>
+                                          ) : att.dataUrl ? (
+                                            <a
+                                              href={att.dataUrl}
+                                              download={att.name}
+                                              title={`Download ${att.name}`}
+                                              className="truncate text-ui-ink hover:text-ui-accent hover:underline"
+                                            >
+                                              {att.name}
+                                            </a>
+                                          ) : (
+                                            <span className="truncate text-ui-ink">{att.name}</span>
+                                          )}
+                                          {att.sizeBytes !== undefined && (
+                                            <span className="font-mono text-[9.5px] text-ui-muted shrink-0">
+                                              {formatBytes(att.sizeBytes)}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          aria-label={`Remove attachment ${att.name}`}
+                                          onClick={() =>
+                                            updateScn({
+                                              attachments: (scn.attachments ?? []).filter((a) => a.id !== att.id),
+                                            })
+                                          }
+                                          className="text-ui-muted hover:text-ui-danger cursor-pointer shrink-0"
+                                        >
+                                          <X className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -1992,6 +2252,20 @@ export function TestRailView({
                   })}
                 </div>
               )}
+              <datalist id="testrail-platform-suggestions">
+                <option value="InAct Web" />
+                <option value="InAct Mobile" />
+                <option value="API" />
+                <option value="Web" />
+                <option value="Desktop" />
+              </datalist>
+              <datalist id="testrail-label-suggestions">
+                <option value="Positif" />
+                <option value="Negatif" />
+                <option value="Refactor" />
+                <option value="Regression" />
+                <option value="Smoke" />
+              </datalist>
             </section>
 
             {/* Test Cases Repository Section */}

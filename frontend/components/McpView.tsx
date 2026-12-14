@@ -82,6 +82,8 @@ const MCP_TOOLS: Array<{ name: string; desc: string; write: boolean }> = [
   { name: 'delete_scenario', desc: 'Hapus skenario test dari TestRail', write: true },
   { name: 'attach_scenario_image', desc: 'Lampirkan gambar Before/After (Playwright) ke skenario', write: true },
   { name: 'delete_scenario_image', desc: 'Hapus gambar Before/After dari skenario', write: true },
+  { name: 'attach_scenario_attachment', desc: 'Upload file (PDF/CSV/log/dll) atau link attachment ke skenario', write: true },
+  { name: 'delete_scenario_attachment', desc: 'Hapus file atau link attachment dari skenario', write: true },
 ];
 
 const DEFAULT_DISABLED_TOOLS = MCP_TOOLS.filter((t) => t.write).map((t) => t.name);

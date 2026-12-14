@@ -151,8 +151,8 @@ test('upsertScenarioEvidenceImage keeps strictly 2 slots [before, after] and rep
 
 test('parseScenariosFromText and exportScenariosQaCsv round-trip QA Sheet columns', () => {
   const qaCsv = [
-    'Test ID #,Test Date/Time,Platform,Scenario,Description,Expected,Result,Label,Test Note,PIC,Attachment,Comment',
-    'L-P02,22-05-2026,InAct Web,Add Lembur valid,1. Masuk 2. Pulang,Data tersimpan lengkap,Pass,Positif,Check all,Fian,,OK',
+    'Test ID #,Test Date/Time,Platform,Jenis,Scenario,Description,Expected,Result,Label,Test Note,PIC,Attachment,Comment',
+    'L-P02,22-05-2026,InAct Web,Refaktor,Add Lembur valid,1. Masuk 2. Pulang,Data tersimpan lengkap,Pass,Positif,Check all,Fian,https://drive.google.com/file/1,OK',
   ].join('\n');
 
   let seq = 0;
@@ -161,6 +161,7 @@ test('parseScenariosFromText and exportScenariosQaCsv round-trip QA Sheet column
   assert.equal(parsed[0].testId, 'L-P02');
   assert.equal(parsed[0].testedAt, '22-05-2026');
   assert.equal(parsed[0].platform, 'InAct Web');
+  assert.equal(parsed[0].category, 'Refaktor');
   assert.equal(parsed[0].name, 'Add Lembur valid');
   assert.equal(parsed[0].description, '1. Masuk 2. Pulang');
   assert.equal(parsed[0].expected, 'Data tersimpan lengkap');
@@ -168,10 +169,12 @@ test('parseScenariosFromText and exportScenariosQaCsv round-trip QA Sheet column
   assert.equal(parsed[0].label, 'Positif');
   assert.equal(parsed[0].testNote, 'Check all');
   assert.equal(parsed[0].pic, 'Fian');
+  assert.equal(parsed[0].attachments?.length, 1);
+  assert.equal(parsed[0].attachments?.[0].url, 'https://drive.google.com/file/1');
   assert.equal(parsed[0].comment, 'OK');
   assert.deepEqual(parsed[0].variables, {});
 
   const exported = exportScenariosQaCsv(parsed);
-  assert.ok(exported.startsWith('Test ID #,Test Date/Time,Platform,Scenario,Description,Expected,Result,Label,Test Note,PIC,Attachment,Comment'));
-  assert.ok(exported.includes('L-P02,22-05-2026,InAct Web,Add Lembur valid,1. Masuk 2. Pulang,Data tersimpan lengkap,Pass,Positif,Check all,Fian,,OK'));
+  assert.ok(exported.startsWith('Test ID #,Test Date/Time,Platform,Jenis,Scenario,Description,Expected,Result,Label,Test Note,PIC,Attachment,Comment'));
+  assert.ok(exported.includes('L-P02,22-05-2026,InAct Web,Refaktor,Add Lembur valid,1. Masuk 2. Pulang,Data tersimpan lengkap,Pass,Positif,Check all,Fian,https://drive.google.com/file/1,OK'));
 });

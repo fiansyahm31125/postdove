@@ -182,6 +182,17 @@ export interface TestEvidenceImage {
   stage?: 'before' | 'after' | 'result';
 }
 
+export interface TestScenarioAttachment {
+  id: string;
+  name: string;
+  kind: 'file' | 'link';
+  url?: string;
+  dataUrl?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  addedAt: string;
+}
+
 export interface TestScenario {
   id: string;
   folderId: string;
@@ -192,10 +203,12 @@ export interface TestScenario {
   expectedStatus?: number;
   tags?: string[];
   evidenceImages?: TestEvidenceImage[];
+  attachments?: TestScenarioAttachment[];
   // Optional QA sheet fields (shown/edited on demand)
   testId?: string;
   testedAt?: string;
   platform?: string;
+  category?: string; // Jenis: Optimasi, Refaktor, Fix Bug, Testing
   description?: string;
   expected?: string;
   result?: TestStatus;

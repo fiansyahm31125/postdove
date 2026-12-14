@@ -14,6 +14,30 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.23',
+    title: 'TestRail File/Link Attachments & Jenis (Optimasi / Refaktor / Fix Bug / Testing)',
+    date: '2026-12-14',
+    summary: 'Added dedicated file & link attachments alongside Before/After screenshots, an optional Jenis context selector, QA Sheet timestamp/suggestions, and matching MCP attachment tools.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added dedicated Attachments per TestRail scenario (upload files up to 5 MiB or add URL links) separately from the 2-slot Before/After screenshots, with full QA Sheet CSV import/export.',
+      },
+      {
+        category: 'new',
+        text: 'Added optional Jenis (category) selector per scenario: Optimasi, Refaktor, Fix Bug, and Testing (searchable and included in QA CSV & MCP).',
+      },
+      {
+        category: 'new',
+        text: 'Added attach_scenario_attachment and delete_scenario_attachment MCP tools (23 total MCP tools) with live UI sync.',
+      },
+      {
+        category: 'improved',
+        text: 'Added 1-click Now timestamp button for Test Date/Time and datalist suggestions for Platform and Label.',
+      },
+    ],
+  },
+  {
     version: '0.2.22',
     title: 'Complete MCP CRUD Tools (21 Tools)',
     date: '2026-12-14',
