@@ -11,6 +11,7 @@ import {
   FolderPlus,
   Import,
   Network,
+  Pencil,
   Plus,
   Search,
   Trash2,
@@ -31,6 +32,7 @@ interface SidebarProps {
   onDuplicateRequest: (id: string) => void;
   onDeleteRequest: (id: string) => void;
   onCreateFolder: (name: string, parent?: string) => boolean;
+  onRenameFolder?: (id: string, name: string) => boolean;
   onDeleteFolder: (id: string) => void;
   onReorderFolder: (sourceId: string, targetId: string | null, position: FolderDropPosition) => void;
   onToggleFolderSharing?: (folder: CollectionFolder) => void;
@@ -59,6 +61,7 @@ export function Sidebar({
   onDuplicateRequest,
   onDeleteRequest,
   onCreateFolder,
+  onRenameFolder,
   onDeleteFolder,
   onReorderFolder,
   onToggleFolderSharing,
@@ -80,6 +83,7 @@ export function Sidebar({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
   const [folderTarget, setFolderTarget] = useState<{ parent?: string }>();
   const [newFolderName, setNewFolderName] = useState('');
+  const [renameTarget, setRenameTarget] = useState<{ id: string; name: string }>();
   type DropTarget = { id: string | null; position: FolderDropPosition };
   const [draggingFolderId, setDraggingFolderId] = useState<string>();
   const [dropTarget, setDropTarget] = useState<DropTarget>();
@@ -327,6 +331,18 @@ export function Sidebar({
               className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-ink hover:bg-ui-border cursor-pointer" onClick={() => onExportPostman(folder.id)}>
               <Download className="w-3 h-3" />
             </button>}
+            {onRenameFolder && <button
+              type="button"
+              title={folder.desktopParent ? 'Rename folder' : 'Rename collection'}
+              aria-label={`Rename ${folder.name}`}
+              onClick={() => {
+                setFolderTarget(undefined);
+                setRenameTarget({ id: folder.id, name: folder.name });
+              }}
+              className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-ink hover:bg-ui-border cursor-pointer"
+            >
+              <Pencil className="w-3 h-3" />
+            </button>}
 
             <button
               type="button"
@@ -523,6 +539,50 @@ export function Sidebar({
               </button>
               <button type="button" aria-label="Cancel folder creation" onClick={() => setFolderTarget(undefined)}
                 className="p-1 text-ui-secondary hover:text-ui-ink"><X className="h-3 w-3" /></button>
+            </div>
+          </form>
+        )}
+
+        {renameTarget && onRenameFolder && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (onRenameFolder(renameTarget.id, renameTarget.name)) {
+                setRenameTarget(undefined);
+              }
+            }}
+            className="mt-2"
+          >
+            <label htmlFor={isOverlay ? 'overlay-rename-folder' : 'rename-folder'} className="block truncate text-[11px] text-ui-secondary">
+              {byId.get(renameTarget.id)?.desktopParent ? 'Rename folder' : 'Rename collection'}
+            </label>
+            <div className="mt-1 flex items-center gap-1">
+              <input
+                type="text"
+                id={isOverlay ? 'overlay-rename-folder' : 'rename-folder'}
+                autoFocus
+                value={renameTarget.name}
+                onChange={(e) => setRenameTarget({ ...renameTarget, name: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setRenameTarget(undefined);
+                }}
+                placeholder="New name..."
+                className="min-w-0 flex-1 h-[26px] px-2 bg-ui-canvas border border-ui-accent rounded-[4px] text-[12px] text-ui-ink placeholder-ui-muted focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="h-[26px] px-2 bg-ui-accent text-white text-[11px] font-semibold rounded-[4px] hover:bg-ui-accent-hover cursor-pointer"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                aria-label="Cancel rename"
+                onClick={() => setRenameTarget(undefined)}
+                className="p-1 text-ui-secondary hover:text-ui-ink cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
             </div>
           </form>
         )}

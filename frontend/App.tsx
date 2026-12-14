@@ -622,6 +622,16 @@ export default function App({
                     : { ...created, collectionProfiles: created.collectionProfiles ?? localProfiles() },
                 ]
           );
+        } else if (payload.action === 'rename_collection' && payload.folder) {
+          const updated = payload.folder;
+          markChange(updated.desktopParent ? 'Rename folder via MCP' : 'Rename collection via MCP');
+          setFolders((prev) =>
+            prev.map((f) =>
+              f.id === updated.id
+                ? { ...f, name: updated.name, ...(updated.description !== undefined ? { description: updated.description } : {}) }
+                : f
+            )
+          );
         } else if (payload.action === 'create_request' && payload.request) {
           const created = payload.request;
           markChange('Create request via MCP');
@@ -1725,6 +1735,34 @@ export default function App({
     return true;
   }
 
+  function handleRenameFolder(id: string, name: string) {
+    const trimmed = name.trim();
+    const target = folderById.get(id);
+    const action = target?.desktopParent ? 'Rename folder' : 'Rename collection';
+    if (!target) {
+      reportResult({ action, ok: false, detail: 'This collection or folder no longer exists.' });
+      return false;
+    }
+    if (!trimmed) {
+      reportResult({ action, ok: false, detail: 'Name cannot be empty.' });
+      return false;
+    }
+    if (target.desktopParent) {
+      const detail = trimmed.includes('/') ? "Folder names cannot contain '/'."
+        : folders.some(folder => folder.id !== id && folder.desktopParent === target.desktopParent && folder.name === trimmed)
+          ? 'This folder already has a subfolder with that name.'
+          : undefined;
+      if (detail) {
+        reportResult({ action, ok: false, detail });
+        return false;
+      }
+    }
+    if (target.name === trimmed) return true;
+    markChange(action);
+    setFolders((prev) => prev.map((folder) => (folder.id === id ? { ...folder, name: trimmed } : folder)));
+    return true;
+  }
+
   function handleReorderFolder(sourceId: string, targetId: string | null, position: FolderDropPosition) {
     const source = folderById.get(sourceId);
     const target = targetId ? folderById.get(targetId) : undefined;
@@ -2736,6 +2774,7 @@ export default function App({
                   onDuplicateRequest={handleDuplicateRequest}
                   onDeleteRequest={handleDeleteRequest}
                   onCreateFolder={handleCreateFolder}
+                  onRenameFolder={handleRenameFolder}
                   onDeleteFolder={handleDeleteFolder}
                   onReorderFolder={handleReorderFolder}
                   onToggleFolderSharing={toggleFolderSharing}
@@ -2780,6 +2819,7 @@ export default function App({
                     onDuplicateRequest={handleDuplicateRequest}
                     onDeleteRequest={handleDeleteRequest}
                     onCreateFolder={handleCreateFolder}
+                    onRenameFolder={handleRenameFolder}
                     onDeleteFolder={handleDeleteFolder}
                     onReorderFolder={handleReorderFolder}
                     onToggleFolderSharing={toggleFolderSharing}

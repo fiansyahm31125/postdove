@@ -26,6 +26,7 @@ pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const DEFAULT_PORT: u16 = 46330;
 const WRITE_TOOLS: &[&str] = &[
     "create_collection",
+    "rename_collection",
     "create_request",
     "update_request",
     "set_environment_variable",
@@ -1655,6 +1656,7 @@ impl Mcp {
             "send_saved_request" => self.tool_send_saved_request(args).await,
             "send_http_request" => self.tool_send_http_request(args).await,
             "create_collection" => self.tool_create_collection(args),
+            "rename_collection" => self.tool_rename_collection(args),
             "create_request" => self.tool_create_request(args),
             "update_request" => self.tool_update_request(args),
             "set_environment_variable" => self.tool_set_environment_variable(args),
@@ -2082,6 +2084,72 @@ impl Mcp {
             json!({ "action": "create_collection", "folder": folder_obj }),
         );
         tool_ok(json!({ "created": true, "collection": folder_obj }))
+    }
+
+    fn tool_rename_collection(&self, args: Value) -> Value {
+        let Some(folder_id) = args
+            .get("folderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: folderId".into());
+        };
+        let Some(new_name) = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            return tool_error("Missing required argument: name".into());
+        };
+        let new_description = args.get("description").and_then(Value::as_str).map(str::trim);
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+
+        let Some(target_idx) = guard
+            .folders
+            .iter()
+            .position(|f| f["id"].as_str() == Some(folder_id))
+        else {
+            return tool_error(format!("Collection or folder '{folder_id}' not found."));
+        };
+
+        let parent_id = guard.folders[target_idx]["desktopParent"]
+            .as_str()
+            .map(ToOwned::to_owned);
+        if let Some(pid) = parent_id.as_deref() {
+            if new_name.contains('/') {
+                return tool_error("Folder names cannot contain '/'.".into());
+            }
+            if guard.folders.iter().any(|f| {
+                f["id"].as_str() != Some(folder_id)
+                    && f["desktopParent"].as_str() == Some(pid)
+                    && f["name"].as_str() == Some(new_name)
+            }) {
+                return tool_error("This folder already has a subfolder with that name.".into());
+            }
+        }
+
+        let updated_obj = if let Some(obj) = guard.folders[target_idx].as_object_mut() {
+            obj.insert("name".into(), Value::String(new_name.to_owned()));
+            if let Some(desc) = new_description {
+                obj.insert("description".into(), Value::String(desc.to_owned()));
+            }
+            Value::Object(obj.clone())
+        } else {
+            return tool_error("Invalid collection entry.".into());
+        };
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "rename_collection", "folder": updated_obj }),
+        );
+        tool_ok(json!({ "updated": true, "collection": updated_obj }))
     }
 
     fn tool_create_request(&self, args: Value) -> Value {
@@ -2523,6 +2591,21 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false }
             }),
             json!({
+                "name": "rename_collection",
+                "description": "Rename an existing collection or subfolder in PostDove (and optionally update its description).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["folderId", "name"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "folderId": { "type": "string", "description": "Collection or folder ID from list_collections." },
+                        "name": { "type": "string", "description": "New collection or folder name." },
+                        "description": { "type": "string", "description": "Optional updated description." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
                 "name": "create_request",
                 "description": "Create a new saved request in a PostDove collection/folder.",
                 "inputSchema": {
@@ -2940,7 +3023,7 @@ mod tests {
         );
         target_thread.join().unwrap();
 
-        // create_collection rejected when allow_write = false, then succeeds after allow_write = true.
+        // create_collection & rename_collection rejected when allow_write = false.
         let deny_collection = client
             .post(&endpoint)
             .bearer_auth(&token)
@@ -2960,6 +3043,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deny_collection["result"]["isError"], true);
+
+        let deny_rename = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 113,
+                "method": "tools/call",
+                "params": {
+                    "name": "rename_collection",
+                    "arguments": {"folderId": "f1", "name": "Blocked Rename"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(deny_rename["result"]["isError"], true);
 
         // create_request rejected when allow_write = false, then succeeds when enabled.
         let deny_write = client
@@ -3115,6 +3218,99 @@ mod tests {
             .unwrap();
         assert_eq!(bad_parent["result"]["isError"], true);
 
+        // rename_collection renames root collection & subfolder and validates errors.
+        let renamed_col = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 135,
+                "method": "tools/call",
+                "params": {
+                    "name": "rename_collection",
+                    "arguments": {"folderId": col_id, "name": "Orders API v2", "description": "Updated"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(renamed_col["result"]["isError"], false, "renamed_col={renamed_col}");
+        assert_eq!(
+            renamed_col["result"]["structuredContent"]["collection"]["name"],
+            "Orders API v2"
+        );
+        assert_eq!(
+            renamed_col["result"]["structuredContent"]["collection"]["description"],
+            "Updated"
+        );
+
+        let renamed_sub = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 136,
+                "method": "tools/call",
+                "params": {
+                    "name": "rename_collection",
+                    "arguments": {"folderId": sub_id, "name": "v2"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(renamed_sub["result"]["isError"], false, "renamed_sub={renamed_sub}");
+        assert_eq!(
+            renamed_sub["result"]["structuredContent"]["collection"]["name"],
+            "v2"
+        );
+
+        let bad_sub_slash = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 137,
+                "method": "tools/call",
+                "params": {
+                    "name": "rename_collection",
+                    "arguments": {"folderId": sub_id, "name": "v2/bad"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(bad_sub_slash["result"]["isError"], true);
+
+        let missing_rename = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 138,
+                "method": "tools/call",
+                "params": {
+                    "name": "rename_collection",
+                    "arguments": {"folderId": "missing_col", "name": "Nope"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(missing_rename["result"]["isError"], true);
+
         // Per-tool toggle: disable send_http_request individually while keeping others active.
         let toggled = mcp
             .update_config(McpConfigPatch {
@@ -3132,7 +3328,7 @@ mod tests {
         assert!(toggled.allow_write);
 
         let after_toggle_test = mcp.self_test().await.unwrap();
-        assert_eq!(after_toggle_test.tool_count, 9);
+        assert_eq!(after_toggle_test.tool_count, 10);
 
         let disabled_call = client
             .post(&endpoint)

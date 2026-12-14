@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.16',
+    title: 'Rename Collection & MCP rename_collection Tool',
+    date: '2026-12-14',
+    summary: 'Rename collections and nested subfolders directly from the sidebar or through the new rename_collection MCP tool.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added an inline Rename action (pencil icon) on collections and subfolders in the sidebar with empty, slash, and duplicate sibling validation.',
+      },
+      {
+        category: 'new',
+        text: 'Added the rename_collection MCP write tool (folderId, name, optional description) with live workspace sync and MCP Tools list integration.',
+      },
+    ],
+  },
+  {
     version: '0.2.15',
     title: 'History Collection Search & Footer Web Mode',
     date: '2026-12-14',
