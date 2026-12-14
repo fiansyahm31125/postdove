@@ -11,6 +11,7 @@ import {
   Bell,
   ChevronDown,
   ChevronUp,
+  ClipboardList,
   Cloud,
   Columns2,
   Cookie,
@@ -82,6 +83,7 @@ import { ResponsePane } from './components/ResponsePane';
 import { EnvironmentsView } from './components/EnvironmentsView';
 import { folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, toggleFolderSharingTree, type FolderDropPosition } from './utils/folderTree';
 import { TestRunnerView } from './components/TestRunnerView';
+import { TestRailView } from './components/TestRailView';
 import { HistoryView } from './components/HistoryView';
 import { McpView } from './components/McpView';
 import { WindowTitleControls } from './components/WindowTitleControls';
@@ -2309,6 +2311,7 @@ export default function App({
     { id: 'workbench', label: 'Workbench', icon: <FolderTree className="w-3.5 h-3.5" /> },
     { id: 'environments', label: 'Environments', icon: <Globe className="w-3.5 h-3.5" /> },
     { id: 'runner', label: 'Runner', icon: <Play className="w-3.5 h-3.5" /> },
+    { id: 'testrail', label: 'TestRail', icon: <ClipboardList className="w-3.5 h-3.5" /> },
     { id: 'history', label: 'History', icon: <History className="w-3.5 h-3.5" /> },
     { id: 'mcp', label: 'MCP', icon: <Server className="w-3.5 h-3.5" /> },
   ];
@@ -3214,6 +3217,21 @@ export default function App({
         {activeScreen === 'runner' && (
           <div className="flex-1 min-w-0 h-full overflow-hidden">
             <TestRunnerView
+              folders={folders}
+              requests={requests}
+              activeEnv={activeEnv}
+              onOpenRequest={(reqId) => {
+                handleSelectRequest(reqId);
+                setActiveScreen('workbench');
+              }}
+              reportResult={reportResult}
+            />
+          </div>
+        )}
+
+        {activeScreen === 'testrail' && (
+          <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <TestRailView
               folders={folders}
               requests={requests}
               activeEnv={activeEnv}

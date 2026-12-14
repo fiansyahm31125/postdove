@@ -4,7 +4,7 @@ export type BodyMode = 'none' | 'multipart' | 'form' | 'json' | 'xml' | 'raw' | 
 
 export type AuthType = 'none' | 'bearer' | 'apikey' | 'basic';
 
-export type ActiveScreen = 'workbench' | 'environments' | 'runner' | 'history' | 'mcp';
+export type ActiveScreen = 'workbench' | 'environments' | 'runner' | 'testrail' | 'history' | 'mcp';
 
 export type SplitOrientation = 'horizontal' | 'vertical';
 

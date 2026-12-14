@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.20',
+    title: 'Separate TestRail Tab from Collection Runner',
+    date: '2026-12-14',
+    summary: 'Separated TestRail (Scenarios, Test Cases, Test Runs, Before/After Screenshots) into its own dedicated top-level navigation tab while keeping Collection Runner simple and focused.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Added a dedicated TestRail tab in the top navigation bar (and Command Palette) for multi-scenario testing, Test Cases, Test Runs, and Before/After screenshots.',
+      },
+      {
+        category: 'improved',
+        text: 'Restored the Runner tab to the clean, focused single-collection runner experience.',
+      },
+      {
+        category: 'fixed',
+        text: 'Allowed data: and blob: image sources in Tauri CSP (img-src) so scenario screenshots and Before/After previews open and render properly on Desktop.',
+      },
+    ],
+  },
+  {
     version: '0.2.19',
     title: 'Before/After Scenario Screenshots & MCP Attachment',
     date: '2026-12-14',

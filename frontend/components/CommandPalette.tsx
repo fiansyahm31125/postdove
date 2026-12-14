@@ -184,6 +184,17 @@ export function CommandPalette({
               <button
                 type="button"
                 onClick={() => {
+                  onNavigate('testrail');
+                  onClose();
+                }}
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-[4px] hover:bg-ui-border/70 text-[12px] text-ui-ink cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 text-ui-accent" />
+                Open TestRail Scenarios
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   onNavigate('environments');
                   onClose();
                 }}
