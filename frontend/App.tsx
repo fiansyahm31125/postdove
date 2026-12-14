@@ -81,11 +81,13 @@ import { TestRunnerView } from './components/TestRunnerView';
 import { HistoryView } from './components/HistoryView';
 import { McpView } from './components/McpView';
 import { WindowTitleControls } from './components/WindowTitleControls';
+import { WebModeControl } from './components/WebModeControl';
 import { CookieManagerModal } from './components/CookieManagerModal';
 import { DevToolsDrawer, type DevToolsTab } from './components/DevToolsDrawer';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
 import { buildCookieHeader, mergeCapturedCookies } from './utils/cookieJar';
 import { hydrateResponsesById, serializeResponsesForWorkspace } from './utils/responsePersistence';
+import { fetchWebMirrorWorkspace, getLastPushedMirrorVersion, subscribeWebMirrorEvents } from './utils/webMirror';
 import { parseOnlineConflict } from './utils/onlineConflict';
 import {
   addWebSavedInvitation,
@@ -235,10 +237,12 @@ export default function App({
   initial,
   onLogout,
   updateControl,
+  webMirror = false,
 }: {
   initial: StudioWorkspace;
   onLogout: () => void;
   updateControl?: React.ReactNode;
+  webMirror?: boolean;
 }) {
   const [appearance, setAppearance] = useState(() => resolveAppearance(initial.appearance, initial.theme));
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -308,6 +312,12 @@ export default function App({
     return map;
   }, [requests]);
   const refreshPairings = useCallback(async () => {
+    if (webMirror && !isTauri()) {
+      setPairings([]);
+      setPairingError('');
+      setPairingsLoaded(true);
+      return;
+    }
     try {
       const list = isTauri()
         ? await invoke<OnlinePairing[]>('drive_pairings')
@@ -318,7 +328,7 @@ export default function App({
     } catch (error) {
       setPairingError(`Could not load online pairings: ${String(error)}`);
     }
-  }, []);
+  }, [webMirror]);
   useEffect(() => {
     void refreshPairings();
     const timer = window.setInterval(() => {
@@ -798,6 +808,9 @@ export default function App({
   const saveQueue = useRef(Promise.resolve());
   const saveTimerRef = useRef<number | undefined>(undefined);
   const hasPendingSaveRef = useRef(false);
+  const suppressWebModeSyncRef = useRef(false);
+  const suppressMirrorPushRef = useRef(false);
+  const lastMirrorVersionRef = useRef(0);
   const lastSnapshot = useRef<StudioWorkspace>(initial);
   const pendingChanges = useRef<string[]>([]);
   const [results, setResults] = useState<(OperationResult & { id: string })[]>([]);
@@ -861,6 +874,10 @@ export default function App({
       workspaceOpened.current = true;
       if (!isTauri()) return;
     }
+    if (webMirror && suppressMirrorPushRef.current) {
+      suppressMirrorPushRef.current = false;
+      return;
+    }
     hasPendingSaveRef.current = true;
     const timer = window.setTimeout(() => {
       saveTimerRef.current = undefined;
@@ -893,6 +910,94 @@ export default function App({
     }, 180);
     return () => window.clearTimeout(timer);
   }, [folders, requests, drafts, environments, activeEnvId, activeRequestId]);
+
+  // Desktop -> Web Mode Mirror: push live workspace snapshot whenever Desktop state changes.
+  useEffect(() => {
+    if (!isTauri()) return;
+    if (suppressWebModeSyncRef.current) {
+      suppressWebModeSyncRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const { driveSession: _session, ...clean } = lastSnapshot.current;
+      void invoke('web_mode_sync_workspace', { workspace: clean }).catch(() => {});
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [folders, requests, environments, activeEnvId, history, responsesById, cookies, autoCookies, appearance]);
+
+  // Web Mode Mirror -> Desktop: apply live edits sent from mirrored browser tabs.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ version: number; workspace: StudioWorkspace }>('web-mode://workspace-updated', (ev) => {
+      if (!active || !ev.payload?.workspace) return;
+      const incoming = ev.payload.workspace;
+      suppressWebModeSyncRef.current = true;
+      setFolders(incoming.folders ?? []);
+      setRequests(incoming.requests ?? []);
+      setEnvironments(incoming.environments ?? []);
+      setActiveEnvId(incoming.activeEnvId ?? '');
+      setHistory(incoming.history ?? []);
+      setResponsesById(hydrateResponsesById(incoming.responsesById, incoming.history ?? [], incoming.requests ?? []));
+      if (incoming.cookies) setCookies(incoming.cookies);
+      if (typeof incoming.autoCookies === 'boolean') setAutoCookies(incoming.autoCookies);
+      if (incoming.appearance || incoming.theme) {
+        setAppearance(resolveAppearance(incoming.appearance, incoming.theme));
+      }
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  // Mirrored Browser <- Desktop: subscribe to SSE workspace updates from PostDove Desktop.
+  useEffect(() => {
+    if (!webMirror || isTauri()) return;
+    let active = true;
+    const unsubscribe = subscribeWebMirrorEvents((evt) => {
+      if (!active) return;
+      if (!evt.ready) {
+        onLogout();
+        return;
+      }
+      if (evt.version <= lastMirrorVersionRef.current || evt.version === getLastPushedMirrorVersion()) {
+        return;
+      }
+      void fetchWebMirrorWorkspace()
+        .then((res) => {
+          if (!active) return;
+          if (!res.ready || !res.workspace) {
+            onLogout();
+            return;
+          }
+          if (res.version <= lastMirrorVersionRef.current) return;
+          lastMirrorVersionRef.current = res.version;
+          const incoming = res.workspace;
+          suppressMirrorPushRef.current = true;
+          setFolders(incoming.folders ?? []);
+          setRequests(incoming.requests ?? []);
+          setEnvironments(incoming.environments ?? []);
+          setActiveEnvId(incoming.activeEnvId ?? '');
+          setHistory(incoming.history ?? []);
+          setResponsesById(hydrateResponsesById(incoming.responsesById, incoming.history ?? [], incoming.requests ?? []));
+          if (incoming.cookies) setCookies(incoming.cookies);
+          if (typeof incoming.autoCookies === 'boolean') setAutoCookies(incoming.autoCookies);
+          if (incoming.appearance || incoming.theme) {
+            setAppearance(resolveAppearance(incoming.appearance, incoming.theme));
+          }
+        })
+        .catch(() => {});
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [webMirror, onLogout]);
 
   const draftsForSync = useRef(drafts);
   useEffect(() => { draftsForSync.current = drafts; }, [drafts]);
@@ -2178,8 +2283,18 @@ export default function App({
         {/* Flexible Window Drag Area */}
         <div data-tauri-drag-region className="flex-1 self-stretch min-w-[8px]" />
 
-        {/* Right: Command Palette + Environment Selector + Window Controls */}
+        {/* Right: Web Mode + Command Palette + Environment Selector + Window Controls */}
         <div className={`flex items-center gap-1.5 shrink-0 ${isTauri() ? 'h-full' : ''}`}>
+          <WebModeControl />
+          {webMirror && !isTauri() && (
+            <span
+              title="Terhubung langsung ke PostDove Desktop (Web Mode Mirror)"
+              className="inline-flex items-center gap-1.5 h-[28px] px-2 rounded-[4px] border border-ui-green/40 bg-ui-green/12 text-[11px] font-medium text-ui-green whitespace-nowrap"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-ui-green" aria-hidden="true" />
+              Mirror · Desktop
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}

@@ -324,6 +324,9 @@ pub async fn google_logout(
     let lan = app.state::<std::sync::Arc<crate::lan::Lan>>();
     lan.set_workspace(&json!({}))?;
     crate::lan::lan_host_stop(lan).await?;
+    if let Some(web_mode) = app.try_state::<std::sync::Arc<crate::web_mode::WebModeManager>>() {
+        web_mode.sync_workspace(None);
+    }
     *login.drive.lock().await = None;
     *login.profile.lock().await = None;
     firebase.clear().await;

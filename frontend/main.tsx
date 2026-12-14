@@ -6,6 +6,7 @@ import { UpdateDialog, UpdateStatusButton, useAppUpdate } from './components/Upd
 import { WindowTitleControls } from './components/WindowTitleControls';
 import { loadDesktopWorkspace, loadWebWorkspace, type StudioWorkspace } from './main';
 import { disconnectWebWorkspace, prepareWebSignIn, webSignInConfigured } from './webDrive';
+import { fetchWebMirrorWorkspace, probeWebMirror, subscribeWebMirrorEvents } from './utils/webMirror';
 import '@fontsource/inter/latin-400.css';
 import '@fontsource/inter/latin-500.css';
 import '@fontsource/inter/latin-600.css';
@@ -24,10 +25,54 @@ function Desktop() {
   const [signedIn, setSignedIn] = useState(false);
   const desktop = isTauri();
   const [oauthReady, setOAuthReady] = useState(desktop);
+  const [mirrorMode, setMirrorMode] = useState<'checking' | 'active' | 'off'>(desktop ? 'off' : 'checking');
 
   useEffect(() => {
-    if (desktop || !webSignInConfigured) return;
-    void prepareWebSignIn().then(() => setOAuthReady(true), error => setError(String(error)));
+    if (desktop) return;
+    let cancelled = false;
+    let unsubscribe = () => {};
+
+    async function loadMirroredWorkspace() {
+      try {
+        const res = await fetchWebMirrorWorkspace();
+        if (cancelled) return;
+        if (res.ready && res.workspace) {
+          setInitial(res.workspace);
+          setError('');
+        }
+      } catch (err) {
+        if (!cancelled) setError(String(err));
+      }
+    }
+
+    void probeWebMirror().then((status) => {
+      if (cancelled) return;
+      if (status.active) {
+        setMirrorMode('active');
+        if (status.ready) {
+          void loadMirroredWorkspace();
+        }
+        unsubscribe = subscribeWebMirrorEvents((evt) => {
+          if (evt.ready) {
+            void loadMirroredWorkspace();
+          }
+        });
+        return;
+      }
+      setMirrorMode('off');
+      if (webSignInConfigured) {
+        void prepareWebSignIn().then(() => {
+          if (!cancelled) setOAuthReady(true);
+        }, (err) => {
+          if (!cancelled) setError(String(err));
+        });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [desktop]);
 
   async function signIn() {
@@ -55,9 +100,10 @@ function Desktop() {
       <>
         <App
           initial={initial}
+          webMirror={mirrorMode === 'active'}
           updateControl={<UpdateStatusButton updater={updater} inline />}
           onLogout={() => {
-            if (!desktop) disconnectWebWorkspace();
+            if (!desktop && mirrorMode !== 'active') disconnectWebWorkspace();
             setInitial(undefined);
             setSignedIn(false);
             document.documentElement.dataset.mode = 'dark';
@@ -66,6 +112,26 @@ function Desktop() {
         />
         <UpdateDialog updater={updater} />
       </>
+    );
+  }
+
+  if (!desktop && mirrorMode !== 'off') {
+    return (
+      <div className="h-screen w-screen flex flex-col overflow-hidden bg-ui-canvas text-ui-ink">
+        <main className="flex-1 min-h-0 grid place-items-center bg-ui-canvas p-5 text-ui-ink">
+          <section className="w-full max-w-md rounded-lg border border-ui-border bg-ui-surface p-6" aria-labelledby="mirror-wait-title">
+            <h1 id="mirror-wait-title" className="text-xl font-semibold">
+              {mirrorMode === 'checking' ? 'Connecting to PostDove…' : 'PostDove Web Mode Mirror'}
+            </h1>
+            <p className="mt-2 text-ui-secondary">
+              {mirrorMode === 'checking'
+                ? 'Memeriksa koneksi Web Mode lokal dari PostDove Desktop…'
+                : 'Web Mode aktif di localhost. Silakan login di aplikasi PostDove Desktop — workspace akan otomatis muncul di sini tanpa perlu login ulang.'}
+            </p>
+            {error && <p className="mt-3 break-words text-ui-error-text" role="alert">{error}</p>}
+          </section>
+        </main>
+      </div>
     );
   }
 

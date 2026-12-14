@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { connectWebWorkspace, saveWebWorkspace } from './webDrive';
+import { executeViaWebMirror, isWebMirrorActive, pushWebMirrorWorkspace } from './utils/webMirror';
 import type { ApiEnvironment, ApiRequest, ApiResponse, CollectionFolder, CollectionVariableProfiles, EnvironmentVariable, HistoryEntry, KeyValueItem, MultipartFormItem, StoredCookie } from './types/api';
 import { INITIAL_ENVIRONMENTS, INITIAL_FOLDERS, INITIAL_REQUESTS } from './data/seedData';
 import { parseParamsFromUrl, uid } from './utils/httpUtils';
@@ -76,6 +77,8 @@ export async function executeDesktop(
     let data: WireReply;
     if (isTauri()) {
       data = await invoke<WireReply>('execute_studio', { request });
+    } else if (isWebMirrorActive()) {
+      data = await executeViaWebMirror<WireReply>(request, signal);
     } else {
       const url = new URL(request.url);
       if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Enter an HTTP or HTTPS URL.');
@@ -452,7 +455,12 @@ export async function loadDesktopWorkspace(): Promise<StudioWorkspace> {
 }
 
 export function saveDesktopWorkspace({ driveSession, ...workspace }: StudioWorkspace) {
-  if (!isTauri()) return saveWebWorkspace(workspace, driveSession);
+  if (!isTauri()) {
+    if (isWebMirrorActive()) {
+      return pushWebMirrorWorkspace(workspace).then(() => undefined);
+    }
+    return saveWebWorkspace(workspace, driveSession);
+  }
   return invoke<void>('drive_save_workspace', { workspace, session: driveSession });
 }
 

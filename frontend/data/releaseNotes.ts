@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.14',
+    title: 'Local Web Mode Mirror',
+    date: '2026-12-14',
+    summary: 'Mirror PostDove Desktop live in your local browser (127.0.0.1 only) with two-way workspace sync and CORS-free request execution.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added a Web Mode toggle and clickable localhost:<port> button in the Desktop header (persisted across restarts, loopback-only 127.0.0.1 / [::1]).',
+      },
+      {
+        category: 'new',
+        text: 'Mirrored browser sessions connect directly to PostDove Desktop without re-login, stay in two-way sync via SSE, and execute HTTP requests through Desktop without CORS restrictions.',
+      },
+    ],
+  },
+  {
     version: '0.2.13',
     title: 'Persist Last Response Across Relogin',
     date: '2026-12-11',

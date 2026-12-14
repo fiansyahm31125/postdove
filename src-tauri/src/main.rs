@@ -7,6 +7,7 @@ mod terminal;
 mod drive;
 mod firebase;
 mod online;
+mod web_mode;
 
 use postdove::studio::{Sandbox, StudioRequest, StudioResponse};
 use postdove::{Request, Response, collection::Collection, postman, send};
@@ -362,6 +363,7 @@ async fn fetch_release_notes() -> Result<Value, String> {
 fn main() {
     let sandbox = Sandbox::default();
     let mcp_sandbox = sandbox.clone();
+    let web_mode_sandbox = sandbox.clone();
     let terminal_mgr = Arc::new(terminal::TerminalManager::default());
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         load_legacy_migration, drive::drive_load_workspace, drive::drive_save_workspace, execute_studio, pick_file,
@@ -370,6 +372,7 @@ fn main() {
         lan::lan_invite_info, lan::lan_pair, lan::lan_read, lan::lan_forget,
         mcp::mcp_status, mcp::mcp_start, mcp::mcp_stop, mcp::mcp_update_config,
         mcp::mcp_regenerate_token, mcp::mcp_sync_workspace, mcp::mcp_clear_logs, mcp::mcp_self_test,
+        web_mode::get_web_mode_status, web_mode::set_web_mode, web_mode::open_web_mode_url, web_mode::web_mode_sync_workspace,
         metrics::system_metrics,
         terminal::terminal_create, terminal::terminal_write, terminal::terminal_close, terminal::terminal_list,
         reset_window_size, fetch_release_notes,
@@ -402,6 +405,21 @@ fn main() {
                 mcp_boot.maybe_auto_start().await;
             });
             app.manage(mcp_server);
+            let web_mode_config = app.path().app_data_dir()?.join("web-mode.json");
+            let web_mode_mgr = web_mode::WebModeManager::load(web_mode_config, web_mode_sandbox.clone());
+            web_mode_mgr.attach_app(app.handle().clone());
+            let web_mode_boot = web_mode_mgr.clone();
+            tauri::async_runtime::spawn(async move {
+                let persisted = web_mode_boot.persisted_enabled().await;
+                let env_override = std::env::var("POSTDOVE_WEB_MODE").ok();
+                let has_cli_flag = std::env::args().any(|arg| arg == "--web-mode");
+                if web_mode::should_autostart_web_mode(persisted, env_override.as_deref(), has_cli_flag) {
+                    if let Err(err) = web_mode_boot.start().await {
+                        eprintln!("Gagal mengaktifkan Web Mode saat startup: {err}");
+                    }
+                }
+            });
+            app.manage(web_mode_mgr);
             terminal_mgr.attach_app(app.handle().clone());
 
             if let Some(main_win) = app.get_webview_window("main") {
@@ -471,8 +489,15 @@ fn main() {
             }
             commands(call)
         })
-        .run(tauri::generate_context!())
-        .expect("Could not start Postdove");
+        .build(tauri::generate_context!())
+        .expect("Could not start Postdove")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(mgr) = app_handle.try_state::<Arc<web_mode::WebModeManager>>()
+            {
+                tauri::async_runtime::block_on(mgr.stop());
+            }
+        });
 }
 
 #[cfg(test)]
