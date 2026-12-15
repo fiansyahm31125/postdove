@@ -653,7 +653,7 @@ export function TestRailView({
               <img
                 src={img.dataUrl}
                 alt={img.name}
-                title={`[${label.toUpperCase()}] ${img.name} — klik untuk perbesar`}
+                title={`[${label.toUpperCase()}] ${img.name} — click to zoom`}
                 onClick={() => openImagePreview(img, normalized)}
                 className="h-12 w-16 object-cover rounded border border-ui-border cursor-pointer hover:border-ui-accent transition-colors"
               />
@@ -676,7 +676,7 @@ export function TestRailView({
           ) : (
             <label
               key={stage}
-              title={`Upload gambar ${label.toUpperCase()}`}
+              title={`Upload ${label.toUpperCase()} image`}
               className={`inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-dashed text-[10.5px] cursor-pointer transition-colors ${
                 stage === 'before'
                   ? 'border-ui-amber/40 text-ui-amber hover:border-ui-amber'
@@ -744,7 +744,7 @@ export function TestRailView({
       folderId: targetFolder,
       name: `Visual / Refactor Check #${folderScenarios.length + 1}`,
       role: '',
-      category: 'Refaktor',
+      category: 'Refactor',
       enabled: true,
       variables: { page: '' },
     };
@@ -884,7 +884,7 @@ export function TestRailView({
         reportResult({
           action: 'Upload attachment',
           ok: false,
-          detail: `File "${file.name}" melebihi batas 5 MiB.`,
+          detail: `File "${file.name}" exceeds the 5 MiB limit.`,
         });
         continue;
       }
@@ -892,7 +892,7 @@ export function TestRailView({
         const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(new Error(`Gagal membaca file ${file.name}`));
+          reader.onerror = () => reject(new Error(`Failed to read file ${file.name}`));
           reader.readAsDataURL(file);
         });
         out.push({
@@ -935,7 +935,7 @@ export function TestRailView({
               setAddSectionOpen((v) => !v);
               setAddSectionQuery('');
             }}
-            title="Tambah Section / Collection ke TestRail sesuai kebutuhan"
+            title="Add a Section / Collection to TestRail on demand"
             className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] font-medium text-ui-ink cursor-pointer shrink-0"
           >
             <FolderPlus className="w-3 h-3 text-ui-accent" />
@@ -994,7 +994,7 @@ export function TestRailView({
           {addSectionOpen && (
             <div className="p-2 rounded-[6px] border border-ui-accent/40 bg-ui-canvas space-y-1.5">
               <div className="flex items-center justify-between text-[11px] font-semibold text-ui-ink">
-                <span>Pilih Collection / Folder</span>
+                <span>Select Collection / Folder</span>
                 <button
                   type="button"
                   onClick={() => setAddSectionOpen(false)}
@@ -1013,7 +1013,7 @@ export function TestRailView({
               <div className="max-h-36 overflow-y-auto space-y-1">
                 {addableFolders.length === 0 ? (
                   <div className="text-[11px] text-ui-muted py-1.5 text-center">
-                    Semua folder sudah tampil atau tidak ditemukan.
+                    All folders are already shown or none matched.
                   </div>
                 ) : (
                   addableFolders.map((f) => {
@@ -1066,8 +1066,8 @@ export function TestRailView({
               <div className="p-3 rounded-[6px] border border-dashed border-ui-border bg-ui-canvas text-center space-y-2">
                 <p className="text-[11.5px] text-ui-muted">
                   {sectionSearch || roleFilter !== 'all'
-                    ? 'Tidak ada section yang cocok dengan filter.'
-                    : 'Belum ada section dengan skenario. Tambahkan section sesuai kebutuhan.'}
+                    ? 'No sections match the current filter.'
+                    : 'No sections with scenarios yet. Add a section on demand.'}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-1.5">
                   <button
@@ -1084,7 +1084,7 @@ export function TestRailView({
                       onClick={() => setSectionFilter('all')}
                       className="px-2 py-1 rounded border border-ui-border bg-ui-elevated text-[11px] text-ui-secondary hover:text-ui-ink cursor-pointer"
                     >
-                      Lihat Semua
+                      Show All
                     </button>
                   )}
                 </div>
@@ -1127,7 +1127,7 @@ export function TestRailView({
                         {canUnpin && (
                           <button
                             type="button"
-                            title="Hapus section dari daftar TestRail"
+                            title="Remove section from TestRail list"
                             onClick={(e) => {
                               e.stopPropagation();
                               setPinnedFolderIds((prev) => {
@@ -1167,7 +1167,7 @@ export function TestRailView({
                 </div>
                 {folderScenarios.length === 0 ? (
                   <div className="p-2.5 rounded-[6px] border border-dashed border-ui-border bg-ui-canvas text-[11px] text-ui-muted space-y-2">
-                    <p>Belum ada skenario (role/email/password). Runner akan jalan 1× pakai Environment aktif.</p>
+                    <p>No scenarios yet (role/email/password). Runner will execute 1× using the active Environment.</p>
                     <button
                       type="button"
                       onClick={() => {
@@ -1177,7 +1177,7 @@ export function TestRailView({
                       className="inline-flex items-center gap-1 text-[11px] font-medium text-ui-accent hover:underline cursor-pointer"
                     >
                       <Sparkles className="w-3 h-3" />
-                      Buat contoh skenario Auth
+                      Create Auth Preset Scenarios
                     </button>
                   </div>
                 ) : (
@@ -1379,8 +1379,8 @@ export function TestRailView({
                 </div>
                 <h3 className="text-[14px] font-semibold text-ui-ink">Ready to run TestRail Scenarios</h3>
                 <p className="text-[12px] text-ui-secondary mt-1 max-w-[440px]">
-                  Pilih Section di kiri, centang skenario (role, email, password, expected status), lalu klik{' '}
-                  <strong className="text-ui-ink">Run Scenarios</strong> untuk menguji seluruh kombinasi endpoint secara berurutan.
+                  Select a section on the left, check the scenarios (role, email, password, expected status), then click{' '}
+                  <strong className="text-ui-ink">Run Scenarios</strong> to execute all endpoint combinations in order.
                 </p>
               </div>
             ) : (
@@ -1494,7 +1494,7 @@ export function TestRailView({
                             </div>
                           )}
                           <div className="pt-1.5 border-t border-ui-border/60 flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[11px] text-ui-muted">Bukti / Screenshot hasil (bisa Ctrl+V):</span>
+                            <span className="text-[11px] text-ui-muted">Evidence / Screenshots (supports Ctrl+V):</span>
                             {renderEvidenceStrip(
                               item.evidenceImages,
                               (files, stage) => void compressFilesList(files, stage).then((imgs) => appendImagesToExecutedResult(item.id, imgs)),
@@ -1522,9 +1522,9 @@ export function TestRailView({
                     Test Scenarios &amp; Before / After Verification
                   </h3>
                   <p className="text-[11.5px] text-ui-secondary">
-                    Tambahkan skenario, variabel dinamis (<code className="font-mono text-ui-ink">{'{{role}}'}</code>,{' '}
-                    <code className="font-mono text-ui-ink">{'{{email}}'}</code>, dll), catatan QA, serta bukti{' '}
-                    <strong className="text-ui-ink">Before / After</strong> untuk cek refaktor atau optimasi.
+                    Add scenarios, dynamic variables (<code className="font-mono text-ui-ink">{'{{role}}'}</code>,{' '}
+                    <code className="font-mono text-ui-ink">{'{{email}}'}</code>, etc.), QA notes, and{' '}
+                    <strong className="text-ui-ink">Before / After</strong> screenshots for refactoring or optimization checks.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1583,7 +1583,7 @@ export function TestRailView({
                 <div className="p-3 rounded-[6px] border border-ui-border bg-ui-surface space-y-2">
                   <div className="flex items-center justify-between text-[11.5px]">
                     <span className="font-semibold text-ui-ink">
-                      Paste CSV (mendukung kolom QA Sheet: Test ID #, Test Date/Time, Platform, Scenario, Description, Expected, Result, Label, Test Note, PIC, Comment atau name,role,email,password) / JSON Array
+                      Paste CSV (supports QA Sheet columns: Test ID #, Test Date/Time, Platform, Type, Scenario, Description, Expected, Result, Label, Test Note, PIC, Attachment, Comment or name,role,email,password) / JSON Array
                     </span>
                     <button type="button" onClick={() => setImportOpen(false)} className="text-ui-muted hover:text-ui-ink cursor-pointer">
                       <X className="w-4 h-4" />
@@ -1610,8 +1610,8 @@ export function TestRailView({
               {folderScenarios.length > 0 && filteredFolderScenarios.length !== folderScenarios.length && (
                 <div className="flex items-center justify-between px-3 py-1.5 rounded-[6px] border border-ui-accent/30 bg-ui-accent/5 text-[11.5px] text-ui-secondary">
                   <span>
-                    Menampilkan <strong className="text-ui-ink">{filteredFolderScenarios.length}</strong> dari{' '}
-                    <strong className="text-ui-ink">{folderScenarios.length}</strong> skenario (filter aktif).
+                    Showing <strong className="text-ui-ink">{filteredFolderScenarios.length}</strong> of{' '}
+                    <strong className="text-ui-ink">{folderScenarios.length}</strong> scenarios (filter active).
                   </span>
                   <button
                     type="button"
@@ -1631,8 +1631,8 @@ export function TestRailView({
                 <div className="p-6 rounded-[6px] border border-dashed border-ui-border bg-ui-surface text-center text-[12px] text-ui-muted space-y-2">
                   <p>
                     {folderScenarios.length === 0
-                      ? 'Belum ada skenario di section ini. Buat sesuai kebutuhan — bisa untuk test multi-role, QA checklist, atau perbandingan Before/After refaktor.'
-                      : 'Tidak ada skenario yang cocok dengan pencarian/filter.'}
+                      ? 'No scenarios in this section yet. Add scenarios on demand for multi-role tests, QA checklists, or Before/After refactor checks.'
+                      : 'No scenarios match the current search/filter.'}
                   </p>
                 </div>
               ) : (
@@ -1718,7 +1718,7 @@ export function TestRailView({
                         <div className="flex flex-wrap items-center gap-2">
                           <input
                             type="checkbox"
-                            title="Aktifkan skenario saat Run"
+                            title="Enable scenario during Run"
                             checked={scn.enabled}
                             onChange={(e) => updateScn({ enabled: e.target.checked })}
                             className="ide-checkbox shrink-0"
@@ -1733,21 +1733,21 @@ export function TestRailView({
                           <input
                             type="text"
                             value={scn.name}
-                            placeholder="Nama skenario..."
+                            placeholder="Scenario name..."
                             onChange={(e) => updateScn({ name: e.target.value })}
                             className="flex-1 min-w-[200px] h-[30px] px-2.5 rounded border border-ui-border bg-ui-canvas text-[12.5px] font-medium text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                           />
                           <select
-                            aria-label="Jenis skenario"
+                            aria-label="Scenario type"
                             value={scn.category ?? ''}
                             onChange={(e) => updateScn({ category: e.target.value || undefined })}
                             className="h-[30px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink focus:outline-none focus:border-ui-accent"
                           >
-                            <option value="">Jenis...</option>
-                            <option value="Implementasi">Implementasi</option>
-                            <option value="Optimasi">Optimasi</option>
-                            <option value="Refaktor">Refaktor</option>
-                            <option value="Fix Bug">Fix Bug</option>
+                            <option value="">Type...</option>
+                            <option value="Implementation">Implementation</option>
+                            <option value="Optimization">Optimization</option>
+                            <option value="Refactor">Refactor</option>
+                            <option value="Bug Fix">Bug Fix</option>
                             <option value="Testing">Testing</option>
                           </select>
                           <select
@@ -1771,7 +1771,7 @@ export function TestRailView({
                             type="text"
                             list="testrail-label-suggestions"
                             value={scn.label ?? ''}
-                            placeholder="Label (Positif/Negatif)"
+                            placeholder="Label (Positive/Negative)"
                             onChange={(e) => updateScn({ label: e.target.value || undefined })}
                             className="w-[130px] h-[30px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                           />
@@ -1779,7 +1779,7 @@ export function TestRailView({
                             <button
                               type="button"
                               onClick={() => openImagePreview(afterImg, normalizedImages)}
-                              title="Bandingkan Before vs After secara side-by-side"
+                              title="Compare Before vs After side-by-side"
                               className="inline-flex items-center gap-1 h-[30px] px-2.5 rounded border border-ui-accent/40 bg-ui-accent/10 hover:bg-ui-accent/20 text-[11.5px] font-medium text-ui-accent cursor-pointer shrink-0"
                             >
                               <Columns2 className="w-3.5 h-3.5" />
@@ -1838,7 +1838,7 @@ export function TestRailView({
                                   <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Test Date/Time</label>
                                   <button
                                     type="button"
-                                    title="Isi tanggal & waktu sekarang"
+                                    title="Fill current date & time"
                                     onClick={() => updateScn({ testedAt: formatNowQaDate() })}
                                     className="inline-flex items-center gap-0.5 text-[9.5px] text-ui-accent hover:underline cursor-pointer"
                                   >
@@ -1901,8 +1901,8 @@ export function TestRailView({
 
                               {varEntries.length === 0 ? (
                                 <div className="text-[11px] text-ui-muted">
-                                  Belum ada variabel. Tambahkan variabel seperti <code className="font-mono">email</code>,{' '}
-                                  <code className="font-mono">password</code>, atau <code className="font-mono">page</code> sesuai kebutuhan.
+                                  No variables yet. Add variables like <code className="font-mono">email</code>,{' '}
+                                  <code className="font-mono">password</code>, or <code className="font-mono">page</code> as needed.
                                 </div>
                               ) : (
                                 <div className="space-y-1.5">
@@ -1959,7 +1959,7 @@ export function TestRailView({
                                     <textarea
                                       rows={2}
                                       value={scn.description ?? ''}
-                                      placeholder="Langkah uji / input field..."
+                                      placeholder="Test steps / input fields..."
                                       onChange={(e) => updateScn({ description: e.target.value || undefined })}
                                       className="w-full rounded border border-ui-border bg-ui-canvas p-2 text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                                     />
@@ -1969,7 +1969,7 @@ export function TestRailView({
                                     <textarea
                                       rows={2}
                                       value={scn.expected ?? ''}
-                                      placeholder="Hasil yang diharapkan (misal: tampilan FE tidak berubah setelah refaktor)..."
+                                      placeholder="Expected result (e.g. no visual regression after refactor)..."
                                       onChange={(e) => updateScn({ expected: e.target.value || undefined })}
                                       className="w-full rounded border border-ui-border bg-ui-canvas p-2 text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                                     />
@@ -1979,7 +1979,7 @@ export function TestRailView({
                                     <textarea
                                       rows={2}
                                       value={scn.testNote ?? ''}
-                                      placeholder="Catatan pengecekan / checklist..."
+                                      placeholder="Verification notes / checklist..."
                                       onChange={(e) => updateScn({ testNote: e.target.value || undefined })}
                                       className="w-full rounded border border-ui-border bg-ui-canvas p-2 text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                                     />
@@ -1989,7 +1989,7 @@ export function TestRailView({
                                     <textarea
                                       rows={2}
                                       value={scn.comment ?? ''}
-                                      placeholder="Komentar tambahan..."
+                                      placeholder="Additional comments..."
                                       onChange={(e) => updateScn({ comment: e.target.value || undefined })}
                                       className="w-full rounded border border-ui-border bg-ui-canvas p-2 text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                                     />
@@ -2005,7 +2005,7 @@ export function TestRailView({
                               <span className="text-[11px] font-semibold text-ui-secondary">
                                 Before / After (Max 2)
                               </span>
-                              <span className="text-[10px] text-ui-muted">Ctrl+V untuk paste</span>
+                              <span className="text-[10px] text-ui-muted">Ctrl+V to paste</span>
                             </div>
                             <div className="grid grid-cols-2 gap-2.5">
                               {(
@@ -2024,7 +2024,7 @@ export function TestRailView({
                                         <img
                                           src={img.dataUrl}
                                           alt={img.name}
-                                          title={`[${label}] ${img.name} — klik untuk perbesar / bandingkan`}
+                                          title={`[${label}] ${img.name} — click to zoom / compare`}
                                           onClick={() => openImagePreview(img, normalizedImages)}
                                           className="h-24 w-full object-cover cursor-pointer hover:opacity-90 transition-opacity"
                                         />
@@ -2057,7 +2057,7 @@ export function TestRailView({
                                       <input
                                         type="text"
                                         value={img.caption ?? ''}
-                                        placeholder={`Catatan ${stage === 'before' ? 'Before' : 'After'} (opsional)...`}
+                                        placeholder={`${stage === 'before' ? 'Before' : 'After'} note (optional)...`}
                                         onChange={(e) => updateSlotCaption(stage, e.target.value)}
                                         className="w-full h-[24px] px-1.5 border-t border-ui-border bg-ui-canvas text-[10.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:bg-ui-surface"
                                       />
@@ -2066,7 +2066,7 @@ export function TestRailView({
                                     <label className="h-[121px] flex flex-col items-center justify-center gap-1.5 p-2 text-center cursor-pointer hover:bg-ui-elevated/40 transition-colors">
                                       <ImagePlus className={`w-4 h-4 ${textCls}`} />
                                       <span className={`text-[10.5px] font-semibold ${textCls}`}>+ {label}</span>
-                                      <span className="text-[9.5px] text-ui-muted">Upload gambar</span>
+                                      <span className="text-[9.5px] text-ui-muted">Upload image</span>
                                       <input
                                         type="file"
                                         accept="image/*"
@@ -2147,7 +2147,7 @@ export function TestRailView({
                                     <input
                                       type="text"
                                       value={linkDraftByScn[scn.id]?.name ?? ''}
-                                      placeholder="Label (opsional)"
+                                      placeholder="Label (optional)"
                                       onChange={(e) =>
                                         setLinkDraftByScn((prev) => ({
                                           ...prev,
@@ -2219,7 +2219,7 @@ export function TestRailView({
                                                   addedAt: att.addedAt,
                                                 })
                                               }
-                                              title={`${att.name} — klik untuk preview`}
+                                              title={`${att.name} — click to preview`}
                                               className="truncate text-left text-ui-ink hover:text-ui-accent cursor-pointer"
                                             >
                                               {att.name}
@@ -2275,8 +2275,8 @@ export function TestRailView({
                 <option value="Desktop" />
               </datalist>
               <datalist id="testrail-label-suggestions">
-                <option value="Positif" />
-                <option value="Negatif" />
+                <option value="Positive" />
+                <option value="Negative" />
                 <option value="Refactor" />
                 <option value="Regression" />
                 <option value="Smoke" />
@@ -2289,7 +2289,7 @@ export function TestRailView({
                 <div>
                   <h3 className="text-[14px] font-semibold text-ui-ink">Test Cases Repository</h3>
                   <p className="text-[11.5px] text-ui-secondary">
-                    Dokumentasi kasus uji terstruktur ala TestRail (Priority, Preconditions, Expected Result) yang terhubung ke endpoint.
+                    Structured TestRail-style test case documentation (Priority, Preconditions, Expected Result) linked to endpoints.
                   </p>
                 </div>
                 <button
@@ -2369,7 +2369,7 @@ export function TestRailView({
 
               {folderCases.length === 0 ? (
                 <div className="p-5 rounded-[6px] border border-dashed border-ui-border bg-ui-surface text-center text-[12px] text-ui-muted">
-                  Belum ada Test Case di section ini.
+                  No Test Cases in this section yet.
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -2426,7 +2426,7 @@ export function TestRailView({
             <div className="w-[260px] border-r border-ui-border bg-ui-surface overflow-y-auto shrink-0">
               {testRuns.length === 0 ? (
                 <div className="p-6 text-center text-[12px] text-ui-muted">
-                  Belum ada Test Run tersimpan. Jalankan skenario di tab <strong className="text-ui-ink">Run & Execute</strong>.
+                  No saved Test Runs yet. Execute scenarios in the <strong className="text-ui-ink">Run &amp; Execute</strong> tab.
                 </div>
               ) : (
                 testRuns.map((run) => {
@@ -2470,7 +2470,7 @@ export function TestRailView({
             <div className="flex-1 overflow-auto p-5 space-y-4">
               {!selectedRun ? (
                 <div className="py-16 text-center text-[12px] text-ui-muted">
-                  Pilih Test Run di sebelah kiri untuk melihat laporan dan mengubah status/catatan manual.
+                  Select a Test Run on the left to inspect results and update manual statuses/notes.
                 </div>
               ) : (
                 <>
@@ -2615,7 +2615,7 @@ export function TestRailView({
                           <input
                             type="text"
                             value={item.comment ?? ''}
-                            placeholder="Tambahkan catatan tester / komentar (atau paste Ctrl+V gambar)..."
+                            placeholder="Add tester note / comment (or Ctrl+V to paste image)..."
                             onChange={(e) => {
                               const comment = e.target.value;
                               onUpdateTestRun({

@@ -21,7 +21,7 @@ export interface ScriptRunResult {
 }
 
 export const DEFAULT_PRE_REQUEST_SCRIPT = `// Default Pre-request Script
-// Menyiapkan nilai dinamis pada Collection / Environment aktif sebelum request dikirim.
+// Prepare dynamic values in the active Collection / Environment before sending the request.
 const now = new Date();
 const today = now.toISOString().slice(0, 10);
 if (pw.env.hasScope) {
@@ -31,7 +31,7 @@ const token = pw.env.get("token") || pw.env.get("accessToken");
 console.log("Pre-request ready", { hasToken: Boolean(token), endDate: pw.env.get("endDate") || today });`;
 
 export const DEFAULT_POST_REQUEST_SCRIPT = `// Default Post-request Script
-// Memeriksa respons dan otomatis menyimpan token / UUID hasil operasi ke variabel aktif.
+// Inspect the response and automatically save tokens / UUIDs into active variables.
 console.log("Post-request status:", pw.response.status);
 try {
   const res = pw.response.json();
@@ -46,7 +46,7 @@ try {
 }`;
 
 export const VOC_PRE_REQUEST_EXAMPLE = `// Contoh Pre-request Script — Voice Of Customer
-// 1. Pastikan rentang tanggal & timezone terisi otomatis jika masih kosong
+// 1. Ensure date range & timezone are populated automatically if empty
 const now = new Date();
 const endDate = now.toISOString().slice(0, 10);
 const weekAgo = new Date(now.getTime() - 7 * 86400000).toISOString().slice(0, 10);
@@ -68,7 +68,7 @@ console.log("VoC Pre-request:", {
 });`;
 
 export const VOC_POST_REQUEST_EXAMPLE = `// Contoh Post-request Script — Voice Of Customer
-// Simpan topic_uuid / keyword_uuid / token dari respons API ke variabel Collection
+// Save topic_uuid / keyword_uuid / token from the API response into Collection variables
 console.log("VoC Response status:", pw.response.status);
 const res = pw.response.json();
 if (res?.data?.token && pw.env.hasScope) {

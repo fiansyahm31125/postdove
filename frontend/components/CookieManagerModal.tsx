@@ -201,7 +201,7 @@ export function CookieManagerModal({
     if (editRaw) {
       const parsed = parseRawSetCookie(rawText, form.domain || defaultDomain);
       if (!parsed) {
-        setFormError('Format Set-Cookie tidak valid. Gunakan format: key=value; Domain=...; Path=/');
+        setFormError('Invalid Set-Cookie format. Use: key=value; Domain=...; Path=/');
         return;
       }
       if (!parsed.cookie.domain) {
@@ -326,7 +326,7 @@ export function CookieManagerModal({
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Cari domain, key, atau value..."
+                  placeholder="Search domain, key, or value..."
                   className="w-full h-[30px] pl-8 pr-2.5 rounded-[5px] border border-ui-border bg-ui-canvas text-[12px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                 />
               </div>
@@ -364,10 +364,10 @@ export function CookieManagerModal({
               <div className="py-12 px-6 text-center space-y-2">
                 <Cookie className="w-7 h-7 text-ui-muted mx-auto opacity-70" />
                 <p className="text-[13px] font-medium text-ui-ink">
-                  {cookies.length === 0 ? 'Belum ada cookie tersimpan' : 'Tidak ada cookie yang cocok'}
+                  {cookies.length === 0 ? 'No saved cookies yet' : 'No matching cookies'}
                 </p>
                 <p className="text-[11.5px] text-ui-muted max-w-[420px] mx-auto">
-                  Klik <strong>Add Cookie</strong> untuk menambah cookie manual, atau aktifkan <em>Auto-save &amp; send cookies</em> untuk menangkap header <code>Set-Cookie</code> secara otomatis dari response.
+                  Click <strong>Add Cookie</strong> to add a cookie manually, or enable <em>Auto-save &amp; send cookies</em> to capture <code>Set-Cookie</code> headers automatically from responses.
                 </p>
               </div>
             ) : (

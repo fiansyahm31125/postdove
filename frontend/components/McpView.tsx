@@ -50,40 +50,40 @@ const CLIENT_TABS: Array<{ id: ClientGuideId; label: string }> = [
   { id: 'cursor', label: 'Cursor' },
   { id: 'claude', label: 'Claude Code / Desktop' },
   { id: 'vscode', label: 'VS Code / Windsurf' },
-  { id: 'curl', label: 'Uji cURL & SSE' },
+  { id: 'curl', label: 'cURL & SSE Test' },
 ];
 
 const EXAMPLE_PROMPTS = [
-  'Lihat semua koleksi dan daftar endpoint yang ada di PostDove.',
-  'Periksa detail request beserta environment aktif di PostDove (jangan tampilkan secret).',
-  'Jalankan request yang paling relevan di PostDove lalu ringkas status HTTP dan payload responsenya.',
-  'Bandingkan respons endpoint saat ini dengan skema JSON yang diharapkan.',
+  'List all collections and endpoints available in PostDove.',
+  'Inspect request details along with the active environment in PostDove (do not reveal secrets).',
+  'Run the most relevant request in PostDove and summarize the HTTP status and response payload.',
+  'Compare the current endpoint response against the expected JSON schema.',
 ];
 
 const MCP_TOOLS: Array<{ name: string; desc: string; write: boolean }> = [
-  { name: 'list_collections', desc: 'Daftar koleksi & folder aktif', write: false },
-  { name: 'list_requests', desc: 'Cari request berdasarkan nama/URL/method', write: false },
-  { name: 'get_request', desc: 'Inspeksi detail headers, params, body, scripts', write: false },
-  { name: 'list_environments', desc: 'Lihat daftar environment & variables', write: false },
-  { name: 'list_scenarios', desc: 'Lihat daftar skenario TestRail (role, email, password, QA)', write: false },
-  { name: 'send_saved_request', desc: 'Jalankan request tersimpan + env aktif', write: false },
-  { name: 'send_http_request', desc: 'Kirim HTTP request ad-hoc langsung', write: false },
-  { name: 'create_collection', desc: 'Buat koleksi atau subfolder baru di PostDove', write: true },
-  { name: 'rename_collection', desc: 'Ganti nama koleksi atau subfolder di PostDove', write: true },
-  { name: 'delete_collection', desc: 'Hapus koleksi atau subfolder (beserta isi di dalamnya)', write: true },
-  { name: 'create_request', desc: 'Buat request baru ke koleksi PostDove', write: true },
-  { name: 'update_request', desc: 'Ubah URL/headers/body request tersimpan', write: true },
-  { name: 'delete_request', desc: 'Hapus request tersimpan dari koleksi', write: true },
-  { name: 'create_environment', desc: 'Buat environment baru beserta variable awal', write: true },
-  { name: 'set_environment_variable', desc: 'Simpan variable/token ke environment', write: true },
-  { name: 'delete_environment_variable', desc: 'Hapus variable dari environment', write: true },
-  { name: 'create_scenario', desc: 'Tambah skenario test (role, variables, QA sheet)', write: true },
-  { name: 'update_scenario', desc: 'Ubah skenario test, hasil QA, atau variabelnya', write: true },
-  { name: 'delete_scenario', desc: 'Hapus skenario test dari TestRail', write: true },
-  { name: 'attach_scenario_image', desc: 'Lampirkan gambar Before/After (Playwright) ke skenario', write: true },
-  { name: 'delete_scenario_image', desc: 'Hapus gambar Before/After dari skenario', write: true },
-  { name: 'attach_scenario_attachment', desc: 'Upload file (PDF/CSV/log/dll) atau link attachment ke skenario', write: true },
-  { name: 'delete_scenario_attachment', desc: 'Hapus file atau link attachment dari skenario', write: true },
+  { name: 'list_collections', desc: 'List active collections & folders', write: false },
+  { name: 'list_requests', desc: 'Search requests by name/URL/method', write: false },
+  { name: 'get_request', desc: 'Inspect headers, params, body, and scripts', write: false },
+  { name: 'list_environments', desc: 'List environments & variables', write: false },
+  { name: 'list_scenarios', desc: 'List TestRail scenarios (role, variables, QA)', write: false },
+  { name: 'send_saved_request', desc: 'Execute a saved request with active environment', write: false },
+  { name: 'send_http_request', desc: 'Send an ad-hoc HTTP request directly', write: false },
+  { name: 'create_collection', desc: 'Create a new collection or subfolder', write: true },
+  { name: 'rename_collection', desc: 'Rename a collection or subfolder', write: true },
+  { name: 'delete_collection', desc: 'Delete a collection or subfolder (cascades contents)', write: true },
+  { name: 'create_request', desc: 'Create a new request in a collection', write: true },
+  { name: 'update_request', desc: 'Update URL/headers/body of a saved request', write: true },
+  { name: 'delete_request', desc: 'Delete a saved request from a collection', write: true },
+  { name: 'create_environment', desc: 'Create a new environment with initial variables', write: true },
+  { name: 'set_environment_variable', desc: 'Set or update a variable/token in an environment', write: true },
+  { name: 'delete_environment_variable', desc: 'Delete a variable from an environment', write: true },
+  { name: 'create_scenario', desc: 'Create a TestRail scenario (role, variables, QA sheet)', write: true },
+  { name: 'update_scenario', desc: 'Update a scenario, QA result, or variables', write: true },
+  { name: 'delete_scenario', desc: 'Delete a scenario from TestRail', write: true },
+  { name: 'attach_scenario_image', desc: 'Attach a Before/After screenshot to a scenario', write: true },
+  { name: 'delete_scenario_image', desc: 'Remove a Before/After screenshot from a scenario', write: true },
+  { name: 'attach_scenario_attachment', desc: 'Upload a file (PDF/CSV/log/etc.) or link attachment', write: true },
+  { name: 'delete_scenario_attachment', desc: 'Remove a file or link attachment from a scenario', write: true },
 ];
 
 const DEFAULT_DISABLED_TOOLS = MCP_TOOLS.filter((t) => t.write).map((t) => t.name);
@@ -177,12 +177,12 @@ export function McpView({
     }
 
     if (clientTab === 'claude') {
-      return `# Opsi 1: Claude Code CLI (Streamable HTTP)
+      return `# Option 1: Claude Code CLI (Streamable HTTP)
 claude mcp add --transport http postdove ${endpointUrl}${
         requireAuth ? ` --header "Authorization: Bearer ${tokenValue}"` : ''
       }
 
-# Opsi 2: JSON Config (mcpServers)
+# Option 2: JSON Config (mcpServers)
 ${JSON.stringify(
   {
     mcpServers: {
@@ -214,7 +214,7 @@ ${JSON.stringify(
       );
     }
 
-    return `# 1. Cek health endpoint
+    return `# 1. Check health endpoint
 curl.exe -s http://127.0.0.1:${activePort}/health
 
 # 2. Handshake initialize + list tools (Streamable HTTP)
@@ -224,7 +224,7 @@ curl.exe -s -X POST ${endpointUrl} \\
   }
   -d "{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"tools/list\\",\\"params\\":{}}"
 
-# 3. Legacy SSE Endpoint (untuk client MCP lama)
+# 3. Legacy SSE Endpoint (for older MCP clients)
 # ${sseUrl}`;
   }, [activePort, clientTab, endpointUrl, requireAuth, sseUrl, tokenValue]);
 
@@ -265,7 +265,7 @@ curl.exe -s -X POST ${endpointUrl} \\
               </span>
             </div>
             <p className="text-[12px] text-ui-secondary max-w-[740px]">
-              Aktifkan MCP Server agar AI agent seperti Antigravity, Cursor, atau Claude dapat membaca koleksi ({workspaceCounts.folders} folder, {workspaceCounts.requests} request), memakai environment <span className="font-mono text-ui-ink">{workspaceCounts.activeEnvName}</span>, dan mengeksekusi request langsung lewat PostDove.
+              Enable the MCP Server so AI agents like Antigravity, Cursor, or Claude can read your collections ({workspaceCounts.folders} folders, {workspaceCounts.requests} requests), use the <span className="font-mono text-ui-ink">{workspaceCounts.activeEnvName}</span> environment, and execute requests directly through PostDove.
             </p>
           </div>
 
@@ -290,7 +290,7 @@ curl.exe -s -X POST ${endpointUrl} \\
               }`}
             >
               <Power className="w-3.5 h-3.5" />
-              {running ? 'Matikan MCP Server' : 'Aktifkan MCP Server'}
+              {running ? 'Stop MCP Server' : 'Start MCP Server'}
             </button>
           </div>
         </section>
@@ -299,8 +299,8 @@ curl.exe -s -X POST ${endpointUrl} \\
           <div className="rounded-[6px] border border-ui-amber/40 bg-ui-amber/10 px-4 py-3 text-[12px] text-ui-ink flex items-start gap-2.5">
             <AlertCircle className="w-4 h-4 text-ui-amber shrink-0 mt-0.5" />
             <div>
-              <strong>Mode Web Browser:</strong> Membuka port TCP lokal hanya tersedia di aplikasi desktop{' '}
-              <span className="font-mono">postdove-desktop.exe</span>. Anda masih dapat melihat tutorial konfigurasinya di bawah ini.
+              <strong>Web Browser Mode:</strong> Opening a local TCP port is only available in the desktop app{' '}
+              <span className="font-mono">postdove-desktop.exe</span>. You can still view the configuration guide below.
             </div>
           </div>
         )}
@@ -348,7 +348,7 @@ curl.exe -s -X POST ${endpointUrl} \\
 
               <div className="space-y-2">
                 <label className="block text-[11px] font-medium text-ui-secondary">
-                  Streamable HTTP Endpoint (Rekomendasi Antigravity & Modern MCP)
+                  Streamable HTTP Endpoint (Recommended for Antigravity &amp; Modern MCP)
                 </label>
                 <div className="flex items-center gap-1.5">
                   <input
@@ -424,7 +424,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                       onChange={(e) => onUpdateConfig({ autoStart: e.target.checked })}
                       className="accent-ui-accent cursor-pointer"
                     />
-                    <span>Auto-start saat PostDove dibuka</span>
+                    <span>Auto-start when PostDove opens</span>
                   </label>
                   <label className="flex items-center gap-2 text-[12px] text-ui-secondary cursor-pointer">
                     <input
@@ -434,7 +434,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                       onChange={(e) => onUpdateConfig({ autoFallbackPort: e.target.checked })}
                       className="accent-ui-accent cursor-pointer"
                     />
-                    <span>Auto-fallback jika port dipakai</span>
+                    <span>Auto-fallback if port is in use</span>
                   </label>
                 </div>
               </div>
@@ -445,7 +445,7 @@ curl.exe -s -X POST ${endpointUrl} \\
               <div className="flex items-center justify-between">
                 <h2 className="text-[13px] font-semibold text-ui-ink flex items-center gap-2">
                   <Shield className="w-4 h-4 text-ui-accent" />
-                  Keamanan & Izin Akses AI
+                  Security &amp; AI Access Permissions
                 </h2>
                 <span className="inline-flex items-center gap-1 text-[11px] text-ui-green">
                   <Lock className="w-3 h-3" /> Loopback Only
@@ -465,7 +465,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                       onChange={(e) => onUpdateConfig({ requireAuth: e.target.checked })}
                       className="accent-ui-accent cursor-pointer"
                     />
-                    <span>Wajibkan Auth Header</span>
+                    <span>Require Auth Header</span>
                   </label>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -477,7 +477,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                   />
                   <button
                     type="button"
-                    title={showToken ? 'Sembunyikan token' : 'Tampilkan token'}
+                    title={showToken ? 'Hide token' : 'Show token'}
                     onClick={() => setShowToken((v) => !v)}
                     className="h-[32px] w-[32px] inline-flex items-center justify-center rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-ui-secondary cursor-pointer"
                   >
@@ -493,7 +493,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                   <button
                     type="button"
                     disabled={!desktopSupported || busy}
-                    title="Buat ulang token baru"
+                    title="Generate new token"
                     onClick={onRegenerateToken}
                     className="h-[32px] w-[32px] inline-flex items-center justify-center rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover disabled:opacity-45 text-ui-secondary cursor-pointer"
                   >
@@ -504,7 +504,7 @@ curl.exe -s -X POST ${endpointUrl} \\
 
               <div className="space-y-1.5">
                 <span className="block text-[11px] font-medium text-ui-secondary">
-                  Mode Izin Tool
+                  Tool Permission Mode
                 </span>
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -519,7 +519,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                   >
                     <div className="text-[12px] font-semibold">Read &amp; Send</div>
                     <div className="text-[11px] text-ui-muted mt-0.5">
-                      Baca koleksi, env, &amp; kirim request.
+                      Read collections, env, &amp; send requests.
                     </div>
                   </button>
                   <button
@@ -534,7 +534,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                   >
                     <div className="text-[12px] font-semibold">Full Write</div>
                     <div className="text-[11px] text-ui-muted mt-0.5">
-                      Izinkan AI buat &amp; ubah request/env.
+                      Allow AI to create &amp; modify requests/env.
                     </div>
                   </button>
                 </div>
@@ -548,7 +548,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                   onChange={(e) => onUpdateConfig({ maskSecrets: e.target.checked })}
                   className="accent-ui-accent cursor-pointer"
                 />
-                <span>Masking nilai variable bertanda Secret saat dibaca AI</span>
+                <span>Mask values of Secret variables when read by AI</span>
               </label>
             </section>
 
@@ -572,7 +572,7 @@ curl.exe -s -X POST ${endpointUrl} \\
               <div className="max-h-[260px] overflow-y-auto divide-y divide-ui-border/70">
                 {!status?.logs.length ? (
                   <div className="p-4 text-[12px] text-ui-muted text-center">
-                    Belum ada aktivitas MCP. Aktifkan server lalu hubungkan Antigravity atau klik Test Ping.
+                    No MCP activity yet. Start the server then connect Antigravity or click Test Ping.
                   </div>
                 ) : (
                   status.logs.map((entry) => (
@@ -614,12 +614,12 @@ curl.exe -s -X POST ${endpointUrl} \\
                 <div className="flex items-center gap-2">
                   <BookOpen className="w-4 h-4 text-ui-accent" />
                   <h2 className="text-[14px] font-semibold text-ui-ink">
-                    Tutorial Koneksi MCP (Antigravity &amp; AI Client)
+                    MCP Connection Guide (Antigravity &amp; AI Clients)
                   </h2>
                 </div>
                 <div className="flex items-center gap-1.5 text-[11px] font-mono">
                   <span className={running ? 'text-ui-green' : 'text-ui-muted'}>
-                    {running ? '1. Port Ready ✓' : '1. Aktifkan MCP'}
+                    {running ? '1. Port Ready ✓' : '1. Start MCP'}
                   </span>
                   <span className="text-ui-muted">→</span>
                   <span className="text-ui-secondary">2. Copy Config</span>
@@ -655,46 +655,46 @@ curl.exe -s -X POST ${endpointUrl} \\
                   {clientTab === 'antigravity' && (
                     <ol className="list-decimal pl-5 space-y-1.5">
                       <li>
-                        Klik tombol <strong className="text-ui-ink">Aktifkan MCP Server</strong> di atas kanan/kiri hingga status berubah menjadi hijau (<span className="font-mono text-ui-green">127.0.0.1:{activePort}</span>).
+                        Click <strong className="text-ui-ink">Start MCP Server</strong> above until the status turns green (<span className="font-mono text-ui-green">127.0.0.1:{activePort}</span>).
                       </li>
                       <li>
-                        Klik <strong className="text-ui-ink">Copy Config</strong> di bawah untuk menyalin blok JSON konfigurasi MCP (URL &amp; Bearer Token sudah otomatis terisi).
+                        Click <strong className="text-ui-ink">Copy Config</strong> below to copy the MCP JSON config block (URL &amp; Bearer Token are pre-filled automatically).
                       </li>
                       <li>
-                        Di aplikasi <strong className="text-ui-ink">Antigravity</strong>, buka menu <strong className="text-ui-ink">MCP Servers → Manage MCP Servers → View raw config</strong> (<span className="font-mono text-ui-ink">mcp_config.json</span>).
+                        In <strong className="text-ui-ink">Antigravity</strong>, open <strong className="text-ui-ink">MCP Servers → Manage MCP Servers → View raw config</strong> (<span className="font-mono text-ui-ink">mcp_config.json</span>).
                       </li>
                       <li>
-                        Tempel konfigurasi <span className="font-mono text-ui-ink">"postdove"</span> di dalam <span className="font-mono text-ui-ink">"mcpServers"</span>, simpan file, lalu klik <strong className="text-ui-ink">Refresh</strong>.
+                        Paste the <span className="font-mono text-ui-ink">"postdove"</span> entry inside <span className="font-mono text-ui-ink">"mcpServers"</span>, save the file, and click <strong className="text-ui-ink">Refresh</strong>.
                       </li>
                       <li>
-                        Pastikan daftar tool PostDove (<span className="font-mono text-ui-ink">list_collections</span>, <span className="font-mono text-ui-ink">send_saved_request</span>, dll.) muncul aktif, lalu coba kirim prompt ke Antigravity!
+                        Verify that PostDove tools (<span className="font-mono text-ui-ink">list_collections</span>, <span className="font-mono text-ui-ink">send_saved_request</span>, etc.) appear active, then send a prompt to Antigravity!
                       </li>
                     </ol>
                   )}
                   {clientTab === 'cursor' && (
                     <ol className="list-decimal pl-5 space-y-1.5">
-                      <li>Aktifkan MCP Server di PostDove terlebih dahulu.</li>
-                      <li>Salin JSON di bawah ke <span className="font-mono text-ui-ink">~/.cursor/mcp.json</span> (global) atau <span className="font-mono text-ui-ink">.cursor/mcp.json</span> (per project).</li>
-                      <li>Buka <strong className="text-ui-ink">Cursor Settings → Tools &amp; MCP</strong> lalu pastikan status server <span className="font-mono text-ui-ink">postdove</span> menyala hijau.</li>
+                      <li>Start the MCP Server in PostDove first.</li>
+                      <li>Copy the JSON below into <span className="font-mono text-ui-ink">~/.cursor/mcp.json</span> (global) or <span className="font-mono text-ui-ink">.cursor/mcp.json</span> (per project).</li>
+                      <li>Open <strong className="text-ui-ink">Cursor Settings → Tools &amp; MCP</strong> and verify the <span className="font-mono text-ui-ink">postdove</span> server is green.</li>
                     </ol>
                   )}
                   {clientTab === 'claude' && (
                     <ol className="list-decimal pl-5 space-y-1.5">
-                      <li>Aktifkan MCP Server di PostDove.</li>
-                      <li>Jalankan perintah <span className="font-mono text-ui-ink">claude mcp add ...</span> di terminal untuk Claude Code, atau salin blok JSON ke <span className="font-mono text-ui-ink">claude_desktop_config.json</span>.</li>
-                      <li>Restart Claude atau jalankan <span className="font-mono text-ui-ink">/mcp</span> untuk verifikasi status koneksi.</li>
+                      <li>Start the MCP Server in PostDove.</li>
+                      <li>Run <span className="font-mono text-ui-ink">claude mcp add ...</span> in your terminal for Claude Code, or copy the JSON block into <span className="font-mono text-ui-ink">claude_desktop_config.json</span>.</li>
+                      <li>Restart Claude or run <span className="font-mono text-ui-ink">/mcp</span> to verify connection status.</li>
                     </ol>
                   )}
                   {clientTab === 'vscode' && (
                     <ol className="list-decimal pl-5 space-y-1.5">
-                      <li>Aktifkan MCP Server di PostDove.</li>
-                      <li>Tambahkan konfigurasi di bawah ke <span className="font-mono text-ui-ink">.vscode/mcp.json</span> atau User Settings (<span className="font-mono text-ui-ink">mcp.json</span>).</li>
-                      <li>Klik <strong className="text-ui-ink">Start</strong> pada definisi server <span className="font-mono text-ui-ink">postdove</span> di editor.</li>
+                      <li>Start the MCP Server in PostDove.</li>
+                      <li>Add the configuration below to <span className="font-mono text-ui-ink">.vscode/mcp.json</span> or User Settings (<span className="font-mono text-ui-ink">mcp.json</span>).</li>
+                      <li>Click <strong className="text-ui-ink">Start</strong> on the <span className="font-mono text-ui-ink">postdove</span> server entry in the editor.</li>
                     </ol>
                   )}
                   {clientTab === 'curl' && (
                     <p>
-                      Gunakan perintah cURL di bawah untuk memastikan endpoint HTTP dan Bearer Token merespons dengan benar, atau pakai endpoint <span className="font-mono text-ui-ink">/sse</span> jika client MCP Anda hanya mendukung transport HTTP+SSE lama.
+                      Use the cURL commands below to verify the HTTP endpoint and Bearer Token respond properly, or use the <span className="font-mono text-ui-ink">/sse</span> endpoint if your MCP client only supports legacy HTTP+SSE transport.
                     </p>
                   )}
                 </div>
@@ -703,7 +703,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-semibold uppercase tracking-wider text-ui-muted">
-                      Konfigurasi Siap Pakai (Port :{activePort})
+                      Ready-to-Use Config (Port :{activePort})
                     </span>
                     <button
                       type="button"
@@ -711,7 +711,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] bg-ui-accent/15 hover:bg-ui-accent/25 border border-ui-accent/35 text-[11px] font-medium text-ui-accent cursor-pointer"
                     >
                       {copiedKey === 'snippet' ? <Check className="w-3.5 h-3.5 text-ui-green" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedKey === 'snippet' ? 'Config Disalin!' : 'Copy Config'}
+                      {copiedKey === 'snippet' ? 'Config Copied!' : 'Copy Config'}
                     </button>
                   </div>
                   <div className="rounded-[6px] border border-ui-border bg-ui-canvas p-3 overflow-x-auto">
@@ -722,7 +722,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                 {/* Copyable Prompt Examples */}
                 <div className="space-y-2">
                   <h3 className="text-[12px] font-semibold text-ui-ink">
-                    Contoh Prompt Uji Coba untuk AI Client
+                    Sample Prompts for Your AI Client
                   </h3>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                     {EXAMPLE_PROMPTS.map((prompt, index) => (
@@ -760,7 +760,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <h3 className="text-[12px] font-semibold text-ui-ink flex items-center gap-1.5">
                           <Wrench className="w-3.5 h-3.5 text-ui-accent" />
-                          Daftar MCP Tools ({enabledCount}/{MCP_TOOLS.length} Aktif)
+                          Available MCP Tools ({enabledCount}/{MCP_TOOLS.length} Active)
                         </h3>
                         <div className="flex items-center gap-1.5 text-[10.5px]">
                           <button
@@ -769,7 +769,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                             onClick={() => onUpdateConfig({ disabledTools: [] })}
                             className="px-2 py-0.5 rounded border border-ui-border bg-ui-elevated hover:bg-ui-hover disabled:opacity-45 text-ui-secondary hover:text-ui-ink cursor-pointer"
                           >
-                            ON Semua
+                            Enable All
                           </button>
                           <button
                             type="button"
@@ -787,7 +787,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                             }
                             className="px-2 py-0.5 rounded border border-ui-border bg-ui-elevated hover:bg-ui-hover disabled:opacity-45 text-ui-secondary hover:text-ui-ink cursor-pointer"
                           >
-                            OFF Semua
+                            Disable All
                           </button>
                         </div>
                       </div>
@@ -848,11 +848,11 @@ curl.exe -s -X POST ${endpointUrl} \\
 
                 {/* Troubleshooting */}
                 <div className="rounded-[6px] border border-ui-border bg-ui-elevated/40 p-3 text-[11.5px] text-ui-secondary space-y-1">
-                  <div className="font-semibold text-ui-ink">Troubleshooting Cepat</div>
+                  <div className="font-semibold text-ui-ink">Quick Troubleshooting</div>
                   <ul className="list-disc pl-4 space-y-0.5">
-                    <li><strong className="text-ui-ink">401 Unauthorized:</strong> Pastikan header <span className="font-mono">Authorization: Bearer ...</span> sama persis dengan token terbaru (atau matikan opsi wajib auth untuk debug lokal).</li>
-                    <li><strong className="text-ui-ink">Port bentrok:</strong> Ubah port di panel kiri (mis. <span className="font-mono">46331</span>) atau aktifkan <em>Auto-fallback</em>, lalu salin ulang config karena nomor port berubah.</li>
-                    <li><strong className="text-ui-ink">Tool belum muncul di AI client:</strong> Klik tombol Refresh/Restart MCP di client setelah mengaktifkan server di PostDove.</li>
+                    <li><strong className="text-ui-ink">401 Unauthorized:</strong> Make sure the <span className="font-mono">Authorization: Bearer ...</span> header matches the latest token (or disable Require Auth Header for local debugging).</li>
+                    <li><strong className="text-ui-ink">Port conflict:</strong> Change the port in the left panel (e.g. <span className="font-mono">46331</span>) or enable <em>Auto-fallback</em>, then copy the updated config with the new port.</li>
+                    <li><strong className="text-ui-ink">Tools not showing in AI client:</strong> Click Refresh/Restart MCP in your client after starting the server in PostDove.</li>
                   </ul>
                 </div>
               </div>

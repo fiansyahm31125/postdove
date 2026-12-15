@@ -352,7 +352,7 @@ export function exportScenariosQaCsv(scenarios: readonly TestScenario[]): string
     'Test ID #',
     'Test Date/Time',
     'Platform',
-    'Jenis',
+    'Type',
     'Scenario',
     'Description',
     'Expected',

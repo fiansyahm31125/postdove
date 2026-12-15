@@ -671,7 +671,7 @@ export function DevToolsDrawer({
                 <SquareTerminal className="w-6 h-6 text-ui-muted mb-2 opacity-75" />
                 <div className="text-[12.5px] font-medium text-ui-ink">Terminal Khusus Aplikasi Desktop</div>
                 <div className="text-[11px] text-ui-muted mt-0.5">
-                  Jalankan <code>postdove-desktop.exe</code> untuk membuka sesi Windows PowerShell / Shell lokal.
+                  Run <code>postdove-desktop.exe</code> to open a local Windows PowerShell / Shell session.
                 </div>
               </div>
             ) : (
@@ -847,7 +847,7 @@ export function DevToolsDrawer({
                           placeholder={
                             activeTermSession.alive
                               ? 'Ketik perintah (mis. dir, git status, curl, node -v)...'
-                              : 'Sesi berhenti — klik Restart'
+                              : 'Session exited — click Restart'
                           }
                           spellCheck={false}
                           autoComplete="off"
@@ -857,7 +857,7 @@ export function DevToolsDrawer({
                     </>
                   ) : (
                     <div className="flex-1 flex flex-col items-center justify-center p-4 gap-2 text-ui-muted">
-                      <span>Belum ada sesi terminal aktif.</span>
+                      <span>No active terminal session.</span>
                       <button
                         type="button"
                         onClick={() => void createTerminalSession()}

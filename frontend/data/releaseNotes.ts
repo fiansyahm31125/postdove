@@ -14,10 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.25',
+    title: 'Full English UI Localization',
+    date: '2026-12-15',
+    summary: 'Standardized all UI labels, tooltips, placeholders, guides, and QA CSV headers across PostDove into English.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Translated all remaining UI text in TestRail, MCP Server view, Web Mode, Cookie Manager, DevTools terminal, default script templates, and MCP tool schemas to consistent English.',
+      },
+      {
+        category: 'improved',
+        text: 'Updated TestRail Type options to Implementation, Optimization, Refactor, Bug Fix, and Testing, and QA CSV header to Type (while preserving backward-compatible CSV import).',
+      },
+    ],
+  },
+  {
     version: '0.2.24',
-    title: 'Before/After Image Captions & Implementasi Category',
+    title: 'Before/After Image Captions & Implementation Type',
     date: '2026-12-14',
-    summary: 'Added optional per-image captions below Before and After screenshots (including side-by-side comparison preview and MCP support) plus Implementasi option in Jenis.',
+    summary: 'Added optional per-image captions below Before and After screenshots (including side-by-side comparison preview and MCP support) plus Implementation option in Type.',
     items: [
       {
         category: 'new',
@@ -25,15 +41,15 @@ export const RELEASE_NOTES: ReleaseNoteEntry[] = [
       },
       {
         category: 'improved',
-        text: 'Added Implementasi to the Jenis selector alongside Optimasi, Refaktor, Fix Bug, and Testing.',
+        text: 'Added Implementation to the Type selector alongside Optimization, Refactor, Bug Fix, and Testing.',
       },
     ],
   },
   {
     version: '0.2.23',
-    title: 'TestRail File/Link Attachments & Jenis (Optimasi / Refaktor / Fix Bug / Testing)',
+    title: 'TestRail File/Link Attachments & Scenario Type (Optimization / Refactor / Bug Fix / Testing)',
     date: '2026-12-14',
-    summary: 'Added dedicated file & link attachments alongside Before/After screenshots, an optional Jenis context selector, QA Sheet timestamp/suggestions, and matching MCP attachment tools.',
+    summary: 'Added dedicated file & link attachments alongside Before/After screenshots, an optional Type context selector, QA Sheet timestamp/suggestions, and matching MCP attachment tools.',
     items: [
       {
         category: 'new',
@@ -41,7 +57,7 @@ export const RELEASE_NOTES: ReleaseNoteEntry[] = [
       },
       {
         category: 'new',
-        text: 'Added optional Jenis (category) selector per scenario: Optimasi, Refaktor, Fix Bug, and Testing (searchable and included in QA CSV & MCP).',
+        text: 'Added optional Type (category) selector per scenario: Optimization, Refactor, Bug Fix, and Testing (searchable and included in QA CSV & MCP).',
       },
       {
         category: 'new',

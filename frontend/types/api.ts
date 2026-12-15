@@ -209,7 +209,7 @@ export interface TestScenario {
   testId?: string;
   testedAt?: string;
   platform?: string;
-  category?: string; // Jenis: Optimasi, Refaktor, Fix Bug, Testing
+  category?: string; // Type: Implementation, Optimization, Refactor, Bug Fix, Testing
   description?: string;
   expected?: string;
   result?: TestStatus;
