@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.26',
+    title: 'Before/After Video Recording Support (Image or Video)',
+    date: '2026-12-15',
+    summary: 'Extended TestRail Before/After slots and MCP attach_scenario_image to support optional recorded videos (WebM/MP4/OGG/MOV) alongside screenshots for side-by-side playback.',
+    items: [
+      {
+        category: 'new',
+        text: 'Before and After slots in TestRail now accept either images (up to 2 MiB) or recorded videos (.webm, .mp4, .ogg, .mov up to 15 MiB) with video thumbnails, play badges, and side-by-side comparison playback.',
+      },
+      {
+        category: 'new',
+        text: 'Extended MCP attach_scenario_image to accept video recordings (e.g. from Gemini Antigravity / Playwright browser sessions) with automatic mediaType detection.',
+      },
+      {
+        category: 'fixed',
+        text: 'Added media-src data: blob: to Tauri CSP so embedded Before/After video recordings play reliably in the desktop app.',
+      },
+    ],
+  },
+  {
     version: '0.2.25',
     title: 'Full English UI Localization',
     date: '2026-12-15',

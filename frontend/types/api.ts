@@ -181,6 +181,7 @@ export interface TestEvidenceImage {
   addedAt: string;
   stage?: 'before' | 'after' | 'result';
   caption?: string;
+  mediaType?: 'image' | 'video';
 }
 
 export interface TestScenarioAttachment {

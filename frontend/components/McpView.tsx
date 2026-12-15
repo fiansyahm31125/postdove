@@ -80,8 +80,8 @@ const MCP_TOOLS: Array<{ name: string; desc: string; write: boolean }> = [
   { name: 'create_scenario', desc: 'Create a TestRail scenario (role, variables, QA sheet)', write: true },
   { name: 'update_scenario', desc: 'Update a scenario, QA result, or variables', write: true },
   { name: 'delete_scenario', desc: 'Delete a scenario from TestRail', write: true },
-  { name: 'attach_scenario_image', desc: 'Attach a Before/After screenshot to a scenario', write: true },
-  { name: 'delete_scenario_image', desc: 'Remove a Before/After screenshot from a scenario', write: true },
+  { name: 'attach_scenario_image', desc: 'Attach a Before/After screenshot or video recording to a scenario', write: true },
+  { name: 'delete_scenario_image', desc: 'Remove a Before/After screenshot or video from a scenario', write: true },
   { name: 'attach_scenario_attachment', desc: 'Upload a file (PDF/CSV/log/etc.) or link attachment', write: true },
   { name: 'delete_scenario_attachment', desc: 'Remove a file or link attachment from a scenario', write: true },
 ];

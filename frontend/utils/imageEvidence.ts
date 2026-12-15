@@ -4,6 +4,18 @@ import { uid } from './httpUtils';
 const MAX_DIMENSION = 1280;
 const DIRECT_PASSTHROUGH_BYTES = 150 * 1024;
 const MAX_STORED_DATA_URL_CHARS = 900 * 1024;
+const MAX_VIDEO_BYTES = 15 * 1024 * 1024;
+
+export function isVideoEvidence(item: Pick<TestEvidenceImage, 'dataUrl' | 'mediaType'> | null | undefined): boolean {
+  if (!item) return false;
+  return item.mediaType === 'video' || item.dataUrl.startsWith('data:video/');
+}
+
+function isVideoFile(file: Blob, fileName?: string): boolean {
+  if (file.type.startsWith('video/')) return true;
+  const lower = (fileName ?? '').toLowerCase();
+  return lower.endsWith('.webm') || lower.endsWith('.mp4') || lower.endsWith('.ogg') || lower.endsWith('.ogv') || lower.endsWith('.mov');
+}
 
 function readAsDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -46,6 +58,7 @@ export async function compressEvidenceImage(
       dataUrl: rawDataUrl,
       addedAt: new Date().toISOString(),
       stage,
+      mediaType: 'image',
     };
   }
 
@@ -85,7 +98,35 @@ export async function compressEvidenceImage(
     dataUrl: finalDataUrl,
     addedAt: new Date().toISOString(),
     stage,
+    mediaType: 'image',
   };
+}
+
+/**
+ * Prepare either a compressed screenshot image or a recorded video (WebM/MP4/OGG up to 15 MiB)
+ * for Before / After verification slots.
+ */
+export async function prepareEvidenceMedia(
+  file: Blob,
+  fileName?: string,
+  stage: TestEvidenceImage['stage'] = 'after',
+): Promise<TestEvidenceImage> {
+  if (isVideoFile(file, fileName)) {
+    if (file.size > MAX_VIDEO_BYTES) {
+      throw new Error('Video recording exceeds the 15 MiB limit.');
+    }
+    const rawDataUrl = await readAsDataUrl(file);
+    const name = fileName?.trim() || `recording-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.webm`;
+    return {
+      id: uid('vid'),
+      name,
+      dataUrl: rawDataUrl,
+      addedAt: new Date().toISOString(),
+      stage,
+      mediaType: 'video',
+    };
+  }
+  return compressEvidenceImage(file, fileName, stage);
 }
 
 export function extractClipboardImages(dataTransfer: DataTransfer | null | undefined): File[] {

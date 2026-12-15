@@ -2753,6 +2753,7 @@ impl Mcp {
 
     fn tool_attach_scenario_image(&self, args: Value) -> Value {
         const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_VIDEO_BYTES: usize = 15 * 1024 * 1024;
 
         let Some(scenario_id) = args
             .get("scenarioId")
@@ -2774,21 +2775,25 @@ impl Mcp {
             .map(str::trim)
             .filter(|b| !b.is_empty());
 
-        let (data_url, default_name) = if let Some(path_str) = image_path {
+        let (data_url, default_name, media_type) = if let Some(path_str) = image_path {
             let path = Path::new(path_str);
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
-            let mime = match ext.as_str() {
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                "webp" => "image/webp",
-                "gif" => "image/gif",
+            let (mime, kind, max_bytes) = match ext.as_str() {
+                "png" => ("image/png", "image", MAX_IMAGE_BYTES),
+                "jpg" | "jpeg" => ("image/jpeg", "image", MAX_IMAGE_BYTES),
+                "webp" => ("image/webp", "image", MAX_IMAGE_BYTES),
+                "gif" => ("image/gif", "image", MAX_IMAGE_BYTES),
+                "webm" => ("video/webm", "video", MAX_VIDEO_BYTES),
+                "mp4" => ("video/mp4", "video", MAX_VIDEO_BYTES),
+                "ogg" | "ogv" => ("video/ogg", "video", MAX_VIDEO_BYTES),
+                "mov" => ("video/quicktime", "video", MAX_VIDEO_BYTES),
                 _ => {
                     return tool_error(
-                        "Unsupported image extension. Use .png, .jpg, .jpeg, .webp, or .gif."
+                        "Unsupported media extension. Use .png, .jpg, .jpeg, .webp, .gif, .webm, .mp4, .ogg, or .mov."
                             .into(),
                     );
                 }
@@ -2797,46 +2802,64 @@ impl Mcp {
                 Ok(b) => b,
                 Err(e) => return tool_error(format!("Could not read imagePath '{path_str}': {e}")),
             };
-            if bytes.len() > MAX_IMAGE_BYTES {
-                return tool_error("Image file exceeds 2 MiB limit.".into());
+            if bytes.len() > max_bytes {
+                let limit_mb = max_bytes / (1024 * 1024);
+                return tool_error(format!("Media file exceeds {limit_mb} MiB limit."));
             }
+            let fallback_name = if kind == "video" {
+                "recording.webm"
+            } else {
+                "screenshot.png"
+            };
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("screenshot.png")
+                .unwrap_or(fallback_name)
                 .to_owned();
             (
                 format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
                 file_name,
+                kind,
             )
         } else if let Some(raw_b64) = image_base64 {
             if raw_b64.starts_with("data:image/") {
                 if raw_b64.len() > (MAX_IMAGE_BYTES * 4) / 3 + 128 {
                     return tool_error("Image data URL exceeds 2 MiB limit.".into());
                 }
-                (raw_b64.to_owned(), "screenshot.png".to_owned())
+                (raw_b64.to_owned(), "screenshot.png".to_owned(), "image")
+            } else if raw_b64.starts_with("data:video/") {
+                if raw_b64.len() > (MAX_VIDEO_BYTES * 4) / 3 + 128 {
+                    return tool_error("Video data URL exceeds 15 MiB limit.".into());
+                }
+                (raw_b64.to_owned(), "recording.webm".to_owned(), "video")
             } else {
                 let decoded = match STANDARD.decode(raw_b64) {
                     Ok(b) => b,
-                    Err(e) => return tool_error(format!("Invalid base64 image data: {e}")),
+                    Err(e) => return tool_error(format!("Invalid base64 media data: {e}")),
                 };
-                if decoded.len() > MAX_IMAGE_BYTES {
-                    return tool_error("Image exceeds 2 MiB limit.".into());
-                }
-                let mime = if decoded.starts_with(b"\x89PNG") {
-                    "image/png"
+                let (mime, kind, max_bytes, fallback) = if decoded.starts_with(b"\x89PNG") {
+                    ("image/png", "image", MAX_IMAGE_BYTES, "screenshot.png")
                 } else if decoded.starts_with(b"\xff\xd8\xff") {
-                    "image/jpeg"
+                    ("image/jpeg", "image", MAX_IMAGE_BYTES, "screenshot.jpg")
                 } else if decoded.starts_with(b"RIFF") && decoded.get(8..12) == Some(b"WEBP") {
-                    "image/webp"
+                    ("image/webp", "image", MAX_IMAGE_BYTES, "screenshot.webp")
                 } else if decoded.starts_with(b"GIF8") {
-                    "image/gif"
+                    ("image/gif", "image", MAX_IMAGE_BYTES, "screenshot.gif")
+                } else if decoded.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+                    ("video/webm", "video", MAX_VIDEO_BYTES, "recording.webm")
+                } else if decoded.get(4..8) == Some(b"ftyp") {
+                    ("video/mp4", "video", MAX_VIDEO_BYTES, "recording.mp4")
                 } else {
-                    "image/png"
+                    ("image/png", "image", MAX_IMAGE_BYTES, "screenshot.png")
                 };
+                if decoded.len() > max_bytes {
+                    let limit_mb = max_bytes / (1024 * 1024);
+                    return tool_error(format!("Media exceeds {limit_mb} MiB limit."));
+                }
                 (
                     format!("data:{mime};base64,{}", STANDARD.encode(&decoded)),
-                    "screenshot.png".to_owned(),
+                    fallback.to_owned(),
+                    kind,
                 )
             }
         } else {
@@ -2873,12 +2896,14 @@ impl Mcp {
             .filter(|c| !c.is_empty());
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let id_prefix = if media_type == "video" { "vid" } else { "img" };
         let mut img_obj = json!({
-            "id": generate_id("img", seq),
+            "id": generate_id(id_prefix, seq),
             "name": name,
             "dataUrl": data_url,
             "addedAt": now_ms().to_string(),
-            "stage": stage
+            "stage": stage,
+            "mediaType": media_type
         });
         if let Some(cap) = caption {
             img_obj["caption"] = Value::String(cap.to_owned());
@@ -3744,18 +3769,18 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
             }),
             json!({
                 "name": "attach_scenario_image",
-                "description": "Attach a screenshot or result image (e.g. captured by Playwright) to a TestRail scenario in PostDove.",
+                "description": "Attach a screenshot image or recorded video (e.g. Playwright / Antigravity browser recording) to a TestRail scenario's Before or After slot in PostDove.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["scenarioId"],
                     "additionalProperties": false,
                     "properties": {
                         "scenarioId": { "type": "string", "description": "Target scenario ID from list_scenarios." },
-                        "imagePath": { "type": "string", "description": "Local file path to PNG/JPG/WebP/GIF screenshot (max 2 MiB)." },
-                        "imageBase64": { "type": "string", "description": "Base64-encoded image or data:image/... URL if not using imagePath." },
+                        "imagePath": { "type": "string", "description": "Local file path to PNG/JPG/WebP/GIF image (max 2 MiB) or WebM/MP4/OGG/MOV video recording (max 15 MiB)." },
+                        "imageBase64": { "type": "string", "description": "Base64-encoded image/video or data:image/... / data:video/... URL if not using imagePath." },
                         "name": { "type": "string", "description": "Optional display filename for the attachment." },
-                        "stage": { "type": "string", "enum": ["before", "after"], "default": "after", "description": "Slot for this screenshot: 'before' or 'after' (replaces existing image in the same slot; max 2 images per scenario)." },
-                        "caption": { "type": "string", "description": "Optional short note/caption describing this Before or After screenshot." }
+                        "stage": { "type": "string", "enum": ["before", "after"], "default": "after", "description": "Slot for this media: 'before' or 'after' (replaces existing media in the same slot; max 2 per scenario)." },
+                        "caption": { "type": "string", "description": "Optional short note/caption describing this Before or After media." }
                     }
                 },
                 "annotations": { "readOnlyHint": false }
@@ -4584,6 +4609,43 @@ mod tests {
             assert_eq!(imgs[0]["name"], "before-2.png");
             assert_eq!(imgs[1]["stage"], "after");
             assert_eq!(imgs[1]["name"], "login-failed.png");
+        }
+
+        // Attach a .webm video recording to 'after' slot (replaces after image, still 2 total).
+        let vid_path = ss_path.with_file_name("after-flow.webm");
+        std::fs::write(&vid_path, [0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81]).unwrap();
+        let attached_vid = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1325,
+                "method": "tools/call",
+                "params": {
+                    "name": "attach_scenario_image",
+                    "arguments": {
+                        "scenarioId": scn_id,
+                        "imagePath": vid_path.to_string_lossy().to_string(),
+                        "name": "after-flow.webm",
+                        "stage": "after",
+                        "caption": "Recorded E2E login flow"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(attached_vid["result"]["isError"], false, "attached_vid={attached_vid}");
+        assert_eq!(attached_vid["result"]["structuredContent"]["imageCount"], 2);
+        {
+            let guard = mcp.workspace.read().unwrap();
+            let imgs = guard.test_scenarios[0]["evidenceImages"].as_array().unwrap();
+            assert_eq!(imgs[1]["mediaType"], "video");
+            assert_eq!(imgs[1]["caption"], "Recorded E2E login flow");
+            assert!(imgs[1]["dataUrl"].as_str().unwrap().starts_with("data:video/webm;base64,"));
         }
 
         // update_scenario (QA sheet fields + variables)

@@ -62,7 +62,7 @@ import {
   upsertScenarioEvidenceImage,
   upsertScenarioEvidenceImages,
 } from '../utils/testScenarios';
-import { compressEvidenceImage, extractClipboardImages } from '../utils/imageEvidence';
+import { extractClipboardImages, isVideoEvidence, prepareEvidenceMedia } from '../utils/imageEvidence';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 
 type RunnerSubTab = 'execute' | 'cases' | 'runs';
@@ -590,10 +590,10 @@ export function TestRailView({
     const out: TestEvidenceImage[] = [];
     for (const file of Array.from(files).slice(0, 1)) {
       try {
-        out.push(await compressEvidenceImage(file, file.name, stage));
+        out.push(await prepareEvidenceMedia(file, file.name, stage));
       } catch (err) {
         reportResult({
-          action: 'Attach screenshot',
+          action: 'Attach media',
           ok: false,
           detail: err instanceof Error ? err.message : String(err),
         });
@@ -650,13 +650,28 @@ export function TestRailView({
         {slots.map(({ stage, label, img }) =>
           img ? (
             <div key={stage} className="relative group/img">
-              <img
-                src={img.dataUrl}
-                alt={img.name}
-                title={`[${label.toUpperCase()}] ${img.name} — click to zoom`}
-                onClick={() => openImagePreview(img, normalized)}
-                className="h-12 w-16 object-cover rounded border border-ui-border cursor-pointer hover:border-ui-accent transition-colors"
-              />
+              {isVideoEvidence(img) ? (
+                <div
+                  title={`[${label.toUpperCase()} VIDEO] ${img.name} — click to play`}
+                  onClick={() => openImagePreview(img, normalized)}
+                  className="relative h-12 w-16 rounded border border-ui-border bg-black cursor-pointer hover:border-ui-accent overflow-hidden transition-colors"
+                >
+                  <video src={img.dataUrl} muted playsInline preload="metadata" className="h-full w-full object-cover opacity-85" />
+                  <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                    <span className="w-5 h-5 rounded-full bg-black/70 text-white flex items-center justify-center">
+                      <Play className="w-2.5 h-2.5 fill-current ml-0.5" />
+                    </span>
+                  </span>
+                </div>
+              ) : (
+                <img
+                  src={img.dataUrl}
+                  alt={img.name}
+                  title={`[${label.toUpperCase()}] ${img.name} — click to zoom`}
+                  onClick={() => openImagePreview(img, normalized)}
+                  className="h-12 w-16 object-cover rounded border border-ui-border cursor-pointer hover:border-ui-accent transition-colors"
+                />
+              )}
               <span
                 className={`pointer-events-none absolute bottom-0.5 left-0.5 rounded px-1 text-[8px] font-bold uppercase leading-tight ${
                   stage === 'before' ? 'bg-ui-amber text-black' : 'bg-ui-green text-black'
@@ -676,7 +691,7 @@ export function TestRailView({
           ) : (
             <label
               key={stage}
-              title={`Upload ${label.toUpperCase()} image`}
+              title={`Upload ${label.toUpperCase()} image or video`}
               className={`inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-dashed text-[10.5px] cursor-pointer transition-colors ${
                 stage === 'before'
                   ? 'border-ui-amber/40 text-ui-amber hover:border-ui-amber'
@@ -687,7 +702,7 @@ export function TestRailView({
               <span>{label}</span>
               <input
                 type="file"
-                accept="image/*"
+                accept="image/*,video/webm,video/mp4,video/ogg,.webm,.mp4,.ogg,.mov"
                 className="hidden"
                 onChange={(e) => {
                   if (e.target.files?.length) {
@@ -2021,13 +2036,37 @@ export function TestRailView({
                                   {img ? (
                                     <>
                                       <div className="relative group/slot">
-                                        <img
-                                          src={img.dataUrl}
-                                          alt={img.name}
-                                          title={`[${label}] ${img.name} — click to zoom / compare`}
-                                          onClick={() => openImagePreview(img, normalizedImages)}
-                                          className="h-24 w-full object-cover cursor-pointer hover:opacity-90 transition-opacity"
-                                        />
+                                        {isVideoEvidence(img) ? (
+                                          <div
+                                            title={`[${label} VIDEO] ${img.name} — click to play / compare`}
+                                            onClick={() => openImagePreview(img, normalizedImages)}
+                                            className="relative h-24 w-full bg-black cursor-pointer overflow-hidden"
+                                          >
+                                            <video
+                                              src={img.dataUrl}
+                                              muted
+                                              playsInline
+                                              preload="metadata"
+                                              className="h-24 w-full object-cover opacity-85 group-hover/slot:opacity-100 transition-opacity"
+                                            />
+                                            <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                                              <span className="w-7 h-7 rounded-full bg-black/70 border border-white/25 text-white flex items-center justify-center shadow">
+                                                <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                                              </span>
+                                            </span>
+                                            <span className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/75 px-1 py-0.5 font-mono text-[8.5px] font-semibold uppercase text-white">
+                                              VIDEO
+                                            </span>
+                                          </div>
+                                        ) : (
+                                          <img
+                                            src={img.dataUrl}
+                                            alt={img.name}
+                                            title={`[${label}] ${img.name} — click to zoom / compare`}
+                                            onClick={() => openImagePreview(img, normalizedImages)}
+                                            className="h-24 w-full object-cover cursor-pointer hover:opacity-90 transition-opacity"
+                                          />
+                                        )}
                                         <span className={`pointer-events-none absolute top-1 left-1 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none ${badgeCls}`}>
                                           {label}
                                         </span>
@@ -2037,7 +2076,7 @@ export function TestRailView({
                                           Replace
                                           <input
                                             type="file"
-                                            accept="image/*"
+                                            accept="image/*,video/webm,video/mp4,video/ogg,.webm,.mp4,.ogg,.mov"
                                             className="hidden"
                                             onChange={(e) => {
                                               if (e.target.files?.length) attachToSlot(e.target.files, stage);
@@ -2066,10 +2105,10 @@ export function TestRailView({
                                     <label className="h-[121px] flex flex-col items-center justify-center gap-1.5 p-2 text-center cursor-pointer hover:bg-ui-elevated/40 transition-colors">
                                       <ImagePlus className={`w-4 h-4 ${textCls}`} />
                                       <span className={`text-[10.5px] font-semibold ${textCls}`}>+ {label}</span>
-                                      <span className="text-[9.5px] text-ui-muted">Upload image</span>
+                                      <span className="text-[9.5px] text-ui-muted">Image / Video</span>
                                       <input
                                         type="file"
-                                        accept="image/*"
+                                        accept="image/*,video/webm,video/mp4,video/ogg,.webm,.mp4,.ogg,.mov"
                                         className="hidden"
                                         onChange={(e) => {
                                           if (e.target.files?.length) attachToSlot(e.target.files, stage);
@@ -2700,12 +2739,26 @@ export function TestRailView({
             {previewPair?.before && previewPair?.after ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <div className="text-[11px] font-semibold uppercase text-ui-amber">Before · {previewPair.before.name}</div>
-                  <img
-                    src={previewPair.before.dataUrl}
-                    alt={previewPair.before.name}
-                    className="max-h-[70dvh] w-full object-contain rounded border border-ui-amber/40 bg-black/20"
-                  />
+                  <div className="text-[11px] font-semibold uppercase text-ui-amber">
+                    Before · {previewPair.before.name}
+                  </div>
+                  {isVideoEvidence(previewPair.before) ? (
+                    <video
+                      src={previewPair.before.dataUrl}
+                      controls
+                      autoPlay
+                      muted
+                      loop
+                      playsInline
+                      className="max-h-[70dvh] w-full object-contain rounded border border-ui-amber/40 bg-black"
+                    />
+                  ) : (
+                    <img
+                      src={previewPair.before.dataUrl}
+                      alt={previewPair.before.name}
+                      className="max-h-[70dvh] w-full object-contain rounded border border-ui-amber/40 bg-black/20"
+                    />
+                  )}
                   {previewPair.before.caption && (
                     <p className="text-[11.5px] text-ui-secondary bg-ui-canvas px-2.5 py-1.5 rounded border border-ui-border">
                       {previewPair.before.caption}
@@ -2713,12 +2766,26 @@ export function TestRailView({
                   )}
                 </div>
                 <div className="space-y-1">
-                  <div className="text-[11px] font-semibold uppercase text-ui-green">After · {previewPair.after.name}</div>
-                  <img
-                    src={previewPair.after.dataUrl}
-                    alt={previewPair.after.name}
-                    className="max-h-[70dvh] w-full object-contain rounded border border-ui-green/40 bg-black/20"
-                  />
+                  <div className="text-[11px] font-semibold uppercase text-ui-green">
+                    After · {previewPair.after.name}
+                  </div>
+                  {isVideoEvidence(previewPair.after) ? (
+                    <video
+                      src={previewPair.after.dataUrl}
+                      controls
+                      autoPlay
+                      muted
+                      loop
+                      playsInline
+                      className="max-h-[70dvh] w-full object-contain rounded border border-ui-green/40 bg-black"
+                    />
+                  ) : (
+                    <img
+                      src={previewPair.after.dataUrl}
+                      alt={previewPair.after.name}
+                      className="max-h-[70dvh] w-full object-contain rounded border border-ui-green/40 bg-black/20"
+                    />
+                  )}
                   {previewPair.after.caption && (
                     <p className="text-[11.5px] text-ui-secondary bg-ui-canvas px-2.5 py-1.5 rounded border border-ui-border">
                       {previewPair.after.caption}
@@ -2728,11 +2795,21 @@ export function TestRailView({
               </div>
             ) : (
               <div className="space-y-1.5">
-                <img
-                  src={previewImage.dataUrl}
-                  alt={previewImage.name}
-                  className="max-h-[76dvh] max-w-[86vw] object-contain rounded border border-ui-border bg-black/20"
-                />
+                {isVideoEvidence(previewImage) ? (
+                  <video
+                    src={previewImage.dataUrl}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="max-h-[76dvh] max-w-[86vw] object-contain rounded border border-ui-border bg-black"
+                  />
+                ) : (
+                  <img
+                    src={previewImage.dataUrl}
+                    alt={previewImage.name}
+                    className="max-h-[76dvh] max-w-[86vw] object-contain rounded border border-ui-border bg-black/20"
+                  />
+                )}
                 {previewImage.caption && (
                   <p className="text-[12px] text-ui-secondary bg-ui-canvas px-3 py-1.5 rounded border border-ui-border">
                     {previewImage.caption}
