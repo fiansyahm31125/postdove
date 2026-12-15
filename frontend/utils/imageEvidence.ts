@@ -11,10 +11,36 @@ export function isVideoEvidence(item: Pick<TestEvidenceImage, 'dataUrl' | 'media
   return item.mediaType === 'video' || item.dataUrl.startsWith('data:video/');
 }
 
+export function videoMimeFromFileName(fileName?: string): string | null {
+  const lower = (fileName ?? '').toLowerCase();
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.ogg') || lower.endsWith('.ogv')) return 'video/ogg';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  return null;
+}
+
+export function isVideoAttachment(att: { dataUrl?: string; mimeType?: string; name?: string } | null | undefined): boolean {
+  if (!att?.dataUrl) return false;
+  if (att.mimeType?.startsWith('video/') || att.dataUrl.startsWith('data:video/')) return true;
+  return videoMimeFromFileName(att.name) !== null;
+}
+
+export function playableVideoDataUrl(dataUrl: string, fileName?: string, mimeType?: string): string {
+  if (dataUrl.startsWith('data:video/')) return dataUrl;
+  const targetMime =
+    (mimeType?.startsWith('video/') ? mimeType : null) ??
+    videoMimeFromFileName(fileName) ??
+    'video/webm';
+  if (dataUrl.startsWith('data:application/octet-stream;')) {
+    return `data:${targetMime};${dataUrl.slice('data:application/octet-stream;'.length)}`;
+  }
+  return dataUrl;
+}
+
 function isVideoFile(file: Blob, fileName?: string): boolean {
   if (file.type.startsWith('video/')) return true;
-  const lower = (fileName ?? '').toLowerCase();
-  return lower.endsWith('.webm') || lower.endsWith('.mp4') || lower.endsWith('.ogg') || lower.endsWith('.ogv') || lower.endsWith('.mov');
+  return videoMimeFromFileName(fileName) !== null;
 }
 
 function readAsDataUrl(blob: Blob): Promise<string> {

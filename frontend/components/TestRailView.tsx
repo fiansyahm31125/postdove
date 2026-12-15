@@ -62,7 +62,7 @@ import {
   upsertScenarioEvidenceImage,
   upsertScenarioEvidenceImages,
 } from '../utils/testScenarios';
-import { extractClipboardImages, isVideoEvidence, prepareEvidenceMedia } from '../utils/imageEvidence';
+import { extractClipboardImages, isVideoAttachment, isVideoEvidence, playableVideoDataUrl, prepareEvidenceMedia } from '../utils/imageEvidence';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 
 type RunnerSubTab = 'execute' | 'cases' | 'runs';
@@ -2226,6 +2226,7 @@ export function TestRailView({
                                 <div className="space-y-1 max-h-28 overflow-y-auto">
                                   {(scn.attachments ?? []).map((att) => {
                                     const isImageFile = Boolean(att.dataUrl && att.mimeType?.startsWith('image/'));
+                                    const isVideoFileAtt = isVideoAttachment(att);
                                     return (
                                       <div
                                         key={att.id}
@@ -2234,6 +2235,8 @@ export function TestRailView({
                                         <div className="flex items-center gap-1.5 min-w-0 flex-1">
                                           {att.kind === 'link' ? (
                                             <Link2 className="w-3 h-3 text-ui-sky shrink-0" />
+                                          ) : isVideoFileAtt ? (
+                                            <Play className="w-3 h-3 text-ui-accent shrink-0" />
                                           ) : (
                                             <Paperclip className="w-3 h-3 text-ui-secondary shrink-0" />
                                           )}
@@ -2247,18 +2250,21 @@ export function TestRailView({
                                             >
                                               {att.name}
                                             </a>
-                                          ) : isImageFile && att.dataUrl ? (
+                                          ) : (isImageFile || isVideoFileAtt) && att.dataUrl ? (
                                             <button
                                               type="button"
                                               onClick={() =>
                                                 openImagePreview({
                                                   id: att.id,
                                                   name: att.name,
-                                                  dataUrl: att.dataUrl!,
+                                                  dataUrl: isVideoFileAtt
+                                                    ? playableVideoDataUrl(att.dataUrl!, att.name, att.mimeType)
+                                                    : att.dataUrl!,
                                                   addedAt: att.addedAt,
+                                                  mediaType: isVideoFileAtt ? 'video' : 'image',
                                                 })
                                               }
-                                              title={`${att.name} — click to preview`}
+                                              title={isVideoFileAtt ? `${att.name} — click to watch video` : `${att.name} — click to preview`}
                                               className="truncate text-left text-ui-ink hover:text-ui-accent cursor-pointer"
                                             >
                                               {att.name}

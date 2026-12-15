@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.27',
+    title: 'Video Attachment Pop-up & Persistent Folder Expand State',
+    date: '2026-12-15',
+    summary: 'Video attachments now open in a playable pop-up, and the collection tree remembers which folders are expanded or collapsed across logins.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Clicking a video file in a scenario\'s Attachments list (e.g. .webm / .mp4 added via MCP) now opens a pop-up player instead of a plain download link.',
+      },
+      {
+        category: 'improved',
+        text: 'The expanded/collapsed state of collections and folders in the sidebar is now saved and restored after re-login or restart.',
+      },
+    ],
+  },
+  {
     version: '0.2.26',
     title: 'Before/After Video Recording Support (Image or Video)',
     date: '2026-12-15',

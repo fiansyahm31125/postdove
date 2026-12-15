@@ -22,6 +22,8 @@ import { folderAncestors, folderSubtree, type FolderDropPosition } from '../util
 import { METHOD_STYLES, MethodBadge } from './MethodBadge';
 import { SharedWorkspace, type SharedSnapshot } from './LanPanel';
 
+const COLLAPSED_FOLDERS_KEY = 'postdove.sidebar.collapsedFolders';
+
 interface SidebarProps {
   folders: CollectionFolder[];
   requests: ApiRequest[];
@@ -80,7 +82,22 @@ export function Sidebar({
   onCloseOverlay,
 }: SidebarProps) {
   const [search, setSearch] = useState('');
-  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem(COLLAPSED_FOLDERS_KEY);
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : []);
+    } catch {
+      return new Set();
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(COLLAPSED_FOLDERS_KEY, JSON.stringify([...collapsedIds]));
+    } catch {
+      // ignore storage errors
+    }
+  }, [collapsedIds]);
   const [folderTarget, setFolderTarget] = useState<{ parent?: string }>();
   const [newFolderName, setNewFolderName] = useState('');
   const [renameTarget, setRenameTarget] = useState<{ id: string; name: string }>();
