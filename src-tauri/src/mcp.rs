@@ -27,6 +27,7 @@ pub const DEFAULT_PORT: u16 = 46330;
 const WRITE_TOOLS: &[&str] = &[
     "create_collection",
     "rename_collection",
+    "duplicate_collection",
     "delete_collection",
     "create_request",
     "update_request",
@@ -1690,6 +1691,7 @@ impl Mcp {
             "send_http_request" => self.tool_send_http_request(args).await,
             "create_collection" => self.tool_create_collection(args),
             "rename_collection" => self.tool_rename_collection(args),
+            "duplicate_collection" => self.tool_duplicate_collection(args),
             "delete_collection" => self.tool_delete_collection(args),
             "create_request" => self.tool_create_request(args),
             "update_request" => self.tool_update_request(args),
@@ -2194,6 +2196,170 @@ impl Mcp {
             json!({ "action": "rename_collection", "folder": updated_obj }),
         );
         tool_ok(json!({ "updated": true, "collection": updated_obj }))
+    }
+
+    fn tool_duplicate_collection(&self, args: Value) -> Value {
+        let Some(folder_id) = args
+            .get("folderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: folderId".into());
+        };
+        let custom_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+
+        let Some(source) = guard
+            .folders
+            .iter()
+            .find(|f| f["id"].as_str() == Some(folder_id))
+            .cloned()
+        else {
+            return tool_error(format!("Collection or folder '{folder_id}' not found."));
+        };
+
+        // Collect source and all descendant folders in BFS order (parent before child).
+        let mut ordered_subtree: Vec<Value> = vec![source.clone()];
+        let mut subtree_ids: HashSet<String> = HashSet::from([folder_id.to_owned()]);
+        let mut cursor = 0;
+        while cursor < ordered_subtree.len() {
+            let parent_id = ordered_subtree[cursor]["id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            cursor += 1;
+            let children: Vec<Value> = guard
+                .folders
+                .iter()
+                .filter(|f| f["desktopParent"].as_str() == Some(parent_id.as_str()))
+                .cloned()
+                .collect();
+            for child in children {
+                if let Some(cid) = child["id"].as_str() {
+                    if subtree_ids.insert(cid.to_owned()) {
+                        ordered_subtree.push(child);
+                    }
+                }
+            }
+        }
+
+        let mut id_map: HashMap<String, String> = HashMap::new();
+        for f in &ordered_subtree {
+            if let Some(old_id) = f["id"].as_str() {
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                id_map.insert(old_id.to_owned(), generate_id("col", seq));
+            }
+        }
+
+        let source_parent = source["desktopParent"].as_str().map(ToOwned::to_owned);
+        let sibling_names: HashSet<String> = guard
+            .folders
+            .iter()
+            .filter(|f| f["desktopParent"].as_str() == source_parent.as_deref())
+            .filter_map(|f| f["name"].as_str().map(ToOwned::to_owned))
+            .collect();
+        let source_name = source["name"].as_str().unwrap_or("Collection");
+        let root_copy_name = custom_name.unwrap_or_else(|| {
+            let candidate = format!("{source_name} (Copy)");
+            if !sibling_names.contains(&candidate) {
+                candidate
+            } else {
+                let mut idx = 2usize;
+                loop {
+                    let next = format!("{source_name} (Copy {idx})");
+                    if !sibling_names.contains(&next) {
+                        break next;
+                    }
+                    idx += 1;
+                }
+            }
+        });
+
+        let mut cloned_folders: Vec<Value> = Vec::with_capacity(ordered_subtree.len());
+        for (i, folder) in ordered_subtree.into_iter().enumerate() {
+            let old_id = folder["id"].as_str().unwrap_or("").to_owned();
+            let Some(new_id) = id_map.get(&old_id).cloned() else {
+                continue;
+            };
+            let mut copy = folder;
+            if let Some(obj) = copy.as_object_mut() {
+                obj.insert("id".into(), Value::String(new_id));
+                obj.remove("lanShared");
+                if i == 0 {
+                    obj.insert("name".into(), Value::String(root_copy_name.clone()));
+                } else if let Some(old_parent) = obj
+                    .get("desktopParent")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                {
+                    if let Some(new_parent) = id_map.get(&old_parent) {
+                        obj.insert("desktopParent".into(), Value::String(new_parent.clone()));
+                    }
+                }
+            }
+            cloned_folders.push(copy);
+        }
+
+        let mut cloned_requests: Vec<Value> = Vec::new();
+        for req in &guard.requests {
+            let old_fid = req["folderId"].as_str().unwrap_or("");
+            if let Some(new_fid) = id_map.get(old_fid) {
+                let mut copy = req.clone();
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                if let Some(obj) = copy.as_object_mut() {
+                    obj.insert("id".into(), Value::String(generate_id("req", seq)));
+                    obj.insert("folderId".into(), Value::String(new_fid.clone()));
+                }
+                cloned_requests.push(copy);
+            }
+        }
+
+        let mut cloned_scenarios: Vec<Value> = Vec::new();
+        for scn in &guard.test_scenarios {
+            let old_fid = scn["folderId"].as_str().unwrap_or("");
+            if let Some(new_fid) = id_map.get(old_fid) {
+                let mut copy = scn.clone();
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                if let Some(obj) = copy.as_object_mut() {
+                    obj.insert("id".into(), Value::String(generate_id("scn", seq)));
+                    obj.insert("folderId".into(), Value::String(new_fid.clone()));
+                }
+                cloned_scenarios.push(copy);
+            }
+        }
+
+        guard.folders.extend(cloned_folders.clone());
+        guard.requests.extend(cloned_requests.clone());
+        guard.test_scenarios.extend(cloned_scenarios.clone());
+        let root_folder = cloned_folders.first().cloned().unwrap_or(Value::Null);
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "duplicate_collection",
+                "clonedFolders": cloned_folders,
+                "clonedRequests": cloned_requests,
+                "clonedScenarios": cloned_scenarios
+            }),
+        );
+        tool_ok(json!({
+            "duplicated": true,
+            "collection": root_folder,
+            "clonedFolderCount": cloned_folders.len(),
+            "clonedRequestCount": cloned_requests.len(),
+            "clonedScenarioCount": cloned_scenarios.len()
+        }))
     }
 
     fn tool_delete_collection(&self, args: Value) -> Value {
@@ -3593,6 +3759,20 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false }
             }),
             json!({
+                "name": "duplicate_collection",
+                "description": "Duplicate an existing collection or subfolder (including all nested subfolders, requests, and TestRail scenarios) in PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["folderId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "folderId": { "type": "string", "description": "Collection or folder ID from list_collections." },
+                        "name": { "type": "string", "description": "Optional custom name for the duplicated collection/folder." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
                 "name": "delete_collection",
                 "description": "Delete an existing collection or subfolder (and all nested subfolders, requests, and scenarios inside it) in PostDove.",
                 "inputSchema": {
@@ -4919,6 +5099,29 @@ mod tests {
             .unwrap();
         assert_eq!(del_req["result"]["isError"], false, "del_req={del_req}");
 
+        // duplicate_collection clones nested subfolders
+        let dup_col = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1425,
+                "method": "tools/call",
+                "params": {
+                    "name": "duplicate_collection",
+                    "arguments": { "folderId": temp_col_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(dup_col["result"]["isError"], false, "dup_col={dup_col}");
+        assert_eq!(dup_col["result"]["structuredContent"]["clonedFolderCount"], 2);
+        assert_eq!(dup_col["result"]["structuredContent"]["collection"]["name"], "TempToDelete (Copy)");
+
         let del_col = client
             .post(&endpoint)
             .bearer_auth(&token)
@@ -4963,7 +5166,7 @@ mod tests {
         assert!(toggled.allow_write);
 
         let after_toggle_test = mcp.self_test().await.unwrap();
-        assert_eq!(after_toggle_test.tool_count, 22);
+        assert_eq!(after_toggle_test.tool_count, 23);
 
         let disabled_call = client
             .post(&endpoint)

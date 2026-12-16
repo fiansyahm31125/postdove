@@ -70,6 +70,7 @@ const MCP_TOOLS: Array<{ name: string; desc: string; write: boolean }> = [
   { name: 'send_http_request', desc: 'Send an ad-hoc HTTP request directly', write: false },
   { name: 'create_collection', desc: 'Create a new collection or subfolder', write: true },
   { name: 'rename_collection', desc: 'Rename a collection or subfolder', write: true },
+  { name: 'duplicate_collection', desc: 'Duplicate a collection or subfolder with its contents', write: true },
   { name: 'delete_collection', desc: 'Delete a collection or subfolder (cascades contents)', write: true },
   { name: 'create_request', desc: 'Create a new request in a collection', write: true },
   { name: 'update_request', desc: 'Update URL/headers/body of a saved request', write: true },

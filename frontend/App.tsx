@@ -82,7 +82,7 @@ import { Sidebar } from './components/Sidebar';
 import { RequestPane } from './components/RequestPane';
 import { ResponsePane } from './components/ResponsePane';
 import { EnvironmentsView } from './components/EnvironmentsView';
-import { folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, toggleFolderSharingTree, type FolderDropPosition } from './utils/folderTree';
+import { duplicateFolderTree, folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, toggleFolderSharingTree, type FolderDropPosition } from './utils/folderTree';
 import { TestRunnerView } from './components/TestRunnerView';
 import { TestRailView } from './components/TestRailView';
 import { HistoryView } from './components/HistoryView';
@@ -615,6 +615,9 @@ export default function App({
         folder?: CollectionFolder;
         folderId?: string;
         deletedFolderIds?: string[];
+        clonedFolders?: CollectionFolder[];
+        clonedRequests?: ApiRequest[];
+        clonedScenarios?: TestScenario[];
         request?: ApiRequest;
         requestId?: string;
         scenario?: TestScenario;
@@ -717,6 +720,27 @@ export default function App({
                 : f
             )
           );
+        } else if (payload.action === 'duplicate_collection' && payload.clonedFolders?.length) {
+          const clonedFolders = payload.clonedFolders;
+          const clonedRequests = payload.clonedRequests ?? [];
+          const clonedScenarios = payload.clonedScenarios ?? [];
+          markChange('Duplicate collection via MCP');
+          setFolders((prev) => {
+            const seen = new Set(prev.map((f) => f.id));
+            return [...prev, ...clonedFolders.filter((f) => !seen.has(f.id))];
+          });
+          if (clonedRequests.length > 0) {
+            setRequests((prev) => {
+              const seen = new Set(prev.map((r) => r.id));
+              return [...prev, ...clonedRequests.filter((r) => !seen.has(r.id))];
+            });
+          }
+          if (clonedScenarios.length > 0) {
+            setTestScenarios((prev) => {
+              const seen = new Set(prev.map((s) => s.id));
+              return [...prev, ...clonedScenarios.filter((s) => !seen.has(s.id))];
+            });
+          }
         } else if (payload.action === 'delete_collection' && payload.folderId) {
           const deletedSet = new Set(payload.deletedFolderIds?.length ? payload.deletedFolderIds : [payload.folderId]);
           markChange('Delete collection via MCP');
@@ -1925,6 +1949,38 @@ export default function App({
     return true;
   }
 
+  function handleDuplicateFolder(folderId: string) {
+    const target = folderById.get(folderId);
+    const action = target?.desktopParent ? 'Duplicate folder' : 'Duplicate collection';
+    if (!target) {
+      reportResult({ action, ok: false, detail: 'This collection or folder no longer exists.' });
+      return;
+    }
+    const result = duplicateFolderTree({
+      folders,
+      requests,
+      scenarios: testScenarios,
+      sourceFolderId: folderId,
+      makeFolderId: () => uid('col'),
+      makeRequestId: () => uid('req'),
+      makeScenarioId: () => uid('scn'),
+    });
+    if (!result.rootFolder) return;
+    markChange(action);
+    setFolders((prev) => [...prev, ...result.folders]);
+    if (result.requests.length > 0) {
+      setRequests((prev) => [...prev, ...result.requests]);
+    }
+    if (result.scenarios.length > 0) {
+      setTestScenarios((prev) => [...prev, ...result.scenarios]);
+    }
+    reportResult({
+      action,
+      ok: true,
+      detail: `Created “${result.rootFolder.name}” (${result.folders.length} folder${result.folders.length === 1 ? '' : 's'}, ${result.requests.length} request${result.requests.length === 1 ? '' : 's'}).`,
+    });
+  }
+
   function handleReorderFolder(sourceId: string, targetId: string | null, position: FolderDropPosition) {
     const source = folderById.get(sourceId);
     const target = targetId ? folderById.get(targetId) : undefined;
@@ -2949,6 +3005,7 @@ export default function App({
                   onDeleteRequest={handleDeleteRequest}
                   onCreateFolder={handleCreateFolder}
                   onRenameFolder={handleRenameFolder}
+                  onDuplicateFolder={handleDuplicateFolder}
                   onDeleteFolder={handleDeleteFolder}
                   onReorderFolder={handleReorderFolder}
                   onToggleFolderSharing={toggleFolderSharing}
@@ -2994,6 +3051,7 @@ export default function App({
                     onDeleteRequest={handleDeleteRequest}
                     onCreateFolder={handleCreateFolder}
                     onRenameFolder={handleRenameFolder}
+                    onDuplicateFolder={handleDuplicateFolder}
                     onDeleteFolder={handleDeleteFolder}
                     onReorderFolder={handleReorderFolder}
                     onToggleFolderSharing={toggleFolderSharing}

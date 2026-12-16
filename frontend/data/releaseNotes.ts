@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.29',
+    title: 'Duplicate Collection & Folder (UI + MCP)',
+    date: '2026-12-16',
+    summary: 'Added a Duplicate Collection / Folder action in the sidebar and a matching duplicate_collection MCP tool that clones nested subfolders, requests, and TestRail scenarios.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added a Duplicate button on collections and folders in the sidebar to clone the entire folder tree, saved requests, and TestRail scenarios with unique copy names.',
+      },
+      {
+        category: 'new',
+        text: 'Added the duplicate_collection MCP tool (24 total MCP tools) with automatic UI synchronization.',
+      },
+    ],
+  },
+  {
     version: '0.2.28',
     title: 'Copy Google Drive Link for TestRail Media',
     date: '2026-12-16',

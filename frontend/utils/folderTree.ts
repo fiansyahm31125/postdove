@@ -1,4 +1,4 @@
-import type { CollectionFolder } from '../types/api';
+import type { ApiRequest, CollectionFolder, TestScenario } from '../types/api';
 
 export const MAX_FOLDER_DEPTH = 32;
 
@@ -98,4 +98,104 @@ export function toggleFolderSharingTree(
   });
 
   return { folders: updated, changed, enabled: nextEnabled };
+}
+
+function nextUniqueCopyName(baseName: string, existingNames: ReadonlySet<string>): string {
+  const candidate = `${baseName} (Copy)`;
+  if (!existingNames.has(candidate)) return candidate;
+  let index = 2;
+  while (existingNames.has(`${baseName} (Copy ${index})`)) {
+    index += 1;
+  }
+  return `${baseName} (Copy ${index})`;
+}
+
+export function duplicateFolderTree(params: {
+  folders: readonly CollectionFolder[];
+  requests: readonly ApiRequest[];
+  scenarios?: readonly TestScenario[];
+  sourceFolderId: string;
+  customName?: string;
+  makeFolderId: () => string;
+  makeRequestId: () => string;
+  makeScenarioId?: () => string;
+}): {
+  folders: CollectionFolder[];
+  requests: ApiRequest[];
+  scenarios: TestScenario[];
+  rootFolder?: CollectionFolder;
+} {
+  const {
+    folders,
+    requests,
+    scenarios = [],
+    sourceFolderId,
+    customName,
+    makeFolderId,
+    makeRequestId,
+    makeScenarioId = makeRequestId,
+  } = params;
+  const byId = new Map(folders.map(f => [f.id, f]));
+  const source = byId.get(sourceFolderId);
+  if (!source) {
+    return { folders: [], requests: [], scenarios: [] };
+  }
+
+  const subtreeIds = folderSubtree(sourceFolderId, byId);
+  // Order parent-before-child using ancestor depth so cloned parents always exist before children.
+  const orderedSubtree = folders
+    .filter(f => subtreeIds.has(f.id))
+    .sort((a, b) => folderAncestors(a.id, byId).length - folderAncestors(b.id, byId).length);
+
+  const idMap = new Map<string, string>();
+  for (const folder of orderedSubtree) {
+    idMap.set(folder.id, makeFolderId());
+  }
+
+  const siblingNames = new Set(
+    folders
+      .filter(f => f.desktopParent === source.desktopParent)
+      .map(f => f.name),
+  );
+  const rootCopyName = customName?.trim() || nextUniqueCopyName(source.name, siblingNames);
+
+  const clonedFolders: CollectionFolder[] = orderedSubtree.map((folder) => {
+    const isRoot = folder.id === sourceFolderId;
+    const newId = idMap.get(folder.id)!;
+    const newParent = isRoot
+      ? folder.desktopParent
+      : folder.desktopParent
+        ? idMap.get(folder.desktopParent) ?? folder.desktopParent
+        : undefined;
+    return {
+      ...structuredClone(folder),
+      id: newId,
+      name: isRoot ? rootCopyName : folder.name,
+      ...(newParent !== undefined ? { desktopParent: newParent } : { desktopParent: undefined }),
+      lanShared: undefined,
+    };
+  });
+
+  const clonedRequests: ApiRequest[] = requests
+    .filter(req => subtreeIds.has(req.folderId))
+    .map(req => ({
+      ...structuredClone(req),
+      id: makeRequestId(),
+      folderId: idMap.get(req.folderId)!,
+    }));
+
+  const clonedScenarios: TestScenario[] = scenarios
+    .filter(scn => subtreeIds.has(scn.folderId))
+    .map(scn => ({
+      ...structuredClone(scn),
+      id: makeScenarioId(),
+      folderId: idMap.get(scn.folderId)!,
+    }));
+
+  return {
+    folders: clonedFolders,
+    requests: clonedRequests,
+    scenarios: clonedScenarios,
+    rootFolder: clonedFolders[0],
+  };
 }

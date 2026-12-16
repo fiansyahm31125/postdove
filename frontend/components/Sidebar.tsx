@@ -35,6 +35,7 @@ interface SidebarProps {
   onDeleteRequest: (id: string) => void;
   onCreateFolder: (name: string, parent?: string) => boolean;
   onRenameFolder?: (id: string, name: string) => boolean;
+  onDuplicateFolder?: (id: string) => void;
   onDeleteFolder: (id: string) => void;
   onReorderFolder: (sourceId: string, targetId: string | null, position: FolderDropPosition) => void;
   onToggleFolderSharing?: (folder: CollectionFolder) => void;
@@ -64,6 +65,7 @@ export function Sidebar({
   onDeleteRequest,
   onCreateFolder,
   onRenameFolder,
+  onDuplicateFolder,
   onDeleteFolder,
   onReorderFolder,
   onToggleFolderSharing,
@@ -359,6 +361,15 @@ export function Sidebar({
               className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-ink hover:bg-ui-border cursor-pointer"
             >
               <Pencil className="w-3 h-3" />
+            </button>}
+            {onDuplicateFolder && <button
+              type="button"
+              title={folder.desktopParent ? 'Duplicate folder' : 'Duplicate collection'}
+              aria-label={`Duplicate ${folder.name}`}
+              onClick={() => onDuplicateFolder(folder.id)}
+              className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-ink hover:bg-ui-border cursor-pointer"
+            >
+              <Copy className="w-3 h-3" />
             </button>}
 
             <button

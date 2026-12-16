@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { toggleFolderSharingTree } from '../frontend/utils/folderTree.ts';
+import { duplicateFolderTree, toggleFolderSharingTree } from '../frontend/utils/folderTree.ts';
 
 function makeTree() {
   return [
@@ -96,4 +96,52 @@ test('canDisable=false blocks disabling while still allowing enabling', () => {
   const blocked = toggleFolderSharingTree(enabled.folders, 'easy', new Set(), false);
   assert.equal(blocked.changed, false);
   assert.deepEqual(sharedIds(blocked.folders), ['easy']);
+});
+
+test('duplicateFolderTree clones nested folders, requests, and scenarios with remapped IDs', () => {
+  const folders = [
+    { id: 'root', name: 'Auth API', lanShared: true },
+    { id: 'sub', name: 'Users', desktopParent: 'root', lanShared: true },
+    { id: 'other', name: 'Billing' },
+  ];
+  const requests = [
+    { id: 'r1', folderId: 'root', name: 'Login', method: 'POST', url: '/login' },
+    { id: 'r2', folderId: 'sub', name: 'List Users', method: 'GET', url: '/users' },
+    { id: 'r3', folderId: 'other', name: 'Invoices', method: 'GET', url: '/invoices' },
+  ];
+  const scenarios = [
+    { id: 's1', folderId: 'root', name: 'Admin', enabled: true, variables: {} },
+  ];
+  let seq = 0;
+  const dup = duplicateFolderTree({
+    folders,
+    requests,
+    scenarios,
+    sourceFolderId: 'root',
+    makeFolderId: () => `col_${++seq}`,
+    makeRequestId: () => `req_${++seq}`,
+    makeScenarioId: () => `scn_${++seq}`,
+  });
+
+  assert.equal(dup.folders.length, 2);
+  assert.equal(dup.rootFolder?.name, 'Auth API (Copy)');
+  assert.equal(dup.rootFolder?.lanShared, undefined);
+  assert.equal(dup.folders[1].desktopParent, dup.rootFolder?.id);
+  assert.equal(dup.requests.length, 2);
+  assert.equal(dup.requests[0].folderId, dup.rootFolder?.id);
+  assert.equal(dup.requests[1].folderId, dup.folders[1].id);
+  assert.equal(dup.scenarios.length, 1);
+  assert.equal(dup.scenarios[0].folderId, dup.rootFolder?.id);
+
+  // Second copy increments suffix cleanly
+  const dup2 = duplicateFolderTree({
+    folders: [...folders, ...dup.folders],
+    requests: [...requests, ...dup.requests],
+    scenarios: [...scenarios, ...dup.scenarios],
+    sourceFolderId: 'root',
+    makeFolderId: () => `col2_${++seq}`,
+    makeRequestId: () => `req2_${++seq}`,
+    makeScenarioId: () => `scn2_${++seq}`,
+  });
+  assert.equal(dup2.rootFolder?.name, 'Auth API (Copy 2)');
 });
