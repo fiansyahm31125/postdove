@@ -23,6 +23,9 @@ const EDITABLE_FIELDS: [&str; 5] = ["name", "method", "url", "headers", "paramet
 #[derive(Default)]
 pub struct DriveWrites(Mutex<()>);
 
+#[derive(Default)]
+pub struct DriveMediaCache(Mutex<HashMap<String, String>>);
+
 #[derive(Deserialize)]
 struct File {
     id: String,
@@ -704,10 +707,11 @@ pub async fn drive_load_workspace(
 #[tauri::command]
 pub async fn drive_save_workspace(
     cloud: State<'_, CloudWorkspace>,
+    media_cache: State<'_, DriveMediaCache>,
     login: State<'_, GoogleLogin>,
     firebase: State<'_, crate::firebase::Firebase>,
     lan: State<'_, std::sync::Arc<crate::lan::Lan>>,
-    workspace: Value,
+    mut workspace: Value,
     session: String,
 ) -> Result<(), String> {
     let mut current = cloud.0.lock().await;
@@ -718,6 +722,7 @@ pub async fn drive_save_workspace(
         .ok_or("This window is not connected to the current account's Drive workspace.")?;
     let token = login.drive_token().await?;
     let http = drive_client()?;
+    offload_workspace_media(&http, &token, &media_cache, &mut workspace).await?;
     let data = json!({"format":"postdove-workspace-v1","workspace":workspace});
 
     // Fast path: when we already have a baseline (id, sha256), check remote metadata
@@ -1892,6 +1897,185 @@ pub struct DriveSharedMedia {
     pub link: String,
 }
 
+const OFFLOAD_MEDIA_THRESHOLD_CHARS: usize = 200_000;
+
+async fn upload_media_bytes_to_drive(
+    http: &Client,
+    token: &str,
+    folder_id: &str,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let safe_name = name.trim();
+    let file_name = if safe_name.is_empty() {
+        "postdove-evidence"
+    } else {
+        safe_name
+    };
+    let metadata = json!({
+        "name": file_name,
+        "mimeType": mime,
+        "parents": [folder_id]
+    });
+
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).map_err(|_| "Could not prepare the upload.")?;
+    let boundary = format!("postdove_media_{:x}", u128::from_be_bytes(entropy));
+    let mut body = format!(
+        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let upload_res = http
+        .post(UPLOAD)
+        .bearer_auth(token)
+        .query(&[("uploadType", "multipart"), ("fields", "id")])
+        .header(
+            "Content-Type",
+            format!("multipart/related; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| "Could not upload evidence to Google Drive.")?;
+    file_id(&read_json::<File>(upload_res, 32_000).await?.id)
+}
+
+async fn offload_media_list(
+    http: &Client,
+    token: &str,
+    cached_folder: &mut Option<String>,
+    media_cache: &DriveMediaCache,
+    list: &mut Vec<Value>,
+) -> Result<(), String> {
+    for item in list.iter_mut() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let data_url = obj
+            .get("dataUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if data_url.len() <= OFFLOAD_MEDIA_THRESHOLD_CHARS {
+            continue;
+        }
+        let existing_id = obj
+            .get("driveFileId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned);
+        if existing_id.is_some() {
+            obj.insert("dataUrl".into(), Value::String(String::new()));
+            continue;
+        }
+        let Ok((mime, bytes)) = parse_media_data_url(data_url) else {
+            continue;
+        };
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let cached_id = media_cache.0.lock().await.get(&digest).cloned();
+        let file_id_str = if let Some(id) = cached_id {
+            id
+        } else {
+            let folder_id = match cached_folder.as_deref() {
+                Some(id) => id.to_owned(),
+                None => {
+                    let id = evidence_folder(http, token).await?;
+                    *cached_folder = Some(id.clone());
+                    id
+                }
+            };
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("postdove-evidence");
+            let uploaded =
+                upload_media_bytes_to_drive(http, token, &folder_id, name, &mime, &bytes).await?;
+            media_cache.0.lock().await.insert(digest, uploaded.clone());
+            uploaded
+        };
+        obj.insert("driveFileId".into(), Value::String(file_id_str));
+        obj.entry("mimeType".to_owned())
+            .or_insert_with(|| Value::String(mime));
+        obj.insert("dataUrl".into(), Value::String(String::new()));
+    }
+    Ok(())
+}
+
+async fn offload_workspace_media(
+    http: &Client,
+    token: &str,
+    media_cache: &DriveMediaCache,
+    workspace: &mut Value,
+) -> Result<(), String> {
+    let mut cached_folder: Option<String> = None;
+    if let Some(scenarios) = workspace
+        .get_mut("testScenarios")
+        .and_then(Value::as_array_mut)
+    {
+        for scn in scenarios.iter_mut() {
+            if let Some(imgs) = scn.get_mut("evidenceImages").and_then(Value::as_array_mut) {
+                offload_media_list(http, token, &mut cached_folder, media_cache, imgs).await?;
+            }
+            if let Some(atts) = scn.get_mut("attachments").and_then(Value::as_array_mut) {
+                offload_media_list(http, token, &mut cached_folder, media_cache, atts).await?;
+            }
+        }
+    }
+    if let Some(runs) = workspace
+        .get_mut("testRuns")
+        .and_then(Value::as_array_mut)
+    {
+        for run in runs.iter_mut() {
+            if let Some(results) = run.get_mut("results").and_then(Value::as_array_mut) {
+                for res in results.iter_mut() {
+                    if let Some(imgs) = res.get_mut("evidenceImages").and_then(Value::as_array_mut) {
+                        offload_media_list(http, token, &mut cached_folder, media_cache, imgs)
+                            .await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn drive_read_media(
+    file_id_arg: String,
+    mime_type: Option<String>,
+    login: State<'_, GoogleLogin>,
+) -> Result<String, String> {
+    let id = file_id(&file_id_arg)?;
+    let token = login.drive_token().await?;
+    let http = drive_client()?;
+    let response = http
+        .get(format!("{FILES}/{id}"))
+        .bearer_auth(&token)
+        .query(&[("alt", "media")])
+        .send()
+        .await
+        .map_err(|_| "Could not download media from Google Drive.")?;
+    let header_mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let bytes = read_body(response, WORKSPACE_LIMIT).await?;
+    let mime = mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(header_mime)
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
 fn parse_media_data_url(data_url: &str) -> Result<(String, Vec<u8>), String> {
     const MAX_SHARE_MEDIA_BYTES: usize = 20 * 1024 * 1024;
     let rest = data_url
@@ -1946,48 +2130,18 @@ async fn evidence_folder(http: &Client, token: &str) -> Result<String, String> {
 pub async fn drive_share_media(
     name: String,
     data_url: String,
+    existing_file_id: Option<String>,
     login: State<'_, GoogleLogin>,
 ) -> Result<DriveSharedMedia, String> {
-    let (mime, bytes) = parse_media_data_url(&data_url)?;
     let token = login.drive_token().await?;
     let http = drive_client()?;
-    let folder_id = evidence_folder(&http, &token).await?;
-
-    let safe_name = name.trim();
-    let file_name = if safe_name.is_empty() {
-        "postdove-evidence"
+    let uploaded_id = if let Some(id) = existing_file_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        file_id(id)?
     } else {
-        safe_name
+        let (mime, bytes) = parse_media_data_url(&data_url)?;
+        let folder_id = evidence_folder(&http, &token).await?;
+        upload_media_bytes_to_drive(&http, &token, &folder_id, &name, &mime, &bytes).await?
     };
-    let metadata = json!({
-        "name": file_name,
-        "mimeType": mime,
-        "parents": [folder_id]
-    });
-
-    let mut entropy = [0u8; 16];
-    getrandom::fill(&mut entropy).map_err(|_| "Could not prepare the upload.")?;
-    let boundary = format!("postdove_media_{:x}", u128::from_be_bytes(entropy));
-    let mut body = format!(
-        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n"
-    )
-    .into_bytes();
-    body.extend_from_slice(&bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-
-    let upload_res = http
-        .post(UPLOAD)
-        .bearer_auth(&token)
-        .query(&[("uploadType", "multipart"), ("fields", "id")])
-        .header(
-            "Content-Type",
-            format!("multipart/related; boundary={boundary}"),
-        )
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| "Could not upload evidence to Google Drive.")?;
-    let uploaded_id = file_id(&read_json::<File>(upload_res, 32_000).await?.id)?;
 
     let perm_res = http
         .post(format!("{FILES}/{uploaded_id}/permissions"))

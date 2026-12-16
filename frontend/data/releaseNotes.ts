@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.31',
+    title: 'Automatic Google Drive Media Offloading (No More 24 MiB Workspace Limit)',
+    date: '2026-12-16',
+    summary: 'Automatically offloads large TestRail screenshots, video recordings, and attachments into My Drive/PostDove/PostDove Evidence so PostDove Workspace.json stays lightweight and never hits the 24 MiB limit.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Fixed "The workspace exceeds the 24 MiB Google Drive limit" errors when saving workspaces with multiple TestRail videos, screenshots, or file attachments.',
+      },
+      {
+        category: 'improved',
+        text: 'Large media (>150 KB) is now stored as dedicated files in My Drive/PostDove/PostDove Evidence and loaded on demand when previewed, downloaded, or shared via Copy Drive Link.',
+      },
+    ],
+  },
+  {
     version: '0.2.30',
     title: 'Faster & More Reliable Google Drive Workspace Saves',
     date: '2026-12-16',

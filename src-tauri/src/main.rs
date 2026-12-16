@@ -378,7 +378,7 @@ fn main() {
         reset_window_size, fetch_release_notes,
         drive::drive_pairings, drive::drive_outgoing_edits, drive::drive_share_enabled, drive::drive_disconnect_pairing, drive::drive_read, drive::drive_save_request, drive::drive_push_request,
         drive::drive_pick, drive::drive_picker_configured, drive::drive_import,
-        drive::drive_open_in_browser, drive::drive_share_media, online::google_drive_connected, online::google_login,
+        drive::drive_open_in_browser, drive::drive_share_media, drive::drive_read_media, online::google_drive_connected, online::google_login,
         online::google_profile, online::drive_authorize_invitation, online::google_logout, firebase::firebase_invitations,
         firebase::firebase_accept, firebase::firebase_dismiss
     ];
@@ -392,6 +392,7 @@ fn main() {
         .manage(online::GoogleLogin::default())
         .manage(drive::DriveWrites::default())
         .manage(drive::CloudWorkspace::default())
+        .manage(drive::DriveMediaCache::default())
         .setup(move |app| {
             let directory = app.path().app_data_dir()?.join("lan");
             let lan = lan::Lan::load(directory).map_err(std::io::Error::other)?;

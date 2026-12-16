@@ -169,7 +169,31 @@ export function TestRailView({
   const [driveShareBusy, setDriveShareBusy] = useState(false);
   const [copiedDriveLink, setCopiedDriveLink] = useState(false);
   const [driveLinksById, setDriveLinksById] = useState<Record<string, string>>({});
+  const [hydratedDataById, setHydratedDataById] = useState<Record<string, string>>({});
+  const [hydratingPreview, setHydratingPreview] = useState(false);
   const previewDialog = useRef<HTMLDialogElement>(null);
+
+  const resolveMediaDataUrl = async (
+    media: { id: string; name: string; dataUrl?: string; driveFileId?: string; mediaType?: 'image' | 'video' },
+    mimeHint?: string,
+  ): Promise<string> => {
+    if (media.dataUrl) return media.dataUrl;
+    if (hydratedDataById[media.id]) return hydratedDataById[media.id];
+    if (!media.driveFileId || !isTauri()) return '';
+    const fetched = await invoke<string>('drive_read_media', {
+      fileIdArg: media.driveFileId,
+      mimeType: mimeHint ?? null,
+    });
+    const normalized = isVideoEvidence({
+      dataUrl: fetched,
+      mediaType: media.mediaType,
+      name: media.name,
+    })
+      ? playableVideoDataUrl(fetched, media.name, mimeHint)
+      : fetched;
+    setHydratedDataById((prev) => ({ ...prev, [media.id]: normalized }));
+    return normalized;
+  };
 
   const ensureMediaDriveLink = async (media: TestEvidenceImage): Promise<string> => {
     const cached = media.driveUrl || driveLinksById[media.id];
@@ -179,7 +203,8 @@ export function TestRailView({
     }
     const res = await invoke<{ fileId: string; link: string }>('drive_share_media', {
       name: media.name,
-      dataUrl: media.dataUrl,
+      dataUrl: media.dataUrl || hydratedDataById[media.id] || '',
+      existingFileId: media.driveFileId ?? null,
     });
     const link = res.link;
     setDriveLinksById((prev) => ({ ...prev, [media.id]: link }));
@@ -645,11 +670,53 @@ export function TestRailView({
   };
 
   const openImagePreview = (img: TestEvidenceImage, groupImages?: TestEvidenceImage[]) => {
+    const hydrateSync = (item: TestEvidenceImage): TestEvidenceImage =>
+      item.dataUrl || !hydratedDataById[item.id] ? item : { ...item, dataUrl: hydratedDataById[item.id] };
+
+    const initialImg = hydrateSync(img);
     const before = groupImages?.find((i) => normalizeEvidenceStage(i.stage) === 'before');
     const after = groupImages?.find((i) => normalizeEvidenceStage(i.stage) === 'after');
-    setPreviewPair(before && after ? { before, after } : null);
-    setPreviewImage(img);
+    const initialPair = before && after ? { before: hydrateSync(before), after: hydrateSync(after) } : null;
+
+    setPreviewPair(initialPair);
+    setPreviewImage(initialImg);
     previewDialog.current?.showModal();
+
+    const targets = [initialImg, ...(initialPair ? [initialPair.before, initialPair.after] : [])].filter(
+      (t) => !t.dataUrl && Boolean(t.driveFileId),
+    );
+    if (targets.length > 0) {
+      setHydratingPreview(true);
+      void Promise.all(
+        targets.map(async (t) => ({ id: t.id, url: await resolveMediaDataUrl(t) })),
+      )
+        .then((resolved) => {
+          const map = new Map(resolved.map((r) => [r.id, r.url]));
+          setPreviewImage((prev) => (prev && map.has(prev.id) ? { ...prev, dataUrl: map.get(prev.id)! } : prev));
+          setPreviewPair((prev) =>
+            prev
+              ? {
+                  before:
+                    prev.before && map.has(prev.before.id)
+                      ? { ...prev.before, dataUrl: map.get(prev.before.id)! }
+                      : prev.before,
+                  after:
+                    prev.after && map.has(prev.after.id)
+                      ? { ...prev.after, dataUrl: map.get(prev.after.id)! }
+                      : prev.after,
+                }
+              : prev,
+          );
+        })
+        .catch((err) => {
+          reportResult({
+            action: 'Load media from Google Drive',
+            ok: false,
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        })
+        .finally(() => setHydratingPreview(false));
+    }
   };
 
   const closeImagePreview = () => {
@@ -2111,37 +2178,58 @@ export function TestRailView({
                                   {img ? (
                                     <>
                                       <div className="relative group/slot">
-                                        {isVideoEvidence(img) ? (
-                                          <div
-                                            title={`[${label} VIDEO] ${img.name} — click to play / compare`}
-                                            onClick={() => openImagePreview(img, normalizedImages)}
-                                            className="relative h-24 w-full bg-black cursor-pointer overflow-hidden"
-                                          >
-                                            <video
-                                              src={img.dataUrl}
-                                              muted
-                                              playsInline
-                                              preload="metadata"
-                                              className="h-24 w-full object-cover opacity-85 group-hover/slot:opacity-100 transition-opacity"
-                                            />
-                                            <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                                              <span className="w-7 h-7 rounded-full bg-black/70 border border-white/25 text-white flex items-center justify-center shadow">
-                                                <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                                              </span>
-                                            </span>
-                                            <span className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/75 px-1 py-0.5 font-mono text-[8.5px] font-semibold uppercase text-white">
-                                              VIDEO
-                                            </span>
-                                          </div>
-                                        ) : (
-                                          <img
-                                            src={img.dataUrl}
-                                            alt={img.name}
-                                            title={`[${label}] ${img.name} — click to zoom / compare`}
-                                            onClick={() => openImagePreview(img, normalizedImages)}
-                                            className="h-24 w-full object-cover cursor-pointer hover:opacity-90 transition-opacity"
-                                          />
-                                        )}
+                                        {(() => {
+                                          const src = img.dataUrl || hydratedDataById[img.id] || '';
+                                          if (isVideoEvidence(img)) {
+                                            return (
+                                              <div
+                                                title={`[${label} VIDEO] ${img.name} — click to play / compare`}
+                                                onClick={() => openImagePreview(img, normalizedImages)}
+                                                className="relative h-24 w-full bg-black cursor-pointer overflow-hidden"
+                                              >
+                                                {src && (
+                                                  <video
+                                                    src={src}
+                                                    muted
+                                                    playsInline
+                                                    preload="metadata"
+                                                    className="h-24 w-full object-cover opacity-85 group-hover/slot:opacity-100 transition-opacity"
+                                                  />
+                                                )}
+                                                <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                                                  <span className="w-7 h-7 rounded-full bg-black/70 border border-white/25 text-white flex items-center justify-center shadow">
+                                                    <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                                                  </span>
+                                                </span>
+                                                <span className="pointer-events-none absolute bottom-1 right-1 rounded bg-black/75 px-1 py-0.5 font-mono text-[8.5px] font-semibold uppercase text-white">
+                                                  VIDEO
+                                                </span>
+                                              </div>
+                                            );
+                                          }
+                                          if (src) {
+                                            return (
+                                              <img
+                                                src={src}
+                                                alt={img.name}
+                                                title={`[${label}] ${img.name} — click to zoom / compare`}
+                                                onClick={() => openImagePreview(img, normalizedImages)}
+                                                className="h-24 w-full object-cover cursor-pointer hover:opacity-90 transition-opacity"
+                                              />
+                                            );
+                                          }
+                                          return (
+                                            <button
+                                              type="button"
+                                              onClick={() => openImagePreview(img, normalizedImages)}
+                                              title={`[${label}] ${img.name} — stored on Google Drive, click to view`}
+                                              className="h-24 w-full flex flex-col items-center justify-center gap-1 px-2 text-center bg-ui-elevated/40 hover:bg-ui-elevated cursor-pointer"
+                                            >
+                                              <ImagePlus className="w-4 h-4 text-ui-accent" />
+                                              <span className="text-[10px] text-ui-secondary truncate max-w-full">{img.name}</span>
+                                            </button>
+                                          );
+                                        })()}
                                         <span className={`pointer-events-none absolute top-1 left-1 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase leading-none ${badgeCls}`}>
                                           {label}
                                         </span>
@@ -2300,8 +2388,9 @@ export function TestRailView({
                               {(scn.attachments?.length ?? 0) > 0 && (
                                 <div className="space-y-1 max-h-28 overflow-y-auto">
                                   {(scn.attachments ?? []).map((att) => {
-                                    const isImageFile = Boolean(att.dataUrl && att.mimeType?.startsWith('image/'));
+                                    const isImageFile = Boolean((att.dataUrl || att.driveFileId) && att.mimeType?.startsWith('image/'));
                                     const isVideoFileAtt = isVideoAttachment(att);
+                                    const attSrc = att.dataUrl || hydratedDataById[att.id] || '';
                                     return (
                                       <div
                                         key={att.id}
@@ -2325,18 +2414,22 @@ export function TestRailView({
                                             >
                                               {att.name}
                                             </a>
-                                          ) : (isImageFile || isVideoFileAtt) && att.dataUrl ? (
+                                          ) : (isImageFile || isVideoFileAtt) && (attSrc || att.driveFileId) ? (
                                             <button
                                               type="button"
                                               onClick={() =>
                                                 openImagePreview({
                                                   id: att.id,
                                                   name: att.name,
-                                                  dataUrl: isVideoFileAtt
-                                                    ? playableVideoDataUrl(att.dataUrl!, att.name, att.mimeType)
-                                                    : att.dataUrl!,
+                                                  dataUrl: attSrc
+                                                    ? (isVideoFileAtt
+                                                      ? playableVideoDataUrl(attSrc, att.name, att.mimeType)
+                                                      : attSrc)
+                                                    : '',
                                                   addedAt: att.addedAt,
                                                   mediaType: isVideoFileAtt ? 'video' : 'image',
+                                                  driveFileId: att.driveFileId,
+                                                  driveUrl: att.driveUrl,
                                                 })
                                               }
                                               title={isVideoFileAtt ? `${att.name} — click to watch video` : `${att.name} — click to preview`}
@@ -2344,15 +2437,35 @@ export function TestRailView({
                                             >
                                               {att.name}
                                             </button>
-                                          ) : att.dataUrl ? (
+                                          ) : attSrc ? (
                                             <a
-                                              href={att.dataUrl}
+                                              href={attSrc}
                                               download={att.name}
                                               title={`Download ${att.name}`}
                                               className="truncate text-ui-ink hover:text-ui-accent hover:underline"
                                             >
                                               {att.name}
                                             </a>
+                                          ) : att.driveFileId ? (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void resolveMediaDataUrl(
+                                                  { id: att.id, name: att.name, driveFileId: att.driveFileId },
+                                                  att.mimeType,
+                                                ).then((url) => {
+                                                  if (!url) return;
+                                                  const a = document.createElement('a');
+                                                  a.href = url;
+                                                  a.download = att.name;
+                                                  a.click();
+                                                })
+                                              }
+                                              title={`Download ${att.name} from Google Drive`}
+                                              className="truncate text-left text-ui-ink hover:text-ui-accent hover:underline cursor-pointer"
+                                            >
+                                              {att.name}
+                                            </button>
                                           ) : (
                                             <span className="truncate text-ui-ink">{att.name}</span>
                                           )}
@@ -2833,7 +2946,12 @@ export function TestRailView({
                 </button>
               </div>
             </div>
-            {previewPair?.before && previewPair?.after ? (
+            {hydratingPreview && !previewImage.dataUrl ? (
+              <div className="h-[240px] min-w-[360px] flex flex-col items-center justify-center gap-2 text-[12px] text-ui-secondary">
+                <Loader2 className="w-6 h-6 animate-spin text-ui-accent" />
+                <span>Loading media from Google Drive...</span>
+              </div>
+            ) : previewPair?.before && previewPair?.after ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <div className="text-[11px] font-semibold uppercase text-ui-amber">

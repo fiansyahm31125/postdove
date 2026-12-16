@@ -6,9 +6,9 @@ const DIRECT_PASSTHROUGH_BYTES = 150 * 1024;
 const MAX_STORED_DATA_URL_CHARS = 900 * 1024;
 const MAX_VIDEO_BYTES = 15 * 1024 * 1024;
 
-export function isVideoEvidence(item: Pick<TestEvidenceImage, 'dataUrl' | 'mediaType'> | null | undefined): boolean {
+export function isVideoEvidence(item: Pick<TestEvidenceImage, 'dataUrl' | 'mediaType' | 'name'> | null | undefined): boolean {
   if (!item) return false;
-  return item.mediaType === 'video' || item.dataUrl.startsWith('data:video/');
+  return item.mediaType === 'video' || item.dataUrl.startsWith('data:video/') || videoMimeFromFileName(item.name) !== null;
 }
 
 export function videoMimeFromFileName(fileName?: string): string | null {
@@ -20,9 +20,9 @@ export function videoMimeFromFileName(fileName?: string): string | null {
   return null;
 }
 
-export function isVideoAttachment(att: { dataUrl?: string; mimeType?: string; name?: string } | null | undefined): boolean {
-  if (!att?.dataUrl) return false;
-  if (att.mimeType?.startsWith('video/') || att.dataUrl.startsWith('data:video/')) return true;
+export function isVideoAttachment(att: { dataUrl?: string; driveFileId?: string; mimeType?: string; name?: string } | null | undefined): boolean {
+  if (!att || (!att.dataUrl && !att.driveFileId)) return false;
+  if (att.mimeType?.startsWith('video/') || att.dataUrl?.startsWith('data:video/')) return true;
   return videoMimeFromFileName(att.name) !== null;
 }
 
