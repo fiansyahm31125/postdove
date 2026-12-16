@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crate::online::{
-    GoogleLogin, MAX_BYTES, client, decode_snapshot, google_client_id, loopback_request,
-    random_token, read_body, read_json,
+    GoogleLogin, MAX_BYTES, client, decode_snapshot, drive_client, google_client_id,
+    loopback_request, random_token, read_body, read_json,
 };
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -476,28 +476,45 @@ async fn upload_json(
     let mut body = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n").into_bytes();
     body.extend_from_slice(content);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let upload = http
-        .request(method, endpoint)
-        .bearer_auth(token)
-        .query(&[("uploadType", "multipart"), ("fields", "id")])
-        .header(
-            "Content-Type",
-            format!("multipart/related; boundary={boundary}"),
-        );
-    let upload = if let Some(etag) = etag {
-        upload.header(reqwest::header::IF_MATCH, etag)
-    } else {
-        upload
-    };
-    let response = upload
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| "Could not save the file to Google Drive.")?;
-    if response.status() == StatusCode::PRECONDITION_FAILED {
-        return Err("This Drive file changed in another window or computer. Reopen the workspace before saving.".into());
+    let mut attempt = 0;
+    loop {
+        let upload = http
+            .request(method.clone(), endpoint)
+            .bearer_auth(token)
+            .query(&[("uploadType", "multipart"), ("fields", "id")])
+            .header(
+                "Content-Type",
+                format!("multipart/related; boundary={boundary}"),
+            );
+        let upload = if let Some(etag) = etag.as_ref() {
+            upload.header(reqwest::header::IF_MATCH, etag.clone())
+        } else {
+            upload
+        };
+        let send_res = upload.body(body.clone()).send().await;
+        match send_res {
+            Ok(response) => {
+                if response.status() == StatusCode::PRECONDITION_FAILED {
+                    return Err("This Drive file changed in another window or computer. Reopen the workspace before saving.".into());
+                }
+                match read_json::<File>(response, 32_000).await {
+                    Ok(file) => return file_id(&file.id),
+                    Err(err) if attempt == 0 && (err.contains("HTTPS") || err.contains("timed out")) => {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(_) if attempt == 0 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                continue;
+            }
+            Err(_) => return Err("Could not save the file to Google Drive.".into()),
+        }
     }
-    file_id(&read_json::<File>(response, 32_000).await?.id)
 }
 
 const WORKSPACE_LIMIT: usize = 24 * 1024 * 1024;
@@ -580,15 +597,26 @@ async fn private_file(
             return Err("Could not verify that the private file was moved into PostDove.")?;
         }
     }
-    let response = http
-        .get(format!("{FILES}/{id}"))
-        .bearer_auth(token)
-        .query(&[("alt", "media")])
-        .send()
-        .await
-        .map_err(|_| "Could not read the workspace from Google Drive.")?;
-    let etag = response.headers().get(reqwest::header::ETAG).cloned();
-    let bytes = read_body(response, WORKSPACE_LIMIT).await?;
+    let mut media_attempt = 0;
+    let (etag, bytes) = loop {
+        let response = http
+            .get(format!("{FILES}/{id}"))
+            .bearer_auth(token)
+            .query(&[("alt", "media")])
+            .send()
+            .await
+            .map_err(|_| "Could not read the workspace from Google Drive.")?;
+        let etag = response.headers().get(reqwest::header::ETAG).cloned();
+        match read_body(response, WORKSPACE_LIMIT).await {
+            Ok(bytes) => break (etag, bytes),
+            Err(err) if media_attempt == 0 && (err.contains("HTTPS") || err.contains("timed out")) => {
+                media_attempt += 1;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let digest = format!("{:x}", Sha256::digest(&bytes));
     let data = serde_json::from_slice(&bytes)
         .map_err(|_| "The PostDove file in Drive contains invalid JSON.")?;
@@ -645,7 +673,7 @@ pub async fn drive_load_workspace(
     let mut current = cloud.0.lock().await;
     let (account, _) = firebase.account().await?;
     let token = login.drive_token().await?;
-    let file = private_file(&client()?, &token, "workspace-v1").await?;
+    let file = private_file(&drive_client()?, &token, "workspace-v1").await?;
     let nonce = random_token()?;
     let (workspace, baseline) = if let Some(file) = file {
         let workspace = &file.data["workspace"];
@@ -689,31 +717,88 @@ pub async fn drive_save_workspace(
         .filter(|active| active.account == uid && active.nonce == session)
         .ok_or("This window is not connected to the current account's Drive workspace.")?;
     let token = login.drive_token().await?;
-    let http = client()?;
-    let file = private_file(&http, &token, "workspace-v1").await?;
-    let unchanged = match (&active.baseline, &file) {
-        (None, None) => true,
-        (Some((id, digest)), Some(file)) => id == &file.id && digest == &file.digest,
-        _ => false,
-    };
-    if !unchanged {
-        return Err(
-            "The Drive workspace changed in another window or computer. Reopen it before saving."
-                .into(),
-        );
-    }
+    let http = drive_client()?;
     let data = json!({"format":"postdove-workspace-v1","workspace":workspace});
-    if !file.as_ref().is_some_and(|file| file.data == data) {
-        let baseline = save_private_file(
-            &http,
-            &token,
-            "workspace-v1",
-            "PostDove Workspace.json",
-            file,
-            &data,
-        )
-        .await?;
-        active.baseline = Some(baseline);
+
+    // Fast path: when we already have a baseline (id, sha256), check remote metadata
+    // instead of downloading the entire multi-MB workspace JSON on every folder/request save.
+    let mut fast_saved = false;
+    if let Some((baseline_id, baseline_digest)) = active.baseline.as_ref() {
+        if let Ok(meta_res) = http
+            .get(format!("{FILES}/{baseline_id}"))
+            .bearer_auth(&token)
+            .query(&[("fields", "id,ownedByMe,shared,trashed,sha256Checksum")])
+            .send()
+            .await
+        {
+            if let Ok(meta) = read_json::<Value>(meta_res, 32_000).await {
+                if meta["trashed"] == false
+                    && meta["ownedByMe"] == true
+                    && meta["shared"] == false
+                {
+                    if let Some(remote_sha) = meta["sha256Checksum"].as_str() {
+                        if remote_sha != baseline_digest {
+                            return Err(
+                                "The Drive workspace changed in another window or computer. Reopen it before saving."
+                                    .into(),
+                            );
+                        }
+                        let content = serde_json::to_vec(&data)
+                            .map_err(|_| "Could not encode the Drive file.")?;
+                        if content.len() > WORKSPACE_LIMIT {
+                            return Err("The workspace exceeds the 24 MiB Google Drive limit in PostDove.".into());
+                        }
+                        let new_digest = format!("{:x}", Sha256::digest(&content));
+                        if &new_digest != baseline_digest {
+                            let metadata = json!({
+                                "name": "PostDove Workspace.json",
+                                "mimeType": "application/json",
+                                "appProperties": { "postdovePrivate": "workspace-v1" }
+                            });
+                            let id = upload_json(
+                                &http,
+                                &token,
+                                Method::PATCH,
+                                &format!("{UPLOAD}/{baseline_id}"),
+                                &metadata,
+                                &content,
+                                None,
+                            )
+                            .await?;
+                            active.baseline = Some((id, new_digest));
+                        }
+                        fast_saved = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !fast_saved {
+        let file = private_file(&http, &token, "workspace-v1").await?;
+        let unchanged = match (&active.baseline, &file) {
+            (None, None) => true,
+            (Some((id, digest)), Some(file)) => id == &file.id && digest == &file.digest,
+            _ => false,
+        };
+        if !unchanged {
+            return Err(
+                "The Drive workspace changed in another window or computer. Reopen it before saving."
+                    .into(),
+            );
+        }
+        if !file.as_ref().is_some_and(|file| file.data == data) {
+            let baseline = save_private_file(
+                &http,
+                &token,
+                "workspace-v1",
+                "PostDove Workspace.json",
+                file,
+                &data,
+            )
+            .await?;
+            active.baseline = Some(baseline);
+        }
     }
     if firebase
         .account()
@@ -1865,7 +1950,7 @@ pub async fn drive_share_media(
 ) -> Result<DriveSharedMedia, String> {
     let (mime, bytes) = parse_media_data_url(&data_url)?;
     let token = login.drive_token().await?;
-    let http = client()?;
+    let http = drive_client()?;
     let folder_id = evidence_folder(&http, &token).await?;
 
     let safe_name = name.trim();

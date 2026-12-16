@@ -21,7 +21,18 @@ pub(crate) fn client() -> Result<Client, String> {
     Client::builder()
         .user_agent("PostDove")
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|_| "Could not start the HTTPS client.".into())
+}
+
+pub(crate) fn drive_client() -> Result<Client, String> {
+    Client::builder()
+        .user_agent("PostDove")
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
         .build()
         .map_err(|_| "Could not start the HTTPS client.".into())
 }
@@ -57,11 +68,13 @@ pub(crate) async fn read_body(mut response: Response, limit: usize) -> Result<Ve
         return Err(format!("The service returned HTTP {code}."));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Could not read the HTTPS response.")?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            "The HTTPS request timed out while reading the response.".to_owned()
+        } else {
+            format!("Could not read the HTTPS response ({err}).")
+        }
+    })? {
         if chunk.len() > limit.saturating_sub(bytes.len()) {
             return Err("The response is too large.".into());
         }

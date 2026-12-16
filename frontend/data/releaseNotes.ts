@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.30',
+    title: 'Faster & More Reliable Google Drive Workspace Saves',
+    date: '2026-12-16',
+    summary: 'Fixed intermittent HTTPS response errors when creating folders or saving large workspaces to Google Drive by increasing Drive transfer timeouts, avoiding redundant full-file downloads, and adding transient retries.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Fixed "Could not save workspace: Could not read the HTTPS response" errors by using a dedicated 120s Drive HTTP client timeout and automatic retry on transient network/timeout errors.',
+      },
+      {
+        category: 'improved',
+        text: 'Optimized drive_save_workspace to verify remote sha256Checksum via metadata (~1 KB) instead of re-downloading the entire multi-MB workspace JSON on every folder or request change.',
+      },
+    ],
+  },
+  {
     version: '0.2.29',
     title: 'Duplicate Collection & Folder (UI + MCP)',
     date: '2026-12-16',
