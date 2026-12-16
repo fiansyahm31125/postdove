@@ -1,14 +1,17 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { type OperationResult } from './OperationResultDialog';
 import { executeDesktop } from '../main';
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   Ban,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardList,
   Clock,
   Columns2,
+  Copy,
   Download,
   ExternalLink,
   FileSpreadsheet,
@@ -163,7 +166,79 @@ export function TestRailView({
   const [runRoleFilter, setRunRoleFilter] = useState<string>('all');
   const [previewImage, setPreviewImage] = useState<TestEvidenceImage | null>(null);
   const [previewPair, setPreviewPair] = useState<{ before?: TestEvidenceImage; after?: TestEvidenceImage } | null>(null);
+  const [driveShareBusy, setDriveShareBusy] = useState(false);
+  const [copiedDriveLink, setCopiedDriveLink] = useState(false);
+  const [driveLinksById, setDriveLinksById] = useState<Record<string, string>>({});
   const previewDialog = useRef<HTMLDialogElement>(null);
+
+  const ensureMediaDriveLink = async (media: TestEvidenceImage): Promise<string> => {
+    const cached = media.driveUrl || driveLinksById[media.id];
+    if (cached) return cached;
+    if (!isTauri()) {
+      throw new Error('Google Drive upload is only available in PostDove Desktop.');
+    }
+    const res = await invoke<{ fileId: string; link: string }>('drive_share_media', {
+      name: media.name,
+      dataUrl: media.dataUrl,
+    });
+    const link = res.link;
+    setDriveLinksById((prev) => ({ ...prev, [media.id]: link }));
+    setPreviewImage((prev) => (prev && prev.id === media.id ? { ...prev, driveUrl: link } : prev));
+    setPreviewPair((prev) =>
+      prev
+        ? {
+            before: prev.before?.id === media.id ? { ...prev.before, driveUrl: link } : prev.before,
+            after: prev.after?.id === media.id ? { ...prev.after, driveUrl: link } : prev.after,
+          }
+        : prev
+    );
+    onChangeScenarios((prev) =>
+      prev.map((scn) => ({
+        ...scn,
+        ...(scn.evidenceImages?.some((img) => img.id === media.id)
+          ? {
+              evidenceImages: scn.evidenceImages.map((img) =>
+                img.id === media.id ? { ...img, driveUrl: link } : img
+              ),
+            }
+          : {}),
+        ...(scn.attachments?.some((att) => att.id === media.id)
+          ? {
+              attachments: scn.attachments.map((att) =>
+                att.id === media.id ? { ...att, driveUrl: link } : att
+              ),
+            }
+          : {}),
+      }))
+    );
+    return link;
+  };
+
+  const handleCopyDriveLink = async () => {
+    if (!previewImage || driveShareBusy) return;
+    setDriveShareBusy(true);
+    try {
+      let textToCopy = '';
+      if (previewPair?.before && previewPair?.after) {
+        const beforeLink = await ensureMediaDriveLink(previewPair.before);
+        const afterLink = await ensureMediaDriveLink(previewPair.after);
+        textToCopy = `Before: ${beforeLink}\nAfter: ${afterLink}`;
+      } else {
+        textToCopy = await ensureMediaDriveLink(previewImage);
+      }
+      await navigator.clipboard.writeText(textToCopy);
+      setCopiedDriveLink(true);
+      window.setTimeout(() => setCopiedDriveLink(false), 2000);
+    } catch (err) {
+      reportResult({
+        action: 'Copy Google Drive Link',
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setDriveShareBusy(false);
+    }
+  };
 
   const folderById = useMemo(() => new Map(folders.map((folder) => [folder.id, folder])), [folders]);
   const rootFolderId = useMemo(() => {
@@ -2732,6 +2807,22 @@ export function TestRailView({
                   <Download className="w-3 h-3" />
                   Download
                 </a>
+                <button
+                  type="button"
+                  disabled={driveShareBusy}
+                  onClick={() => void handleCopyDriveLink()}
+                  title="Upload to Google Drive (PostDove Evidence) & copy shareable link"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-ui-accent/40 bg-ui-accent/15 hover:bg-ui-accent/25 disabled:opacity-50 text-[11px] font-medium text-ui-accent cursor-pointer"
+                >
+                  {driveShareBusy ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : copiedDriveLink ? (
+                    <Check className="w-3 h-3 text-ui-green" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  {driveShareBusy ? 'Uploading...' : copiedDriveLink ? 'Copied Drive Link!' : 'Copy Drive Link'}
+                </button>
                 <button
                   type="button"
                   onClick={closeImagePreview}

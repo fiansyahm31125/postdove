@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.28',
+    title: 'Copy Google Drive Link for TestRail Media',
+    date: '2026-12-16',
+    summary: 'Added a Copy Drive Link button next to Download in the TestRail preview modal so screenshots and video recordings can be uploaded to Google Drive and shared with teammates.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added Copy Drive Link next to Download in the TestRail media preview modal — uploads the screenshot/video to My Drive/PostDove/PostDove Evidence, enables anyone-with-link read access, caches the link, and copies it to the clipboard.',
+      },
+    ],
+  },
+  {
     version: '0.2.27',
     title: 'Video Attachment Pop-up & Persistent Folder Expand State',
     date: '2026-12-15',

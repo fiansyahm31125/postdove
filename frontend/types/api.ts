@@ -182,6 +182,7 @@ export interface TestEvidenceImage {
   stage?: 'before' | 'after' | 'result';
   caption?: string;
   mediaType?: 'image' | 'video';
+  driveUrl?: string;
 }
 
 export interface TestScenarioAttachment {
@@ -193,6 +194,7 @@ export interface TestScenarioAttachment {
   mimeType?: string;
   sizeBytes?: number;
   addedAt: string;
+  driveUrl?: string;
 }
 
 export interface TestScenario {

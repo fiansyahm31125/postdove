@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use crate::online::{
     GoogleLogin, MAX_BYTES, client, decode_snapshot, google_client_id, loopback_request,
     random_token, read_body, read_json,
@@ -1799,6 +1800,135 @@ pub fn drive_open_in_browser(link: String) -> Result<(), String> {
         .map_err(|_| "Could not open Google Drive in the browser.".into())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveSharedMedia {
+    pub file_id: String,
+    pub link: String,
+}
+
+fn parse_media_data_url(data_url: &str) -> Result<(String, Vec<u8>), String> {
+    const MAX_SHARE_MEDIA_BYTES: usize = 20 * 1024 * 1024;
+    let rest = data_url
+        .strip_prefix("data:")
+        .ok_or_else(|| "Invalid media data URL.".to_owned())?;
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| "Malformed media data URL.".to_owned())?;
+    if !meta.ends_with(";base64") {
+        return Err("Only base64 media data URLs can be uploaded to Google Drive.".into());
+    }
+    let mime = meta
+        .strip_suffix(";base64")
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let bytes = STANDARD
+        .decode(payload.trim())
+        .map_err(|_| "Could not decode media bytes.".to_owned())?;
+    if bytes.len() > MAX_SHARE_MEDIA_BYTES {
+        return Err("Media exceeds the 20 MiB Drive upload limit.".into());
+    }
+    Ok((mime, bytes))
+}
+
+async fn evidence_folder(http: &Client, token: &str) -> Result<String, String> {
+    let root = file_id(&root_folder(http, token).await?)?;
+    let query = format!(
+        "trashed = false and '{root}' in parents and 'me' in owners and mimeType = 'application/vnd.google-apps.folder' and appProperties has {{ key='postdove' and value='evidence-v1' }}"
+    );
+    if let Some(folder) = find_file(http, token, &query).await? {
+        return file_id(&folder.id);
+    }
+    let response = http
+        .post(FILES)
+        .bearer_auth(token)
+        .query(&[("fields", "id")])
+        .json(&json!({
+            "name": "PostDove Evidence",
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [root],
+            "appProperties": { "postdove": "evidence-v1" }
+        }))
+        .send()
+        .await
+        .map_err(|_| "Could not create PostDove Evidence folder in Google Drive.")?;
+    file_id(&read_json::<File>(response, 32_000).await?.id)
+}
+
+#[tauri::command]
+pub async fn drive_share_media(
+    name: String,
+    data_url: String,
+    login: State<'_, GoogleLogin>,
+) -> Result<DriveSharedMedia, String> {
+    let (mime, bytes) = parse_media_data_url(&data_url)?;
+    let token = login.drive_token().await?;
+    let http = client()?;
+    let folder_id = evidence_folder(&http, &token).await?;
+
+    let safe_name = name.trim();
+    let file_name = if safe_name.is_empty() {
+        "postdove-evidence"
+    } else {
+        safe_name
+    };
+    let metadata = json!({
+        "name": file_name,
+        "mimeType": mime,
+        "parents": [folder_id]
+    });
+
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).map_err(|_| "Could not prepare the upload.")?;
+    let boundary = format!("postdove_media_{:x}", u128::from_be_bytes(entropy));
+    let mut body = format!(
+        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let upload_res = http
+        .post(UPLOAD)
+        .bearer_auth(&token)
+        .query(&[("uploadType", "multipart"), ("fields", "id")])
+        .header(
+            "Content-Type",
+            format!("multipart/related; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| "Could not upload evidence to Google Drive.")?;
+    let uploaded_id = file_id(&read_json::<File>(upload_res, 32_000).await?.id)?;
+
+    let perm_res = http
+        .post(format!("{FILES}/{uploaded_id}/permissions"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "type": "anyone",
+            "role": "reader"
+        }))
+        .send()
+        .await
+        .map_err(|_| "Uploaded file, but could not enable link sharing on Google Drive.")?;
+    if !perm_res.status().is_success() {
+        let status = perm_res.status();
+        let detail_bytes = read_body(perm_res, 8_000).await.unwrap_or_default();
+        let detail = String::from_utf8_lossy(&detail_bytes);
+        return Err(format!(
+            "Uploaded file, but Google Drive refused link sharing ({status}): {detail}"
+        ));
+    }
+
+    Ok(DriveSharedMedia {
+        link: format!("https://drive.google.com/file/d/{uploaded_id}/view"),
+        file_id: uploaded_id,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1985,5 +2115,14 @@ mod tests {
         assert_eq!(parsed["email"], "bob@example.com");
         assert_eq!(parsed["action"], "Edited GET \"List Orders\" (url)");
         assert_eq!(parsed["canOverwrite"], true);
+    }
+
+    #[test]
+    fn parse_media_data_url_extracts_mime_and_bytes() {
+        let (mime, bytes) = parse_media_data_url("data:video/webm;base64,GkXfo59ChoEB").unwrap();
+        assert_eq!(mime, "video/webm");
+        assert_eq!(bytes, vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01]);
+        assert!(parse_media_data_url("https://example.com/a.webm").is_err());
+        assert!(parse_media_data_url("data:text/plain,hello").is_err());
     }
 }
