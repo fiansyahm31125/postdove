@@ -629,6 +629,10 @@ export default function App({
         attachmentId?: string;
         environment?: ApiEnvironment;
         environmentId?: string;
+        setActive?: boolean;
+        nextActiveEnvId?: string;
+        testCase?: TestCase;
+        testCaseId?: string;
         key?: string;
         value?: string;
         isSecret?: boolean;
@@ -720,6 +724,14 @@ export default function App({
                 : f
             )
           );
+        } else if (payload.action === 'move_collection' && payload.folder) {
+          const moved = payload.folder;
+          markChange('Move folder via MCP');
+          setFolders((prev) =>
+            prev.map((f) =>
+              f.id === moved.id ? { ...f, desktopParent: moved.desktopParent ?? undefined } : f
+            )
+          );
         } else if (payload.action === 'duplicate_collection' && payload.clonedFolders?.length) {
           const clonedFolders = payload.clonedFolders;
           const clonedRequests = payload.clonedRequests ?? [];
@@ -762,6 +774,10 @@ export default function App({
           const created = payload.request;
           markChange('Create request via MCP');
           setRequests((prev) => (prev.some((r) => r.id === created.id) ? prev : [...prev, created]));
+        } else if (payload.action === 'duplicate_request' && payload.request) {
+          const duplicated = payload.request;
+          markChange('Duplicate request via MCP');
+          setRequests((prev) => (prev.some((r) => r.id === duplicated.id) ? prev : [...prev, duplicated]));
         } else if (payload.action === 'update_request' && payload.request) {
           const updated = payload.request;
           markChange('Update request via MCP');
@@ -784,6 +800,32 @@ export default function App({
           const created = payload.environment;
           markChange('Create environment via MCP');
           setEnvironments((prev) => (prev.some((e) => e.id === created.id) ? prev : [...prev, created]));
+        } else if (payload.action === 'update_environment' && payload.environment) {
+          const updated = payload.environment;
+          markChange('Update environment via MCP');
+          setEnvironments((prev) => prev.map((e) => (e.id === updated.id ? { ...e, ...updated } : e)));
+          if (payload.setActive) setActiveEnvId(updated.id);
+        } else if (payload.action === 'duplicate_environment' && payload.environment) {
+          const duplicated = payload.environment;
+          markChange('Duplicate environment via MCP');
+          setEnvironments((prev) => (prev.some((e) => e.id === duplicated.id) ? prev : [...prev, duplicated]));
+        } else if (payload.action === 'delete_environment' && payload.environmentId) {
+          const targetId = payload.environmentId;
+          markChange('Delete environment via MCP');
+          setEnvironments((prev) => prev.filter((e) => e.id !== targetId));
+          if (payload.nextActiveEnvId !== undefined) setActiveEnvId(payload.nextActiveEnvId);
+        } else if (payload.action === 'create_test_case' && payload.testCase) {
+          const created = payload.testCase;
+          markChange('Create test case via MCP');
+          setTestCases((prev) => (prev.some((tc) => tc.id === created.id) ? prev : [...prev, created]));
+        } else if (payload.action === 'update_test_case' && payload.testCase) {
+          const updated = payload.testCase;
+          markChange('Update test case via MCP');
+          setTestCases((prev) => prev.map((tc) => (tc.id === updated.id ? { ...tc, ...updated } : tc)));
+        } else if (payload.action === 'delete_test_case' && payload.testCaseId) {
+          const targetId = payload.testCaseId;
+          markChange('Delete test case via MCP');
+          setTestCases((prev) => prev.filter((tc) => tc.id !== targetId));
         } else if (
           payload.action === 'delete_environment_variable' &&
           payload.environmentId &&
@@ -1074,11 +1116,12 @@ export default function App({
           activeEnvId,
           activeRequestId,
           testScenarios,
+          testCases,
         },
       }).catch(() => {});
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [folders, requests, drafts, environments, activeEnvId, activeRequestId, testScenarios]);
+  }, [folders, requests, drafts, environments, activeEnvId, activeRequestId, testScenarios, testCases]);
 
   // Desktop -> Web Mode Mirror: push live workspace snapshot whenever Desktop state changes.
   useEffect(() => {

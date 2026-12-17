@@ -22,6 +22,7 @@ import {
   Link2,
   Loader2,
   Paperclip,
+  Pencil,
   Play,
   Plus,
   RotateCcw,
@@ -158,6 +159,14 @@ export function TestRailView({
   const [newCasePriority, setNewCasePriority] = useState<TestCase['priority']>('medium');
   const [newCaseRequestId, setNewCaseRequestId] = useState('');
   const [newCaseExpected, setNewCaseExpected] = useState('');
+  const [editingCaseId, setEditingCaseId] = useState<string | null>(null);
+  const [editCaseDraft, setEditCaseDraft] = useState<{
+    title: string;
+    priority: TestCase['priority'];
+    requestId: string;
+    preconditions: string;
+    expectedResult: string;
+  }>({ title: '', priority: 'medium', requestId: '', preconditions: '', expectedResult: '' });
 
   // Test Runs tab state
   const [activeRunId, setActiveRunId] = useState<string>(testRuns[0]?.id || '');
@@ -2608,6 +2617,100 @@ export function TestRailView({
                 <div className="space-y-1.5">
                   {folderCases.map((tc) => {
                     const linkedReq = requests.find((r) => r.id === tc.requestId);
+                    const isEditing = editingCaseId === tc.id;
+                    if (isEditing) {
+                      return (
+                        <form
+                          key={tc.id}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const trimmed = editCaseDraft.title.trim();
+                            if (!trimmed) return;
+                            onChangeTestCases((prev) =>
+                              prev.map((item) =>
+                                item.id === tc.id
+                                  ? {
+                                      ...item,
+                                      title: trimmed,
+                                      priority: editCaseDraft.priority,
+                                      requestId: editCaseDraft.requestId || undefined,
+                                      preconditions: editCaseDraft.preconditions.trim() || undefined,
+                                      expectedResult: editCaseDraft.expectedResult.trim() || undefined,
+                                    }
+                                  : item
+                              )
+                            );
+                            setEditingCaseId(null);
+                          }}
+                          className="p-3 rounded-[6px] border border-ui-accent/60 bg-ui-surface space-y-2"
+                        >
+                          <div className="grid grid-cols-1 md:grid-cols-[1.5fr_110px_1fr] gap-2">
+                            <input
+                              type="text"
+                              value={editCaseDraft.title}
+                              onChange={(e) => setEditCaseDraft((d) => ({ ...d, title: e.target.value }))}
+                              placeholder="Test case title..."
+                              className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[12px] text-ui-ink focus:outline-none focus:border-ui-accent"
+                            />
+                            <select
+                              value={editCaseDraft.priority}
+                              onChange={(e) =>
+                                setEditCaseDraft((d) => ({ ...d, priority: e.target.value as TestCase['priority'] }))
+                              }
+                              className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink focus:outline-none"
+                            >
+                              <option value="low">Low</option>
+                              <option value="medium">Medium</option>
+                              <option value="high">High</option>
+                              <option value="critical">Critical</option>
+                            </select>
+                            <select
+                              value={editCaseDraft.requestId}
+                              onChange={(e) => setEditCaseDraft((d) => ({ ...d, requestId: e.target.value }))}
+                              className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink focus:outline-none"
+                            >
+                              <option value="">(No linked endpoint)</option>
+                              {targetRequests.map((req) => (
+                                <option key={req.id} value={req.id}>
+                                  {req.method} {req.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              value={editCaseDraft.preconditions}
+                              onChange={(e) => setEditCaseDraft((d) => ({ ...d, preconditions: e.target.value }))}
+                              placeholder="Preconditions (optional)..."
+                              className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                            />
+                            <input
+                              type="text"
+                              value={editCaseDraft.expectedResult}
+                              onChange={(e) => setEditCaseDraft((d) => ({ ...d, expectedResult: e.target.value }))}
+                              placeholder="Expected result..."
+                              className="h-[28px] px-2 rounded border border-ui-border bg-ui-canvas text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                            />
+                          </div>
+                          <div className="flex justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingCaseId(null)}
+                              className="h-[26px] px-2.5 rounded border border-ui-border bg-ui-elevated text-[11px] text-ui-secondary hover:text-ui-ink cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="submit"
+                              className="h-[26px] px-3 rounded bg-ui-accent hover:bg-ui-accent-hover text-white text-[11px] font-semibold cursor-pointer"
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </form>
+                      );
+                    }
                     return (
                       <div
                         key={tc.id}
@@ -2620,7 +2723,7 @@ export function TestRailView({
                             </span>
                             <span className="text-[12.5px] font-medium text-ui-ink truncate">{tc.title}</span>
                           </div>
-                          {(tc.expectedResult || linkedReq) && (
+                          {(tc.preconditions || tc.expectedResult || linkedReq) && (
                             <div className="flex flex-wrap items-center gap-2 text-[11px] text-ui-secondary">
                               {linkedReq && (
                                 <button
@@ -2631,18 +2734,38 @@ export function TestRailView({
                                   {linkedReq.method} {linkedReq.name}
                                 </button>
                               )}
+                              {tc.preconditions && <span>· Pre: {tc.preconditions}</span>}
                               {tc.expectedResult && <span>· Expected: {tc.expectedResult}</span>}
                             </div>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          aria-label={`Delete test case ${tc.title}`}
-                          onClick={() => onChangeTestCases((prev) => prev.filter((item) => item.id !== tc.id))}
-                          className="p-1 text-ui-muted hover:text-ui-danger cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            aria-label={`Edit test case ${tc.title}`}
+                            onClick={() => {
+                              setEditingCaseId(tc.id);
+                              setEditCaseDraft({
+                                title: tc.title,
+                                priority: tc.priority,
+                                requestId: tc.requestId ?? '',
+                                preconditions: tc.preconditions ?? '',
+                                expectedResult: tc.expectedResult ?? '',
+                              });
+                            }}
+                            className="p-1 text-ui-muted hover:text-ui-ink cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete test case ${tc.title}`}
+                            onClick={() => onChangeTestCases((prev) => prev.filter((item) => item.id !== tc.id))}
+                            className="p-1 text-ui-muted hover:text-ui-danger cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     );
                   })}

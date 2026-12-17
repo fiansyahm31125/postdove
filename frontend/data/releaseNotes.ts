@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.32',
+    title: 'Complete CRUD Across UI, MCP (33 Tools) & Skills',
+    date: '2026-12-17',
+    summary: 'Completed missing CRUD operations in TestRail Test Cases UI, expanded the PostDove MCP Server to 33 full-CRUD tools across collections, requests, environments, scenarios, and test cases, and updated skill documentation.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added inline Edit/Update support for TestRail Test Cases (title, priority, linked endpoint, preconditions, expected result) in the Test Cases Repository.',
+      },
+      {
+        category: 'new',
+        text: 'Added 9 new MCP tools: move_collection, duplicate_request, update_environment, duplicate_environment, delete_environment, list_test_cases, create_test_case, update_test_case, and delete_test_case (33 total MCP tools).',
+      },
+      {
+        category: 'improved',
+        text: 'Extended MCP update_request to also edit folderId, query parameters, assertions, preRequestScript, and postRequestScript, and documented all CRUD tools in postdove-drive skill.',
+      },
+    ],
+  },
+  {
     version: '0.2.31',
     title: 'Automatic Google Drive Media Offloading (No More 24 MiB Workspace Limit)',
     date: '2026-12-16',

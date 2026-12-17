@@ -27,12 +27,17 @@ pub const DEFAULT_PORT: u16 = 46330;
 const WRITE_TOOLS: &[&str] = &[
     "create_collection",
     "rename_collection",
+    "move_collection",
     "duplicate_collection",
     "delete_collection",
     "create_request",
     "update_request",
+    "duplicate_request",
     "delete_request",
     "create_environment",
+    "update_environment",
+    "duplicate_environment",
+    "delete_environment",
     "set_environment_variable",
     "delete_environment_variable",
     "create_scenario",
@@ -42,6 +47,9 @@ const WRITE_TOOLS: &[&str] = &[
     "delete_scenario_image",
     "attach_scenario_attachment",
     "delete_scenario_attachment",
+    "create_test_case",
+    "update_test_case",
+    "delete_test_case",
 ];
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -129,6 +137,8 @@ pub struct WorkspaceSnapshot {
     pub active_request_id: Option<String>,
     #[serde(default)]
     pub test_scenarios: Vec<Value>,
+    #[serde(default)]
+    pub test_cases: Vec<Value>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1687,16 +1697,41 @@ impl Mcp {
                     "scenarios": items
                 }))
             }
+            "list_test_cases" => {
+                let section_filter = args.get("sectionId").and_then(Value::as_str);
+                let workspace = match self.workspace.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => return tool_error("Workspace unavailable".into()),
+                };
+                let items: Vec<Value> = workspace
+                    .test_cases
+                    .iter()
+                    .filter(|tc| match section_filter {
+                        Some(sid) => tc["sectionId"].as_str() == Some(sid),
+                        None => true,
+                    })
+                    .cloned()
+                    .collect();
+                tool_ok(json!({
+                    "count": items.len(),
+                    "testCases": items
+                }))
+            }
             "send_saved_request" => self.tool_send_saved_request(args).await,
             "send_http_request" => self.tool_send_http_request(args).await,
             "create_collection" => self.tool_create_collection(args),
             "rename_collection" => self.tool_rename_collection(args),
+            "move_collection" => self.tool_move_collection(args),
             "duplicate_collection" => self.tool_duplicate_collection(args),
             "delete_collection" => self.tool_delete_collection(args),
             "create_request" => self.tool_create_request(args),
             "update_request" => self.tool_update_request(args),
+            "duplicate_request" => self.tool_duplicate_request(args),
             "delete_request" => self.tool_delete_request(args),
             "create_environment" => self.tool_create_environment(args),
+            "update_environment" => self.tool_update_environment(args),
+            "duplicate_environment" => self.tool_duplicate_environment(args),
+            "delete_environment" => self.tool_delete_environment(args),
             "set_environment_variable" => self.tool_set_environment_variable(args),
             "delete_environment_variable" => self.tool_delete_environment_variable(args),
             "create_scenario" => self.tool_create_scenario(args),
@@ -1706,6 +1741,9 @@ impl Mcp {
             "delete_scenario_image" => self.tool_delete_scenario_image(args),
             "attach_scenario_attachment" => self.tool_attach_scenario_attachment(args),
             "delete_scenario_attachment" => self.tool_delete_scenario_attachment(args),
+            "create_test_case" => self.tool_create_test_case(args),
+            "update_test_case" => self.tool_update_test_case(args),
+            "delete_test_case" => self.tool_delete_test_case(args),
             _ => tool_error(format!("Unknown tool: {name}")),
         }
     }
@@ -2196,6 +2234,91 @@ impl Mcp {
             json!({ "action": "rename_collection", "folder": updated_obj }),
         );
         tool_ok(json!({ "updated": true, "collection": updated_obj }))
+    }
+
+    fn tool_move_collection(&self, args: Value) -> Value {
+        let Some(folder_id) = args
+            .get("folderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: folderId".into());
+        };
+        let new_parent = args
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned);
+
+        if new_parent.as_deref() == Some(folder_id) {
+            return tool_error("A folder cannot be moved inside itself.".into());
+        }
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+
+        let Some(target_idx) = guard
+            .folders
+            .iter()
+            .position(|f| f["id"].as_str() == Some(folder_id))
+        else {
+            return tool_error(format!("Collection or folder '{folder_id}' not found."));
+        };
+
+        if let Some(pid) = new_parent.as_deref() {
+            if !guard.folders.iter().any(|f| f["id"].as_str() == Some(pid)) {
+                return tool_error(format!("Target parent folder '{pid}' not found."));
+            }
+            // Prevent moving into a descendant (cycle check).
+            let mut cursor = Some(pid.to_owned());
+            let mut seen = HashSet::new();
+            while let Some(cur) = cursor {
+                if cur == folder_id {
+                    return tool_error("Cannot move a folder into its own descendant.".into());
+                }
+                if !seen.insert(cur.clone()) {
+                    break;
+                }
+                cursor = guard
+                    .folders
+                    .iter()
+                    .find(|f| f["id"].as_str() == Some(cur.as_str()))
+                    .and_then(|f| f["desktopParent"].as_str().map(ToOwned::to_owned));
+            }
+            let target_name = guard.folders[target_idx]["name"].as_str().unwrap_or("");
+            if target_name.contains('/') {
+                return tool_error("Folder names inside a parent cannot contain '/'.".into());
+            }
+            if guard.folders.iter().any(|f| {
+                f["id"].as_str() != Some(folder_id)
+                    && f["desktopParent"].as_str() == Some(pid)
+                    && f["name"].as_str() == Some(target_name)
+            }) {
+                return tool_error("Destination folder already has a subfolder with that name.".into());
+            }
+        }
+
+        let updated_obj = if let Some(obj) = guard.folders[target_idx].as_object_mut() {
+            if let Some(pid) = new_parent {
+                obj.insert("desktopParent".into(), Value::String(pid));
+            } else {
+                obj.remove("desktopParent");
+            }
+            Value::Object(obj.clone())
+        } else {
+            return tool_error("Invalid collection entry.".into());
+        };
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "move_collection", "folder": updated_obj }),
+        );
+        tool_ok(json!({ "moved": true, "collection": updated_obj }))
     }
 
     fn tool_duplicate_collection(&self, args: Value) -> Value {
@@ -3289,6 +3412,40 @@ impl Mcp {
                     .collect();
                 obj.insert("headers".into(), Value::Array(arr));
             }
+            if let Some(params) = args.get("parameters").and_then(Value::as_object) {
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                let arr = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, v))| {
+                        json!({
+                            "id": format!("prm_{seq}_{i}"),
+                            "key": k,
+                            "value": v.as_str().unwrap_or(""),
+                            "description": "",
+                            "enabled": true
+                        })
+                    })
+                    .collect();
+                obj.insert("parameters".into(), Value::Array(arr));
+            }
+            if let Some(folder_id) = args
+                .get("folderId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                obj.insert("folderId".into(), Value::String(folder_id.to_owned()));
+            }
+            if let Some(assertions) = args.get("assertions").and_then(Value::as_array) {
+                obj.insert("assertions".into(), Value::Array(assertions.clone()));
+            }
+            if let Some(pre) = args.get("preRequestScript").and_then(Value::as_str) {
+                obj.insert("preRequestScript".into(), Value::String(pre.to_owned()));
+            }
+            if let Some(post) = args.get("postRequestScript").and_then(Value::as_str) {
+                obj.insert("postRequestScript".into(), Value::String(post.to_owned()));
+            }
             updated_obj = Some(Value::Object(obj.clone()));
         }
         let Some(updated) = updated_obj else {
@@ -3523,6 +3680,367 @@ impl Mcp {
             "key": key
         }))
     }
+
+    fn tool_duplicate_request(&self, args: Value) -> Value {
+        let Some(request_id) = args
+            .get("requestId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: requestId".into());
+        };
+        let target_folder = args
+            .get("folderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned);
+        let custom_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(source) = guard
+            .requests
+            .iter()
+            .find(|r| r["id"].as_str() == Some(request_id))
+            .cloned()
+        else {
+            return tool_error(format!("Request '{request_id}' not found."));
+        };
+        let mut copy = source;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let new_id = generate_id("req", seq);
+        let orig_name = copy["name"].as_str().unwrap_or("Request").to_owned();
+        if let Some(obj) = copy.as_object_mut() {
+            obj.insert("id".into(), Value::String(new_id));
+            obj.insert(
+                "name".into(),
+                Value::String(custom_name.unwrap_or_else(|| format!("{orig_name} (Copy)"))),
+            );
+            if let Some(fid) = target_folder {
+                obj.insert("folderId".into(), Value::String(fid));
+            }
+        }
+        guard.requests.push(copy.clone());
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "duplicate_request", "request": copy }),
+        );
+        tool_ok(json!({ "duplicated": true, "request": copy }))
+    }
+
+    fn tool_update_environment(&self, args: Value) -> Value {
+        let Some(env_id) = args
+            .get("environmentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: environmentId".into());
+        };
+        let new_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        let new_desc = args.get("description").and_then(Value::as_str);
+        let set_active = args.get("setActive").and_then(Value::as_bool);
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(env) = guard
+            .environments
+            .iter_mut()
+            .find(|e| e["id"].as_str() == Some(env_id))
+        else {
+            return tool_error(format!("Environment '{env_id}' not found."));
+        };
+        let Some(obj) = env.as_object_mut() else {
+            return tool_error("Invalid environment entry.".into());
+        };
+        if let Some(name) = new_name {
+            obj.insert("name".into(), Value::String(name.to_owned()));
+        }
+        if let Some(desc) = new_desc {
+            obj.insert("description".into(), Value::String(desc.to_owned()));
+        }
+        let updated = Value::Object(obj.clone());
+        if set_active == Some(true) {
+            guard.active_env_id = env_id.to_owned();
+        }
+        let is_active = guard.active_env_id == env_id;
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "update_environment",
+                "environment": updated,
+                "setActive": set_active == Some(true)
+            }),
+        );
+        tool_ok(json!({ "updated": true, "active": is_active, "environment": updated }))
+    }
+
+    fn tool_duplicate_environment(&self, args: Value) -> Value {
+        let Some(env_id) = args
+            .get("environmentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: environmentId".into());
+        };
+        let custom_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(source) = guard
+            .environments
+            .iter()
+            .find(|e| e["id"].as_str() == Some(env_id))
+            .cloned()
+        else {
+            return tool_error(format!("Environment '{env_id}' not found."));
+        };
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let new_id = generate_id("env", seq);
+        let orig_name = source["name"].as_str().unwrap_or("Environment").to_owned();
+        let mut copy = source;
+        if let Some(obj) = copy.as_object_mut() {
+            obj.insert("id".into(), Value::String(new_id));
+            obj.insert(
+                "name".into(),
+                Value::String(custom_name.unwrap_or_else(|| format!("{orig_name} (Copy)"))),
+            );
+        }
+        guard.environments.push(copy.clone());
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "duplicate_environment", "environment": copy }),
+        );
+        tool_ok(json!({ "duplicated": true, "environment": copy }))
+    }
+
+    fn tool_delete_environment(&self, args: Value) -> Value {
+        let Some(env_id) = args
+            .get("environmentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: environmentId".into());
+        };
+
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let before = guard.environments.len();
+        guard
+            .environments
+            .retain(|e| e["id"].as_str() != Some(env_id));
+        if guard.environments.len() == before {
+            return tool_error(format!("Environment '{env_id}' not found."));
+        }
+        let next_active = if guard.active_env_id == env_id {
+            guard.active_env_id = guard
+                .environments
+                .first()
+                .and_then(|e| e["id"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            Some(guard.active_env_id.clone())
+        } else {
+            None
+        };
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({
+                "action": "delete_environment",
+                "environmentId": env_id,
+                "nextActiveEnvId": next_active
+            }),
+        );
+        tool_ok(json!({ "deleted": true, "environmentId": env_id, "nextActiveEnvId": next_active }))
+    }
+
+    fn tool_create_test_case(&self, args: Value) -> Value {
+        let Some(title) = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            return tool_error("Missing required argument: title".into());
+        };
+        let priority = match args
+            .get("priority")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("low") => "low",
+            Some("high") => "high",
+            Some("critical") => "critical",
+            _ => "medium",
+        };
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let section_id = args
+            .get("sectionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                guard
+                    .folders
+                    .first()
+                    .and_then(|f| f["id"].as_str().map(ToOwned::to_owned))
+            })
+            .unwrap_or_else(|| "global".to_owned());
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let tc_id = generate_id("tc", seq);
+        let mut tc_obj = json!({
+            "id": tc_id,
+            "sectionId": section_id,
+            "title": title,
+            "priority": priority
+        });
+        if let Some(obj) = tc_obj.as_object_mut() {
+            if let Some(pre) = args.get("preconditions").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("preconditions".into(), Value::String(pre.to_owned()));
+            }
+            if let Some(req_id) = args.get("requestId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("requestId".into(), Value::String(req_id.to_owned()));
+            }
+            if let Some(exp) = args.get("expectedResult").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("expectedResult".into(), Value::String(exp.to_owned()));
+            }
+        }
+        guard.test_cases.push(tc_obj.clone());
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "create_test_case", "testCase": tc_obj }),
+        );
+        tool_ok(json!({ "created": true, "testCase": tc_obj }))
+    }
+
+    fn tool_update_test_case(&self, args: Value) -> Value {
+        let Some(tc_id) = args
+            .get("testCaseId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: testCaseId".into());
+        };
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let Some(tc) = guard
+            .test_cases
+            .iter_mut()
+            .find(|c| c["id"].as_str() == Some(tc_id))
+        else {
+            return tool_error(format!("Test case '{tc_id}' not found."));
+        };
+        let Some(obj) = tc.as_object_mut() else {
+            return tool_error("Invalid test case entry.".into());
+        };
+        if let Some(title) = args.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("title".into(), Value::String(title.to_owned()));
+        }
+        if let Some(prio) = args.get("priority").and_then(Value::as_str).map(str::trim).map(str::to_ascii_lowercase) {
+            if matches!(prio.as_str(), "low" | "medium" | "high" | "critical") {
+                obj.insert("priority".into(), Value::String(prio));
+            }
+        }
+        if let Some(sec) = args.get("sectionId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("sectionId".into(), Value::String(sec.to_owned()));
+        }
+        for (arg_k, field_k) in [
+            ("preconditions", "preconditions"),
+            ("requestId", "requestId"),
+            ("expectedResult", "expectedResult"),
+        ] {
+            if let Some(val) = args.get(arg_k).and_then(Value::as_str).map(str::trim) {
+                if val.is_empty() {
+                    obj.remove(field_k);
+                } else {
+                    obj.insert(field_k.into(), Value::String(val.to_owned()));
+                }
+            }
+        }
+        let updated = Value::Object(obj.clone());
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "update_test_case", "testCase": updated }),
+        );
+        tool_ok(json!({ "updated": true, "testCase": updated }))
+    }
+
+    fn tool_delete_test_case(&self, args: Value) -> Value {
+        let Some(tc_id) = args
+            .get("testCaseId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return tool_error("Missing required argument: testCaseId".into());
+        };
+        let mut guard = match self.workspace.write() {
+            Ok(g) => g,
+            Err(_) => return tool_error("Workspace unavailable".into()),
+        };
+        let before = guard.test_cases.len();
+        guard
+            .test_cases
+            .retain(|c| c["id"].as_str() != Some(tc_id));
+        if guard.test_cases.len() == before {
+            return tool_error(format!("Test case '{tc_id}' not found."));
+        }
+        drop(guard);
+
+        self.emit_event(
+            "mcp://workspace-mutated",
+            json!({ "action": "delete_test_case", "testCaseId": tc_id }),
+        );
+        tool_ok(json!({ "deleted": true, "testCaseId": tc_id }))
+    }
 }
 
 fn build_environment_list(
@@ -3677,6 +4195,18 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
             "annotations": { "readOnlyHint": true }
         }),
         json!({
+            "name": "list_test_cases",
+            "description": "List TestRail test cases (title, priority, preconditions, expectedResult, linked requestId) in PostDove.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "sectionId": { "type": "string", "description": "Optional collection/folder section ID filter." }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
             "name": "send_saved_request",
             "description": "Execute a saved PostDove request using the active (or specified) environment and collection variables, recording the call in History.",
             "inputSchema": {
@@ -3773,6 +4303,20 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false }
             }),
             json!({
+                "name": "move_collection",
+                "description": "Move a collection or subfolder into another parent folder (or omit parentId to promote it to a top-level collection).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["folderId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "folderId": { "type": "string", "description": "Collection or folder ID to move." },
+                        "parentId": { "type": "string", "description": "Destination parent folder ID (omit or empty to move to root)." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
                 "name": "delete_collection",
                 "description": "Delete an existing collection or subfolder (and all nested subfolders, requests, and scenarios inside it) in PostDove.",
                 "inputSchema": {
@@ -3806,7 +4350,7 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
             }),
             json!({
                 "name": "update_request",
-                "description": "Update an existing saved request in PostDove.",
+                "description": "Update an existing saved request in PostDove (name, method, url, folderId, headers, parameters, body, assertions, scripts).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["requestId"],
@@ -3816,9 +4360,29 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                         "name": { "type": "string" },
                         "method": { "type": "string" },
                         "url": { "type": "string" },
+                        "folderId": { "type": "string", "description": "Move request to another collection/folder ID." },
                         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "parameters": { "type": "object", "additionalProperties": { "type": "string" } },
                         "bodyMode": { "type": "string", "enum": ["none", "json", "xml", "raw"] },
-                        "body": { "type": "string" }
+                        "body": { "type": "string" },
+                        "assertions": { "type": "array", "items": { "type": "object" } },
+                        "preRequestScript": { "type": "string" },
+                        "postRequestScript": { "type": "string" }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "duplicate_request",
+                "description": "Duplicate an existing saved request into the same or another collection/folder.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["requestId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "requestId": { "type": "string", "description": "Request ID from list_requests." },
+                        "folderId": { "type": "string", "description": "Optional target collection/folder ID." },
+                        "name": { "type": "string", "description": "Optional custom name for the copy." }
                     }
                 },
                 "annotations": { "readOnlyHint": false }
@@ -3850,6 +4414,49 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                     }
                 },
                 "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "update_environment",
+                "description": "Rename an environment, update its description, or switch the active environment.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["environmentId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "environmentId": { "type": "string", "description": "Environment ID from list_environments." },
+                        "name": { "type": "string", "description": "New environment name." },
+                        "description": { "type": "string", "description": "New description." },
+                        "setActive": { "type": "boolean", "description": "Set this environment as active." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "duplicate_environment",
+                "description": "Duplicate an existing environment and all of its variables.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["environmentId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "environmentId": { "type": "string", "description": "Environment ID from list_environments." },
+                        "name": { "type": "string", "description": "Optional custom name for the duplicated environment." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "delete_environment",
+                "description": "Delete an environment from PostDove.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["environmentId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "environmentId": { "type": "string", "description": "Environment ID to delete." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
             }),
             json!({
                 "name": "set_environment_variable",
@@ -4010,6 +4617,56 @@ fn tool_definitions(disabled_tools: &[String]) -> Vec<Value> {
                     "properties": {
                         "scenarioId": { "type": "string", "description": "Target scenario ID from list_scenarios." },
                         "attachmentId": { "type": "string", "description": "Attachment ID to remove." }
+                    }
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            }),
+            json!({
+                "name": "create_test_case",
+                "description": "Create a TestRail test case (title, priority, preconditions, expectedResult, linked requestId).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["title"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "title": { "type": "string" },
+                        "sectionId": { "type": "string", "description": "Collection/folder section ID." },
+                        "priority": { "type": "string", "enum": ["low", "medium", "high", "critical"], "default": "medium" },
+                        "requestId": { "type": "string", "description": "Optional linked request ID." },
+                        "preconditions": { "type": "string" },
+                        "expectedResult": { "type": "string" }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "update_test_case",
+                "description": "Update an existing TestRail test case.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["testCaseId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "testCaseId": { "type": "string" },
+                        "title": { "type": "string" },
+                        "sectionId": { "type": "string" },
+                        "priority": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+                        "requestId": { "type": "string" },
+                        "preconditions": { "type": "string" },
+                        "expectedResult": { "type": "string" }
+                    }
+                },
+                "annotations": { "readOnlyHint": false }
+            }),
+            json!({
+                "name": "delete_test_case",
+                "description": "Delete a TestRail test case.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["testCaseId"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "testCaseId": { "type": "string" }
                     }
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": true }
@@ -4330,7 +4987,7 @@ mod tests {
         // Self-test performs initialize + tools/list with auth.
         let self_test = mcp.self_test().await.unwrap();
         assert!(self_test.ok);
-        assert_eq!(self_test.tool_count, 7);
+        assert_eq!(self_test.tool_count, 8);
 
         // list_environments masks secret variables by default.
         let env_call = client
@@ -5079,6 +5736,227 @@ mod tests {
             .unwrap()
             .to_owned();
 
+        // duplicate_request
+        let dup_req = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1421,
+                "method": "tools/call",
+                "params": {
+                    "name": "duplicate_request",
+                    "arguments": { "requestId": temp_req_id, "name": "TempReq Copy" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(dup_req["result"]["isError"], false, "dup_req={dup_req}");
+        assert_eq!(dup_req["result"]["structuredContent"]["request"]["name"], "TempReq Copy");
+
+        // move_collection (promote subfolder to root)
+        let moved_col = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1422,
+                "method": "tools/call",
+                "params": {
+                    "name": "move_collection",
+                    "arguments": { "folderId": temp_sub_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(moved_col["result"]["isError"], false, "moved_col={moved_col}");
+        assert!(moved_col["result"]["structuredContent"]["collection"].get("desktopParent").is_none());
+
+        // Move back inside temp_col_id so duplicate_collection still sees 2 folders
+        let moved_back = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1423,
+                "method": "tools/call",
+                "params": {
+                    "name": "move_collection",
+                    "arguments": { "folderId": temp_sub_id, "parentId": temp_col_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(moved_back["result"]["isError"], false, "moved_back={moved_back}");
+
+        // update_environment, duplicate_environment, delete_environment
+        let upd_env = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14241,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_environment",
+                    "arguments": { "environmentId": new_env_id, "name": "Staging v2", "setActive": true }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(upd_env["result"]["isError"], false, "upd_env={upd_env}");
+        assert_eq!(upd_env["result"]["structuredContent"]["environment"]["name"], "Staging v2");
+
+        let dup_env = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14242,
+                "method": "tools/call",
+                "params": {
+                    "name": "duplicate_environment",
+                    "arguments": { "environmentId": new_env_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(dup_env["result"]["isError"], false, "dup_env={dup_env}");
+        let dup_env_id = dup_env["result"]["structuredContent"]["environment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let del_env = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14243,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_environment",
+                    "arguments": { "environmentId": dup_env_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(del_env["result"]["isError"], false, "del_env={del_env}");
+
+        // Test Cases CRUD (create_test_case, list_test_cases, update_test_case, delete_test_case)
+        let created_tc = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14244,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_test_case",
+                    "arguments": {
+                        "title": "Verify 200 OK",
+                        "sectionId": temp_col_id,
+                        "priority": "high",
+                        "expectedResult": "Status 200"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(created_tc["result"]["isError"], false, "created_tc={created_tc}");
+        let tc_id = created_tc["result"]["structuredContent"]["testCase"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let listed_tc = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14245,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_test_cases",
+                    "arguments": { "sectionId": temp_col_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(listed_tc["result"]["structuredContent"]["count"], 1);
+
+        let updated_tc = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14246,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_test_case",
+                    "arguments": { "testCaseId": tc_id, "priority": "critical" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(updated_tc["result"]["structuredContent"]["testCase"]["priority"], "critical");
+
+        let del_tc = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14247,
+                "method": "tools/call",
+                "params": {
+                    "name": "delete_test_case",
+                    "arguments": { "testCaseId": tc_id }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(del_tc["result"]["isError"], false, "del_tc={del_tc}");
+
         let del_req = client
             .post(&endpoint)
             .bearer_auth(&token)
@@ -5166,7 +6044,7 @@ mod tests {
         assert!(toggled.allow_write);
 
         let after_toggle_test = mcp.self_test().await.unwrap();
-        assert_eq!(after_toggle_test.tool_count, 23);
+        assert_eq!(after_toggle_test.tool_count, 32);
 
         let disabled_call = client
             .post(&endpoint)
