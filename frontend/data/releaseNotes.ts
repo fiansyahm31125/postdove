@@ -14,6 +14,62 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.41',
+    title: 'Stay Signed In & Correct Environment Labels',
+    date: '2026-12-18',
+    summary: 'PostDove remembers your sign-in after a restart, shows the environment you actually picked, and fixes a round of small state bugs across the app.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'PostDove now keeps you signed in after you close and reopen it. The saved session was being blocked at startup, so you were asked to sign in every time.',
+      },
+      {
+        category: 'fixed',
+        text: 'If Google Drive access expired, the sign-in screen now reconnects Google Drive instead of retrying a load that could never succeed.',
+      },
+      {
+        category: 'fixed',
+        text: 'The environment button and status bar show the environment you selected. A collection variable profile is shown next to it (for example "Staging EU-West · Local") instead of replacing its name.',
+      },
+      {
+        category: 'fixed',
+        text: 'Closing the window saves your latest changes first, so a just-switched environment or edit is no longer lost.',
+      },
+      {
+        category: 'fixed',
+        text: 'History records the selected environment, and the Environments screen marks the same environment as active as the header does.',
+      },
+      {
+        category: 'fixed',
+        text: 'Scripts that set environment variables no longer copy scenario test data (such as emails and passwords) into the environment.',
+      },
+      {
+        category: 'fixed',
+        text: 'The URL preview, code snippet and script test use the selected scenario, matching what Send actually does.',
+      },
+      {
+        category: 'fixed',
+        text: 'Runner: the report header shows a proper separator, and post-request scripts can use pm.sendRequest like in the Workbench.',
+      },
+      {
+        category: 'fixed',
+        text: 'MCP no longer shows a fake token before the server starts, and signing out clears the workspace that MCP clients can read.',
+      },
+      {
+        category: 'fixed',
+        text: '"Copied" only appears when copying actually succeeded. The TestRail import box starts empty instead of with demo rows.',
+      },
+      {
+        category: 'improved',
+        text: 'Sidebar width, sidebar visibility and the request/response split are remembered between launches.',
+      },
+      {
+        category: 'improved',
+        text: 'Shortcut hints show Ctrl on Windows and Linux. "Open in Workbench" is disabled for history entries whose request was deleted.',
+      },
+    ],
+  },
+  {
     version: '0.2.40',
     title: 'Shared Collections Open Instantly',
     date: '2026-12-17',

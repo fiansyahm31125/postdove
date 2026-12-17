@@ -307,7 +307,11 @@ fn save_persisted_session(app: &AppHandle, session: &PersistedAuthSession) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(bytes) = serde_json::to_vec(session) {
-        let _ = std::fs::write(path, bytes);
+        // Write then rename, so a crash mid-write never leaves a broken session file.
+        let temp = path.with_extension("json.tmp");
+        if std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
     }
 }
 
@@ -431,6 +435,12 @@ pub async fn google_logout(
     crate::lan::lan_host_stop(lan).await?;
     if let Some(web_mode) = app.try_state::<std::sync::Arc<crate::web_mode::WebModeManager>>() {
         web_mode.sync_workspace(None);
+    }
+    if let Some(mcp) = app.try_state::<std::sync::Arc<crate::mcp::Mcp>>() {
+        mcp.set_workspace(crate::mcp::WorkspaceSnapshot::default());
+    }
+    if let Some(cache) = app.try_state::<crate::drive::DriveMediaCache>() {
+        cache.clear().await;
     }
     *login.drive.lock().await = None;
     *login.profile.lock().await = None;
@@ -786,6 +796,9 @@ fn is_revoked_token_error(err: &str) -> bool {
         || lower.contains("token_expired")
         || lower.contains("user_disabled")
         || lower.contains("user_not_found")
+        || lower.contains("invalid_refresh_token")
+        || lower.contains("missing_refresh_token")
+        || lower.contains("project_number_mismatch")
 }
 
 #[tauri::command]

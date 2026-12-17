@@ -482,7 +482,10 @@ fn main() {
             Ok(())
         })
         .invoke_handler(move |call| {
-            if call.message.command() != "google_login"
+            if !matches!(
+                call.message.command(),
+                "google_login" | "google_restore_session" | "fetch_release_notes"
+            )
                 && !call.message.webview_ref().state::<firebase::Firebase>().signed_in()
             {
                 call.resolver.reject("Sign in to PostDove first.");

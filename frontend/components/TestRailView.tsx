@@ -152,9 +152,7 @@ export function TestRailView({
 
   // Scenarios & Cases tab state
   const [importOpen, setImportOpen] = useState(false);
-  const [importText, setImportText] = useState(
-    'name,role,email,password,expectedStatus\nAdmin Valid,admin,admin@demo.com,Secret123!,200\nStaff Forbidden,staff,staff@demo.com,Staff123!,403\nWrong Password,admin,admin@demo.com,wrongpass,401'
-  );
+  const [importText, setImportText] = useState('');
   const [newCaseTitle, setNewCaseTitle] = useState('');
   const [newCasePriority, setNewCasePriority] = useState<TestCase['priority']>('medium');
   const [newCaseRequestId, setNewCaseRequestId] = useState('');
@@ -1759,6 +1757,7 @@ export function TestRailView({
                     rows={5}
                     value={importText}
                     onChange={(e) => setImportText(e.target.value)}
+                    placeholder={'name,role,email,password,expectedStatus\nAdmin Valid,admin,admin@example.com,Secret123!,200\nWrong Password,admin,admin@example.com,wrongpass,401'}
                     className="w-full rounded border border-ui-border bg-ui-canvas p-2 font-mono text-[11.5px] text-ui-ink focus:outline-none focus:border-ui-accent"
                   />
                   <div className="flex justify-end gap-2">

@@ -138,17 +138,22 @@ export function McpView({
   const activePort = status?.port ?? status?.preferredPort ?? 46330;
   const endpointUrl = status?.endpointUrl ?? `http://127.0.0.1:${activePort}/mcp`;
   const sseUrl = status?.sseUrl ?? `http://127.0.0.1:${activePort}/sse`;
-  const tokenValue = status?.token || 'pd_mcp_generate_on_start';
+  // The token exists only once the server has started; never show a fake one that
+  // users could copy into a client and get auth failures.
+  const hasToken = Boolean(status?.token);
+  const tokenValue = status?.token || '<start the server to get a token>';
   const requireAuth = status?.requireAuth ?? true;
   const running = Boolean(status?.running);
   const allowWrite = Boolean(status?.allowWrite);
 
   function copyText(key: string, text: string) {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedKey(key);
-    window.setTimeout(() => {
-      setCopiedKey((curr) => (curr === key ? null : curr));
-    }, 1800);
+    if (!navigator.clipboard) return;
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((curr) => (curr === key ? null : curr));
+      }, 1800);
+    }, () => setCopiedKey(null));
   }
 
   const configSnippet = useMemo(() => {
@@ -480,7 +485,7 @@ curl.exe -s -X POST ${endpointUrl} \\
                 </div>
                 <div className="flex items-center gap-1.5">
                   <input
-                    type={showToken ? 'text' : 'password'}
+                    type={showToken || !hasToken ? 'text' : 'password'}
                     readOnly
                     value={tokenValue}
                     className="flex-1 min-w-0 h-[32px] px-2.5 rounded-[4px] bg-ui-canvas border border-ui-border font-mono text-[12px] text-ui-ink"
@@ -496,7 +501,9 @@ curl.exe -s -X POST ${endpointUrl} \\
                   <button
                     type="button"
                     onClick={() => copyText('token', tokenValue)}
-                    className="h-[32px] px-2.5 inline-flex items-center gap-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] cursor-pointer"
+                    disabled={!hasToken}
+                    title={hasToken ? 'Copy token' : 'Start the server to generate a token'}
+                    className="disabled:opacity-40 disabled:cursor-not-allowed h-[32px] px-2.5 inline-flex items-center gap-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] cursor-pointer"
                   >
                     {copiedKey === 'token' ? <Check className="w-3.5 h-3.5 text-ui-green" /> : <Copy className="w-3.5 h-3.5" />}
                   </button>

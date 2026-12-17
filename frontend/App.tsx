@@ -3,6 +3,7 @@ import { CollectionVariablesDialog } from './components/CollectionVariablesDialo
 import { VariableEditor, VariableValue } from './components/VariableEditor';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { LanPanel, type LanStatus, type OnlineRequestConfig, type SharedSnapshot } from './components/LanPanel';
 import { OnlinePanel, type InvitationSnapshot, type OnlineInvitation, type OnlinePairing } from './components/OnlinePanel';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -112,6 +113,7 @@ import {
   webReadSharedSnapshot,
   webSaveSharedRequest,
 } from './webDrive';
+import { ENTER_KEY, MOD_KEY } from './utils/shortcuts';
 
 type VariableEdit = {
   name: string;
@@ -130,6 +132,27 @@ type AppNotification = {
   read: boolean;
   requestId?: string;
 };
+
+const LAYOUT_KEY = 'postdove.layout.v1';
+
+function readSavedLayout(): { sidebarOpen: boolean; sidebarWidth: number; splitOrientation: SplitOrientation; splitRatio: number } {
+  const fallback = { sidebarOpen: true, sidebarWidth: 258, splitOrientation: 'horizontal' as SplitOrientation, splitRatio: 0.5 };
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? 'null') as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object') return fallback;
+    return {
+      sidebarOpen: typeof raw.sidebarOpen === 'boolean' ? raw.sidebarOpen : fallback.sidebarOpen,
+      sidebarWidth: typeof raw.sidebarWidth === 'number' && raw.sidebarWidth >= 180 && raw.sidebarWidth <= 640
+        ? raw.sidebarWidth : fallback.sidebarWidth,
+      splitOrientation: raw.splitOrientation === 'vertical' || raw.splitOrientation === 'horizontal'
+        ? raw.splitOrientation : fallback.splitOrientation,
+      splitRatio: typeof raw.splitRatio === 'number' && raw.splitRatio >= 0.15 && raw.splitRatio <= 0.85
+        ? raw.splitRatio : fallback.splitRatio,
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 function enabledVariable(variables: EnvironmentVariable[] | undefined, name: string) {
   return variables?.findLast(variable => variable.enabled && variable.key.trim() === name);
@@ -286,11 +309,22 @@ export default function App({
   const [loadingRequestId, setLoadingRequestId] = useState<string | null>(null);
 
   // Layout & responsive state
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const savedLayout = useMemo(readSavedLayout, []);
+  const [sidebarOpen, setSidebarOpen] = useState(savedLayout.sidebarOpen);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState(258);
-  const [splitOrientation, setSplitOrientation] = useState<SplitOrientation>('horizontal');
-  const [splitRatio, setSplitRatio] = useState(0.5);
+  const [sidebarWidth, setSidebarWidth] = useState(savedLayout.sidebarWidth);
+  const [splitOrientation, setSplitOrientation] = useState<SplitOrientation>(savedLayout.splitOrientation);
+  const [splitRatio, setSplitRatio] = useState(savedLayout.splitRatio);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(LAYOUT_KEY, JSON.stringify({ sidebarOpen, sidebarWidth, splitOrientation, splitRatio }));
+      } catch {
+        // storage full or blocked: layout simply isn't remembered
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [sidebarOpen, sidebarWidth, splitOrientation, splitRatio]);
   const [isCompactViewport, setIsCompactViewport] = useState(
     typeof window !== 'undefined' ? window.innerWidth < 1024 : false
   );
@@ -1061,6 +1095,27 @@ export default function App({
     await saveQueue.current;
   }, [enqueueSave]);
 
+  // Closing the window must not drop the last few seconds of edits (a save
+  // waits 350 ms and then uploads): flush, with a cap so closing never hangs.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void getCurrentWindow().onCloseRequested(async () => {
+      await Promise.race([
+        flushWorkspaceSave().catch(() => undefined),
+        new Promise(resolve => window.setTimeout(resolve, 6000)),
+      ]);
+    }).then(stop => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [flushWorkspaceSave]);
+
   const workspaceOpened = useRef(false);
   useEffect(() => {
     const state: StudioWorkspace = {
@@ -1425,6 +1480,10 @@ export default function App({
     () => workbenchScenarios.find((s) => s.id === activeScenarioId),
     [workbenchScenarios, activeScenarioId]
   );
+  const scenarioActiveEnv = useMemo(
+    () => mergeScenarioEnvironment(activeEnv, activeScenario),
+    [activeEnv, activeScenario]
+  );
 
   const displayedEnv = activeScreen === 'workbench' && activeRequest
     ? environmentForRequest(
@@ -1432,6 +1491,12 @@ export default function App({
         mergeScenarioEnvironment(activeEnv, activeScenario)
       )
     : activeEnv;
+  // The header and status bar name the environment the user picked; a collection
+  // profile that layers variables on top is shown next to it, never instead of it.
+  const activeProfileName = activeScreen === 'workbench' ? activeRequest?.collectionProfile : undefined;
+  const envLabelTitle = activeProfileName
+    ? `Environment: ${activeEnv?.name ?? 'none'} · Collection profile: ${activeProfileName}`
+    : `Environment: ${activeEnv?.name ?? 'none'}`;
 
   const activeFolder = useMemo(
     () => folders.find((f) => f.id === activeRequest?.folderId) ?? onlineSnapshot?.folders.find(f => f.id === activeRequest?.folderId) ?? null,
@@ -1544,8 +1609,11 @@ export default function App({
     if (!activeRequest) return null;
     const vars = extractTemplateVariables(activeRequest.url);
     if (vars.length === 0) return null;
-    return resolveRequestPayload(activeRequest, activeEnv).url;
-  }, [activeRequest, activeEnv]);
+    return resolveRequestPayload(
+      applyScenarioToRequest(activeRequest, activeScenario),
+      mergeScenarioEnvironment(activeEnv, activeScenario),
+    ).url;
+  }, [activeRequest, activeEnv, activeScenario]);
 
   const handleSelectRequest = useCallback((id: string) => {
     setActiveRequestId(id);
@@ -2173,15 +2241,22 @@ export default function App({
             };
           }
           if (!baseEnv) throw new Error('Select an active environment before setting variables.');
-          const variables = [...baseEnv.variables];
-          for (const [key, value] of changes) {
-            const index = variables.findIndex(variable => variable.key === key && variable.enabled);
-            if (index >= 0) variables[index] = { ...variables[index], currentValue: value };
-            else variables.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
-          }
+          const applyChanges = (source: EnvironmentVariable[]) => {
+            const next = [...source];
+            for (const [key, value] of changes) {
+              const index = next.findIndex(variable => variable.key === key && variable.enabled);
+              if (index >= 0) next[index] = { ...next[index], currentValue: value };
+              else next.push({ id: uid('var'), key, initialValue: '', currentValue: value, enabled: true, isSecret: false });
+            }
+            return next;
+          };
           markChange('Update environment from script');
-          setEnvironments(current => current.map(environment => environment.id === baseEnv.id ? { ...environment, variables } : environment));
-          return { request: currentRequest, env: { ...baseEnv, variables } };
+          // baseEnv may carry scenario overrides (test data, credentials): only the
+          // keys the script set are written to the stored environment.
+          setEnvironments(current => current.map(environment => environment.id === baseEnv.id
+            ? { ...environment, variables: applyChanges(environment.variables) }
+            : environment));
+          return { request: currentRequest, env: { ...baseEnv, variables: applyChanges(baseEnv.variables) } };
         };
 
         const scriptHttpBridge = async (httpReq: { method: string; url: string; headers: Record<string, string>; body: string }) => {
@@ -2321,7 +2396,7 @@ export default function App({
             requestHeaders: resolved.headers,
             requestBody: resolved.body,
             response: apiResponse,
-            environmentName: environmentForRequest(reqToRun, activeEnv)?.name || 'None',
+            environmentName: [activeEnv?.name, reqToRun.collectionProfile].filter(Boolean).join(' · ') || 'None',
           },
           ...prev.slice(0, 59),
         ]);
@@ -2602,7 +2677,7 @@ export default function App({
           >
             <Search className="w-3.5 h-3.5 text-ui-muted" />
             <span>Search</span>
-            <kbd className="font-mono text-[10px] text-ui-muted pl-1.5">⌘K</kbd>
+            <kbd className="font-mono text-[10px] text-ui-muted pl-1.5">{MOD_KEY}K</kbd>
           </button>
 
           {/* Environment Dropdown */}
@@ -2610,10 +2685,14 @@ export default function App({
             <button
               type="button"
               onClick={() => setEnvMenuOpen((o) => !o)}
+              title={envLabelTitle}
               className="inline-flex items-center gap-2 h-[28px] px-2.5 bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-[12px] font-medium text-ui-ink transition-colors cursor-pointer whitespace-nowrap"
             >
               <Globe className="w-3.5 h-3.5 text-ui-green" />
-              <span className="max-w-[140px] truncate">{displayedEnv?.name || 'No Env'}</span>
+              <span className="max-w-[140px] truncate">{activeEnv?.name || 'No Env'}</span>
+              {activeProfileName && (
+                <span className="max-w-[80px] truncate text-[11px] font-normal text-ui-muted">· {activeProfileName}</span>
+              )}
               <ChevronDown className="w-3.5 h-3.5 text-ui-secondary" />
             </button>
 
@@ -2639,14 +2718,14 @@ export default function App({
                     >
                       <span
                         className={
-                          env.id === displayedEnv?.id
+                          env.id === activeEnv?.id
                             ? 'text-ui-ink font-medium'
                             : 'text-ui-secondary'
                         }
                       >
                         {env.name}
                       </span>
-                      {env.id === displayedEnv?.id && (
+                      {env.id === activeEnv?.id && (
                         <Check className="w-3.5 h-3.5 text-ui-accent" />
                       )}
                     </button>
@@ -3302,7 +3381,7 @@ export default function App({
                         type="button"
                         onClick={handleSaveRequest}
                         disabled={!isDirtyActive}
-                        title="Save changes (⌘S)"
+                        title={`Save changes (${MOD_KEY}S)`}
                         className="h-[36px] px-3 inline-flex items-center gap-1.5 bg-ui-elevated hover:bg-ui-hover disabled:opacity-45 disabled:cursor-not-allowed border border-ui-border rounded-[4px] text-[12px] font-medium text-ui-ink transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <Save className="w-3.5 h-3.5 text-ui-secondary" /> Save
@@ -3312,7 +3391,7 @@ export default function App({
                         type="button"
                         onClick={() => executeRequest(activeRequest)}
                         disabled={isSendingActive}
-                        title="Send HTTP Request (⌘↵)"
+                        title={`Send HTTP Request (${MOD_KEY}${ENTER_KEY})`}
                         className="ide-cta h-[36px] px-4 inline-flex items-center gap-1.5 bg-ui-accent hover:bg-ui-accent-hover disabled:opacity-70 text-white text-[13px] font-semibold rounded-[4px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <Send className="w-3.5 h-3.5" />
@@ -3338,7 +3417,7 @@ export default function App({
                     >
                       <RequestPane
                         request={activeRequest}
-                        activeEnv={activeEnv}
+                        activeEnv={scenarioActiveEnv}
                         activeResponse={activeResponse}
                         variableActions={variableActions}
                         onChange={handleDraftChange}
@@ -3404,7 +3483,7 @@ export default function App({
           <div className="flex-1 min-w-0 h-full overflow-hidden">
             <EnvironmentsView
               environments={environments}
-              activeEnvId={activeEnvId}
+              activeEnvId={activeEnv?.id ?? ''}
               onSelectActiveEnv={selectEnvironment}
               drafts={environmentDrafts}
               onDraftChange={env => setEnvironmentDrafts(current => ({ ...current, [env.id]: env }))}
@@ -3764,11 +3843,11 @@ export default function App({
           <button
             type="button"
             onClick={() => setActiveScreen('environments')}
-            title="Manage Environments"
+            title={`${envLabelTitle} · Manage Environments`}
             className="inline-flex items-center gap-1.5 rounded-[4px] px-1.5 py-0.5 hover:bg-ui-elevated hover:text-ui-ink transition-colors cursor-pointer"
           >
             <span className="w-1.5 h-1.5 rounded-full bg-ui-green shrink-0" aria-hidden="true" />
-            <span className="truncate max-w-[130px]">{displayedEnv?.name}</span>
+            <span className="truncate max-w-[130px]">{activeEnv?.name || 'No Env'}{activeProfileName ? ` · ${activeProfileName}` : ''}</span>
           </button>
 
           <span className="hidden md:inline truncate font-mono text-[10.5px] text-ui-muted tabular-nums">
@@ -3780,7 +3859,7 @@ export default function App({
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            title="Command Palette (⌘K) · Send (⌘↵) · Save (⌘S)"
+            title={`Command Palette (${MOD_KEY}K) · Send (${MOD_KEY}${ENTER_KEY}) · Save (${MOD_KEY}S)`}
             className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 hover:bg-ui-elevated hover:text-ui-ink transition-colors cursor-pointer"
           >
             <Search className="w-3 h-3 text-ui-muted" />
@@ -3885,7 +3964,7 @@ export default function App({
         onClose={() => setPaletteOpen(false)}
         requests={requests}
         environments={environments}
-        activeEnvId={activeEnvId}
+        activeEnvId={activeEnv?.id ?? ''}
         onSelectRequest={handleSelectRequest}
         onSelectEnv={selectEnvironment}
         onNavigate={setActiveScreen}

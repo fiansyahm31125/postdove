@@ -26,6 +26,12 @@ pub struct DriveWrites(Mutex<()>);
 #[derive(Default)]
 pub struct DriveMediaCache(Mutex<HashMap<String, String>>);
 
+impl DriveMediaCache {
+    pub(crate) async fn clear(&self) {
+        self.0.lock().await.clear();
+    }
+}
+
 #[derive(Deserialize)]
 struct File {
     id: String,

@@ -260,7 +260,11 @@ export function HistoryView({
               <button
                 type="button"
                 onClick={() => onOpenRequest(selectedEntry.requestId)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-[12px] font-medium text-ui-ink cursor-pointer whitespace-nowrap shrink-0"
+                disabled={!requests.some((request) => request.id === selectedEntry.requestId)}
+                title={requests.some((request) => request.id === selectedEntry.requestId)
+                  ? 'Open this request in the Workbench'
+                  : 'This request was deleted from your collections'}
+                className="disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 px-3 py-1.5 bg-ui-elevated hover:bg-ui-hover border border-ui-border rounded-[4px] text-[12px] font-medium text-ui-ink cursor-pointer whitespace-nowrap shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 Open in Workbench

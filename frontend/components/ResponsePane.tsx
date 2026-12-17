@@ -16,6 +16,7 @@ import type { ApiResponse } from '../types/api';
 import { formatBytes } from '../utils/httpUtils';
 import { getStatusColorClasses } from './MethodBadge';
 import { JsonViewer } from './JsonViewer';
+import { ENTER_KEY, MOD_KEY } from '../utils/shortcuts';
 
 type ResponseTab = 'body' | 'headers' | 'cookies' | 'tests';
 
@@ -48,9 +49,10 @@ export function ResponsePane({ response, loading, onSend, onCancel }: ResponsePa
 
   const handleCopyBody = () => {
     if (!response) return;
-    navigator.clipboard.writeText(response.body).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
+    void navigator.clipboard.writeText(response.body).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    }, () => setCopied(false));
   };
 
   const handleDownload = () => {
@@ -103,7 +105,7 @@ export function ResponsePane({ response, loading, onSend, onCancel }: ResponsePa
           className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-ui-accent hover:bg-ui-accent-hover text-white text-[12px] font-semibold rounded-[4px] transition-colors cursor-pointer"
         >
           Send Request
-          <span className="font-mono text-[10px] opacity-85 ml-1">⌘↵</span>
+          <span className="font-mono text-[10px] opacity-85 ml-1">{MOD_KEY}{ENTER_KEY}</span>
         </button>
       </section>
     );

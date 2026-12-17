@@ -111,7 +111,15 @@ function Desktop() {
         await invoke('google_login', { drive: true });
         setSignedIn(true);
       }
-      setInitial(await loadDesktopWorkspace());
+      try {
+        setInitial(await loadDesktopWorkspace());
+      } catch (loadError) {
+        // Restored account, but Google Drive access expired or was revoked:
+        // reconnect Drive instead of retrying a load that cannot succeed.
+        if (!String(loadError).includes('Connect your Google Drive account')) throw loadError;
+        await invoke('google_login', { drive: true });
+        setInitial(await loadDesktopWorkspace());
+      }
     } catch (error) {
       setError(String(error));
     } finally {

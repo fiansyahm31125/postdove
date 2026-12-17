@@ -174,9 +174,10 @@ export function RequestPane({ request, activeEnv, activeResponse, onChange, vari
   };
 
   const handleCopySnippet = () => {
-    navigator.clipboard.writeText(snippet).catch(() => {});
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 1600);
+    void navigator.clipboard.writeText(snippet).then(() => {
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1600);
+    }, () => setCopiedCode(false));
   };
 
   const handleTestScript = async (tab: 'preScript' | 'postScript') => {
