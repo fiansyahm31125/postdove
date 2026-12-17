@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.34',
+    title: 'Persistent Login Session & Automatic Google Drive Token Refresh',
+    date: '2026-12-17',
+    summary: 'PostDove now stays signed in across app restarts and automatically refreshes Google Drive & Firebase tokens in the background so you are not logged out after an hour or on every reopen.',
+    items: [
+      {
+        category: 'new',
+        text: 'Persisted Google & Firebase refresh sessions to app data (auth-session.json) and added automatic session restoration on startup via google_restore_session.',
+      },
+      {
+        category: 'fixed',
+        text: 'Requested offline Google OAuth refresh tokens and automatically refreshed expired Drive access tokens instead of disconnecting after 1 hour or on transient network errors.',
+      },
+    ],
+  },
+  {
     version: '0.2.33',
     title: 'Online Sharing Connection Fix & Automated Connection Testing',
     date: '2026-12-17',

@@ -278,21 +278,113 @@ pub struct GoogleLogin {
 
 struct DriveSession {
     token: String,
+    refresh_token: Option<String>,
     expires: Instant,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAuthSession {
+    profile: GoogleProfile,
+    drive_refresh_token: Option<String>,
+    firebase_uid: String,
+    firebase_email: String,
+    firebase_refresh_token: String,
+}
+
+fn auth_session_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("auth-session.json"))
+}
+
+fn save_persisted_session(app: &AppHandle, session: &PersistedAuthSession) {
+    let Some(path) = auth_session_path(app) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(session) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn load_persisted_session(app: &AppHandle) -> Option<PersistedAuthSession> {
+    let path = auth_session_path(app)?;
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn clear_persisted_session(app: &AppHandle) {
+    if let Some(path) = auth_session_path(app) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn refresh_google_drive_token(
+    refresh_token: &str,
+) -> Result<(String, Option<String>, u64), String> {
+    let id = google_client_id()
+        .ok_or("Google sign-in is not configured. Set POSTDOVE_GOOGLE_CLIENT_ID.")?;
+    let secret = std::env::var("POSTDOVE_GOOGLE_CLIENT_SECRET")
+        .ok()
+        .or_else(|| option_env!("POSTDOVE_GOOGLE_CLIENT_SECRET").map(str::to_owned));
+    let mut form = vec![
+        ("client_id", id),
+        ("grant_type", "refresh_token".into()),
+        ("refresh_token", refresh_token.to_owned()),
+    ];
+    if let Some(secret) = secret {
+        form.push(("client_secret", secret));
+    }
+    let response = client()?
+        .post("https://oauth2.googleapis.com/token")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|_| "Could not refresh the Google Drive session.")?;
+    let token: Value = read_json(response, 32_000).await?;
+    let access = token["access_token"]
+        .as_str()
+        .ok_or("Google did not return a refreshed Drive access token.")?
+        .to_owned();
+    let rotated = token["refresh_token"].as_str().map(str::to_owned);
+    let expires_in = token["expires_in"].as_u64().unwrap_or(3600);
+    Ok((access, rotated, expires_in))
 }
 
 impl GoogleLogin {
     pub(crate) async fn drive_token(&self) -> Result<String, String> {
-        self.drive
-            .lock()
-            .await
-            .as_ref()
-            .filter(|session| session.expires > Instant::now())
-            .map(|session| session.token.clone())
-            .ok_or_else(|| {
+        let refresh = {
+            let guard = self.drive.lock().await;
+            let Some(session) = guard.as_ref() else {
+                return Err(
+                    "Connect your Google Drive account first. Expired sessions can be reconnected."
+                        .into(),
+                );
+            };
+            if session.expires > Instant::now() {
+                return Ok(session.token.clone());
+            }
+            session.refresh_token.clone()
+        };
+
+        let Some(rt) = refresh else {
+            return Err(
                 "Connect your Google Drive account first. Expired sessions can be reconnected."
-                    .into()
-            })
+                    .into(),
+            );
+        };
+        let (access, rotated, expires_in) = refresh_google_drive_token(&rt).await?;
+        let mut guard = self.drive.lock().await;
+        *guard = Some(DriveSession {
+            token: access.clone(),
+            refresh_token: rotated.or(Some(rt)),
+            expires: Instant::now() + Duration::from_secs(expires_in.clamp(1, 3600).saturating_sub(15)),
+        });
+        Ok(access)
     }
 
     pub(crate) async fn email(&self) -> Option<String> {
@@ -343,6 +435,7 @@ pub async fn google_logout(
     *login.drive.lock().await = None;
     *login.profile.lock().await = None;
     firebase.clear().await;
+    clear_persisted_session(&app);
     Ok(())
 }
 
@@ -482,6 +575,8 @@ async fn google_authorize(scope: &str, picker: Option<(&str, &str)>) -> Result<V
             ("file_ids", file_id),
             ("login_hint", account),
         ]);
+    } else {
+        url.query_pairs_mut().extend_pairs([("access_type", "offline")]);
     }
     open::that_detached(url.as_str())
         .map_err(|_| "Could not open the browser for Google sign-in.")?;
@@ -517,9 +612,13 @@ fn picked_ids_match(picked: Option<&str>, expected_id: &str) -> bool {
 }
 
 impl DriveSession {
-    fn from_token(token: &Value, access: &str) -> Self {
+    fn from_token(token: &Value, access: &str, fallback_refresh: Option<String>) -> Self {
         Self {
             token: access.to_owned(),
+            refresh_token: token["refresh_token"]
+                .as_str()
+                .map(str::to_owned)
+                .or(fallback_refresh),
             expires: Instant::now()
                 + Duration::from_secs(
                     token["expires_in"]
@@ -534,7 +633,9 @@ impl DriveSession {
 
 #[tauri::command]
 pub async fn drive_authorize_invitation(
+    app: AppHandle,
     login: State<'_, GoogleLogin>,
+    firebase: State<'_, crate::firebase::Firebase>,
     link: String,
 ) -> Result<(), String> {
     let _lock = login
@@ -571,12 +672,36 @@ pub async fn drive_authorize_invitation(
     {
         return Err("Use the same Google account you signed in to PostDove with.".into());
     }
-    *login.drive.lock().await = Some(DriveSession::from_token(&token, access));
+    let existing_rt = login
+        .drive
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|s| s.refresh_token.clone());
+    let new_session = DriveSession::from_token(&token, access, existing_rt);
+    let next_rt = new_session.refresh_token.clone();
+    *login.drive.lock().await = Some(new_session);
+    if let (Some(profile), Some((fb_uid, fb_email, fb_rt))) = (
+        login.profile.lock().await.clone(),
+        firebase.export_session().await,
+    ) {
+        save_persisted_session(
+            &app,
+            &PersistedAuthSession {
+                profile,
+                drive_refresh_token: next_rt,
+                firebase_uid: fb_uid,
+                firebase_email: fb_email,
+                firebase_refresh_token: fb_rt,
+            },
+        );
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn google_login(
+    app: AppHandle,
     login: State<'_, GoogleLogin>,
     firebase: State<'_, crate::firebase::Firebase>,
     drive: Option<bool>,
@@ -629,9 +754,106 @@ pub async fn google_login(
             reconnecting,
         )
         .await?;
+    let existing_rt = login
+        .drive
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|s| s.refresh_token.clone());
+    let drive_session = needs_drive.then(|| DriveSession::from_token(&token, access, existing_rt));
+    let next_rt = drive_session.as_ref().and_then(|s| s.refresh_token.clone());
     *login.profile.lock().await = Some(profile.clone());
-    *login.drive.lock().await = needs_drive.then(|| DriveSession::from_token(&token, access));
+    *login.drive.lock().await = drive_session;
+    if let Some((fb_uid, fb_email, fb_rt)) = firebase.export_session().await {
+        save_persisted_session(
+            &app,
+            &PersistedAuthSession {
+                profile: profile.clone(),
+                drive_refresh_token: next_rt,
+                firebase_uid: fb_uid,
+                firebase_email: fb_email,
+                firebase_refresh_token: fb_rt,
+            },
+        );
+    }
     Ok(profile)
+}
+
+fn is_revoked_token_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid_grant")
+        || lower.contains("token_expired")
+        || lower.contains("user_disabled")
+        || lower.contains("user_not_found")
+}
+
+#[tauri::command]
+pub async fn google_restore_session(
+    app: AppHandle,
+    login: State<'_, GoogleLogin>,
+    firebase: State<'_, crate::firebase::Firebase>,
+) -> Result<Option<GoogleProfile>, String> {
+    let Some(saved) = load_persisted_session(&app) else {
+        return Ok(None);
+    };
+    let next_fb_rt = match firebase
+        .restore_session(
+            saved.firebase_uid.clone(),
+            saved.firebase_email.clone(),
+            saved.firebase_refresh_token.clone(),
+        )
+        .await
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            if is_revoked_token_error(&err) {
+                clear_persisted_session(&app);
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
+
+    let mut next_drive_rt = saved.drive_refresh_token.clone();
+    if let Some(rt) = saved.drive_refresh_token.as_deref() {
+        match refresh_google_drive_token(rt).await {
+            Ok((access, rotated, expires_in)) => {
+                let effective_rt = rotated.unwrap_or_else(|| rt.to_owned());
+                next_drive_rt = Some(effective_rt.clone());
+                *login.drive.lock().await = Some(DriveSession {
+                    token: access,
+                    refresh_token: Some(effective_rt),
+                    expires: Instant::now()
+                        + Duration::from_secs(expires_in.clamp(1, 3600).saturating_sub(15)),
+                });
+            }
+            Err(err) if is_revoked_token_error(&err) => {
+                next_drive_rt = None;
+                *login.drive.lock().await = None;
+            }
+            Err(_) => {
+                // Keep refresh_token in memory so next Drive call can retry when network recovers.
+                *login.drive.lock().await = Some(DriveSession {
+                    token: String::new(),
+                    refresh_token: Some(rt.to_owned()),
+                    expires: Instant::now(),
+                });
+            }
+        }
+    }
+
+    *login.profile.lock().await = Some(saved.profile.clone());
+    save_persisted_session(
+        &app,
+        &PersistedAuthSession {
+            profile: saved.profile.clone(),
+            drive_refresh_token: next_drive_rt,
+            firebase_uid: saved.firebase_uid,
+            firebase_email: saved.firebase_email,
+            firebase_refresh_token: next_fb_rt,
+        },
+    );
+    Ok(Some(saved.profile))
 }
 
 #[cfg(test)]
@@ -680,5 +902,19 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 200"));
         let err = handle.await.unwrap().unwrap_err();
         assert!(err.contains("access_denied"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn revoked_token_detection_distinguishes_revoked_from_transient_errors() {
+        assert!(is_revoked_token_error("HTTP 400: invalid_grant"));
+        assert!(is_revoked_token_error("Firebase: TOKEN_EXPIRED"));
+        assert!(!is_revoked_token_error("Could not refresh the Google Drive session."));
+    }
+
+    #[test]
+    fn drive_session_preserves_existing_refresh_token_when_omitted() {
+        let token = json!({ "access_token": "a1", "expires_in": 3600 });
+        let session = DriveSession::from_token(&token, "a1", Some("rt_old".into()));
+        assert_eq!(session.refresh_token.as_deref(), Some("rt_old"));
     }
 }

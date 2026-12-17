@@ -134,6 +134,51 @@ impl Firebase {
         Ok((session.uid.clone(), session.email.clone()))
     }
 
+    pub(crate) async fn export_session(&self) -> Option<(String, String, String)> {
+        let active = self.session.lock().await;
+        active
+            .as_ref()
+            .map(|s| (s.uid.clone(), s.email.clone(), s.refresh_token.clone()))
+    }
+
+    pub(crate) async fn restore_session(
+        &self,
+        uid: String,
+        email: String,
+        refresh_token: String,
+    ) -> Result<String, String> {
+        let (key, _) = config()?;
+        let response = client()?
+            .post("https://securetoken.googleapis.com/v1/token")
+            .query(&[("key", key)])
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|_| "Could not refresh the Firebase session.")?;
+        let value: Value = read_json(response, 100_000).await?;
+        let id = value["id_token"]
+            .as_str()
+            .ok_or("Firebase did not return a session token.")?;
+        let next_refresh = value["refresh_token"]
+            .as_str()
+            .unwrap_or(&refresh_token)
+            .to_owned();
+        let expires = expiry(value["expires_in"].as_str().unwrap_or("3600"));
+        let mut active = self.session.lock().await;
+        *active = Some(Session {
+            uid,
+            email: email.to_lowercase(),
+            id_token: id.to_owned(),
+            refresh_token: next_refresh.clone(),
+            expires,
+        });
+        self.signed_in.store(true, Ordering::Release);
+        Ok(next_refresh)
+    }
+
     async fn credentials(&self) -> Result<(String, String, String), String> {
         let mut active = self.session.lock().await;
         let session = active.as_mut().ok_or("Sign in to PostDove first.")?;

@@ -24,8 +24,32 @@ function Desktop() {
   const [error, setError] = useState('');
   const [signedIn, setSignedIn] = useState(false);
   const desktop = isTauri();
+  const [restoring, setRestoring] = useState(desktop);
   const [oauthReady, setOAuthReady] = useState(desktop);
   const [mirrorMode, setMirrorMode] = useState<'checking' | 'active' | 'off'>(desktop ? 'off' : 'checking');
+
+  useEffect(() => {
+    if (!desktop) return;
+    let cancelled = false;
+    void invoke<{ email: string } | null>('google_restore_session')
+      .then(async (profile) => {
+        if (cancelled) return;
+        if (!profile) {
+          setRestoring(false);
+          return;
+        }
+        setSignedIn(true);
+        const ws = await loadDesktopWorkspace();
+        if (!cancelled) setInitial(ws);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setRestoring(false);
+      });
+    return () => { cancelled = true; };
+  }, [desktop]);
 
   useEffect(() => {
     if (desktop) return;
@@ -157,11 +181,15 @@ function Desktop() {
         <section className="w-full max-w-sm rounded-lg border border-ui-border bg-ui-surface p-6" aria-labelledby="sign-in-title">
           <h1 id="sign-in-title" className="text-xl font-semibold">{desktop ? 'Sign in to PostDove' : 'PostDove Web'}</h1>
           <p className="mt-2 text-ui-secondary">Sign in and connect Google Drive to open your private workspace.</p>
-          <button type="button" disabled={busy || !oauthReady} onClick={() => void signIn()}
+          <button type="button" disabled={busy || restoring || !oauthReady} onClick={() => void signIn()}
             className="mt-5 cursor-pointer rounded border border-ui-border bg-ui-elevated px-4 py-2 hover:bg-ui-hover disabled:opacity-50">
-            {signedIn ? 'Retry opening workspace' : 'Sign in with Google'}
+            {restoring ? 'Restoring session…' : signedIn ? 'Retry opening workspace' : 'Sign in with Google'}
           </button>
-          {busy && <p className="mt-3 text-ui-secondary" role="status">Continue in your browser…</p>}
+          {(busy || restoring) && (
+            <p className="mt-3 text-ui-secondary" role="status">
+              {restoring ? 'Checking saved Google session…' : 'Continue in your browser…'}
+            </p>
+          )}
           {!desktop && !webSignInConfigured && <p className="mt-3 text-ui-secondary" role="status">Google Web OAuth has not been configured for this deployment.</p>}
           {error && <p className="mt-3 break-words text-ui-error-text" role="alert">{error}</p>}
         </section>
