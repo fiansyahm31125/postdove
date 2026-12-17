@@ -4947,6 +4947,7 @@ mod tests {
             active_env_id: "env1".into(),
             active_request_id: Some("r1".into()),
             test_scenarios: vec![],
+            test_cases: vec![],
         });
 
         let status = mcp.start_on_port(Some(0)).await.unwrap();

@@ -478,6 +478,7 @@ pub(crate) fn google_client_id() -> Option<String> {
         .or_else(|| option_env!("POSTDOVE_GOOGLE_CLIENT_ID").map(str::to_owned))
 }
 
+#[derive(Debug)]
 struct GoogleCallback {
     code: String,
     picked_file_ids: Option<String>,
