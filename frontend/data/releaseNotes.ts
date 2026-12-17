@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.36',
+    title: 'Fix tauri.conf.json Syntax & Release Build',
+    date: '2026-12-17',
+    summary: 'Fixed a trailing double-comma syntax error in tauri.conf.json that blocked the v0.2.35 release pipeline.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Removed duplicate comma in src-tauri/tauri.conf.json and verified JSON parsing across all manifest files.',
+      },
+    ],
+  },
+  {
     version: '0.2.35',
     title: 'CI Build Fix (Frontend Dist Before Rust Tests)',
     date: '2026-12-17',
