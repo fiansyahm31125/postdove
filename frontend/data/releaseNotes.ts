@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.35',
+    title: 'CI Build Fix (Frontend Dist Before Rust Tests)',
+    date: '2026-12-17',
+    summary: 'Fixed GitHub Actions CI failure (exit code 101) by building frontend assets (dist/) before running cargo test.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Built frontend assets (npm run build) before running cargo test in build-desktop.yml so tauri-build finds ../dist during automated connection tests.',
+      },
+    ],
+  },
+  {
     version: '0.2.34',
     title: 'Persistent Login Session & Automatic Google Drive Token Refresh',
     date: '2026-12-17',

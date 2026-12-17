@@ -83,6 +83,7 @@ jobs:
       - name: Run JS & Rust connection tests
         shell: bash
         run: |
+          npm run build
           npm test
           cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
       - name: Build installer
