@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.33',
+    title: 'Online Sharing Connection Fix & Automated Connection Testing',
+    date: '2026-12-17',
+    summary: 'Fixed Online Sharing sync freezes and Google Picker file authorization edge cases, added a live Test Connection button, and enforced automated connection tests in every development build.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Stopped blocking the Online Sharing modal behind a full workspace upload during auto-sync so Allow access to this file stays responsive, and added 120s timeout + retry to shared Drive snapshot reads.',
+      },
+      {
+        category: 'fixed',
+        text: 'Accepted comma-separated picked_file_ids and surfaced detailed OAuth error descriptions during Google Picker file authorization.',
+      },
+      {
+        category: 'new',
+        text: 'Added a Test Connection button (drive_test_connection) in Online Sharing and automated JS & Rust connection tests in npm test and GitHub Actions CI before every build.',
+      },
+    ],
+  },
+  {
     version: '0.2.32',
     title: 'Complete CRUD Across UI, MCP (33 Tools) & Skills',
     date: '2026-12-17',

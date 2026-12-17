@@ -90,6 +90,41 @@ export function OnlinePanel({
     recipientEmail: string;
     conflict: OnlineConflictPayload;
   } | null>(null);
+  const [connCheckBusy, setConnCheckBusy] = useState(false);
+
+  async function testDriveConnection() {
+    if (connCheckBusy) return;
+    setConnCheckBusy(true);
+    setError('');
+    setStatus('');
+    try {
+      if (isTauri()) {
+        const res = await invoke<{
+          ok: boolean;
+          driveConnected: boolean;
+          firebaseConnected: boolean;
+          email?: string | null;
+          latencyMs: number;
+          detail: string;
+        }>('drive_test_connection');
+        onDriveConnected(res.driveConnected);
+        setSyncState(res.ok ? 'synced' : 'disconnected');
+        if (res.ok) setStatus(res.detail);
+        else setError(res.detail);
+      } else {
+        const ok = isWebDriveConnected();
+        onDriveConnected(ok);
+        setSyncState(ok ? 'synced' : 'disconnected');
+        if (ok) setStatus('Web Google Drive session active.');
+        else setError('Web Google Drive session is not connected.');
+      }
+    } catch (err) {
+      setSyncState('disconnected');
+      setError(String(err));
+    } finally {
+      setConnCheckBusy(false);
+    }
+  }
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const enabledFolderIds = folders.filter(folder => folder.lanShared).map(folder => folder.id);
 
@@ -384,6 +419,15 @@ export function OnlinePanel({
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[12px]">
         {profile && <span className="min-w-0 break-all text-ui-secondary">{profile.email}</span>}
         <div className="flex items-center gap-2 ml-auto">
+          <button
+            type="button"
+            disabled={!!busy || connCheckBusy}
+            onClick={() => void testDriveConnection()}
+            title="Test live Google Drive & Firebase connection"
+            className="cursor-pointer rounded border border-ui-border bg-ui-elevated px-2 py-0.5 text-[11px] font-medium text-ui-ink hover:bg-ui-hover disabled:opacity-50"
+          >
+            {connCheckBusy ? 'Testing…' : 'Test Connection'}
+          </button>
           {syncState === 'syncing' ? (
             <span className="inline-flex items-center gap-1.5 rounded border border-ui-border bg-ui-elevated px-2 py-0.5 text-[11px] text-ui-secondary">
               <RefreshCw size={12} className="animate-spin text-ui-accent" aria-hidden="true" />

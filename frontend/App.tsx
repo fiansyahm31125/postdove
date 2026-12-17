@@ -429,7 +429,6 @@ export default function App({
         }
       }
       setDriveConnected(true);
-      await saveDesktopWorkspace(lastSnapshot.current).catch(() => {});
       await refreshPairings();
       const current = isTauri()
         ? await invoke<OnlineInvitation[]>('firebase_invitations')

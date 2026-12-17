@@ -1,12 +1,13 @@
 {
   "name": "postdove-desktop",
-  "version": "0.2.32",
+  "version": "0.2.33",
   "private": true,
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite frontend --config vite.config.ts --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build frontend --config vite.config.ts --outDir ../dist --emptyOutDir",
+    "test": "node --test tests/*.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -420,6 +420,13 @@ async fn callback(listener: TcpListener, expected_state: &str) -> Result<GoogleC
         );
         let _ = timeout(Duration::from_secs(2), socket.write_all(reply.as_bytes())).await;
         if let Some(mut fields) = query {
+            if let Some(err) = fields.remove("error") {
+                let desc = fields
+                    .remove("error_description")
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or(err);
+                return Err(format!("Google authorization failed: {desc}"));
+            }
             return Ok(GoogleCallback {
                 code: fields
                     .remove("code")
@@ -482,7 +489,7 @@ async fn google_authorize(scope: &str, picker: Option<(&str, &str)>) -> Result<V
         .await
         .map_err(|_| "Google sign-in expired. Try again.")??;
     if let Some((file_id, _)) = picker {
-        if callback.picked_file_ids.as_deref() != Some(file_id) {
+        if !picked_ids_match(callback.picked_file_ids.as_deref(), file_id) {
             return Err("Select the file from this PostDove invitation in Google Picker.".into());
         }
     }
@@ -503,6 +510,10 @@ async fn google_authorize(scope: &str, picker: Option<(&str, &str)>) -> Result<V
         .await
         .map_err(|_| "Could not exchange the Google sign-in code.")?;
     read_json(response, 32_000).await
+}
+
+fn picked_ids_match(picked: Option<&str>, expected_id: &str) -> bool {
+    picked.is_some_and(|raw| raw.split(',').any(|id| id.trim() == expected_id))
 }
 
 impl DriveSession {
@@ -642,5 +653,32 @@ mod tests {
         let callback = callback.await.unwrap().unwrap();
         assert_eq!(callback.code, "example");
         assert_eq!(callback.picked_file_ids.as_deref(), Some("invited-file"));
+    }
+
+    #[test]
+    fn picked_ids_match_accepts_single_or_comma_separated_ids() {
+        assert!(picked_ids_match(Some("abc123"), "abc123"));
+        assert!(picked_ids_match(Some("other, abc123 ,third"), "abc123"));
+        assert!(!picked_ids_match(Some("other"), "abc123"));
+        assert!(!picked_ids_match(None, "abc123"));
+    }
+
+    #[tokio::test]
+    async fn google_callback_surfaces_oauth_error_parameter() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(callback(listener, "s1"));
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(
+                b"GET /oauth/google?state=s1&error=access_denied HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"));
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(err.contains("access_denied"), "unexpected err: {err}");
     }
 }

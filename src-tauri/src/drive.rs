@@ -1290,26 +1290,48 @@ async fn read_snapshot_file(
     token: &str,
     id: &str,
 ) -> Result<(Value, Option<reqwest::header::HeaderValue>), String> {
-    let response = client()?
-        .get(format!("{FILES}/{id}"))
-        .bearer_auth(token)
-        .query(&[("alt", "media")])
-        .send()
-        .await
-        .map_err(|_| "Could not read the Drive snapshot.")?;
-    if matches!(
-        response.status(),
-        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
-    ) {
-        return Err(
-            "DRIVE_FILE_ACCESS: Google Drive has not allowed PostDove to read this file.".into(),
-        );
+    let http = drive_client()?;
+    let mut attempt = 0;
+    loop {
+        let response = http
+            .get(format!("{FILES}/{id}"))
+            .bearer_auth(token)
+            .query(&[("alt", "media")])
+            .send()
+            .await;
+        match response {
+            Ok(resp) => {
+                if matches!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+                ) {
+                    return Err(
+                        "DRIVE_FILE_ACCESS: Google Drive has not allowed PostDove to read this file.".into(),
+                    );
+                }
+                let etag = resp.headers().get(reqwest::header::ETAG).cloned();
+                match read_body(resp, MAX_BYTES).await {
+                    Ok(bytes) => {
+                        let snapshot = serde_json::from_slice(&bytes)
+                            .map_err(|_| "The file is not a PostDove snapshot.")?;
+                        return Ok((snapshot, etag));
+                    }
+                    Err(err) if attempt == 0 && (err.contains("HTTPS") || err.contains("timed out")) => {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(_) if attempt == 0 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                continue;
+            }
+            Err(_) => return Err("Could not read the Drive snapshot.".into()),
+        }
     }
-    let etag = response.headers().get(reqwest::header::ETAG).cloned();
-    let bytes = read_body(response, MAX_BYTES).await?;
-    let snapshot =
-        serde_json::from_slice(&bytes).map_err(|_| "The file is not a PostDove snapshot.")?;
-    Ok((snapshot, etag))
 }
 
 fn detect_request_conflict(
@@ -1881,6 +1903,69 @@ pub async fn drive_import() -> Result<Option<Value>, String> {
         .read_to_end(&mut bytes)
         .map_err(|_| "Could not read the snapshot.")?;
     decode_snapshot(&bytes).map(Some)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveConnectionCheck {
+    pub ok: bool,
+    pub drive_connected: bool,
+    pub firebase_connected: bool,
+    pub email: Option<String>,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+#[tauri::command]
+pub async fn drive_test_connection(
+    login: State<'_, GoogleLogin>,
+    firebase: State<'_, crate::firebase::Firebase>,
+) -> Result<DriveConnectionCheck, String> {
+    let started = std::time::Instant::now();
+    let firebase_connected = firebase.account().await.is_ok();
+    let token = match login.drive_token().await {
+        Ok(t) => t,
+        Err(err) => {
+            return Ok(DriveConnectionCheck {
+                ok: false,
+                drive_connected: false,
+                firebase_connected,
+                email: login.email().await,
+                latency_ms: started.elapsed().as_millis() as u64,
+                detail: err,
+            });
+        }
+    };
+
+    let response = client()?
+        .get("https://www.googleapis.com/drive/v3/about")
+        .bearer_auth(&token)
+        .query(&[("fields", "user(emailAddress)")])
+        .send()
+        .await
+        .map_err(|e| format!("Google Drive API unreachable: {e}"))?;
+    let about: Value = read_json(response, 32_000).await?;
+    let email = about["user"]["emailAddress"]
+        .as_str()
+        .map(str::to_owned)
+        .or(login.email().await);
+    let latency_ms = started.elapsed().as_millis() as u64;
+    Ok(DriveConnectionCheck {
+        ok: firebase_connected,
+        drive_connected: true,
+        firebase_connected,
+        email: email.clone(),
+        latency_ms,
+        detail: if firebase_connected {
+            format!(
+                "Google Drive & Firebase connected ({}) in {latency_ms} ms.",
+                email.as_deref().unwrap_or("verified")
+            )
+        } else {
+            "Google Drive reachable, but Firebase session is not active. Reconnect Google Drive."
+                .into()
+        },
+    })
 }
 
 #[tauri::command]
