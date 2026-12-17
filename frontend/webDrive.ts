@@ -333,6 +333,202 @@ export async function webFirebaseNotify(recipient: string, fileId: string): Prom
   return `Could not send PostDove notification (HTTP ${resp.status}).`;
 }
 
+// ---------------------------------------------------------------------------
+// Shared-collection relay (same design as src-tauri/src/firebase.rs).
+// The owner also keeps each shared snapshot in Firestore at
+// shares/{ownerUid}_{fileId}, readable only by the owner and the invited
+// recipient, so recipients never need a Drive file permission or Google Picker.
+// ---------------------------------------------------------------------------
+type ShareVersion =
+  | { kind: 'drive'; etag: string | null }
+  | { kind: 'relay'; ownerUid: string; updateTime: string };
+type StoreOutcome = 'saved' | 'conflict' | 'denied';
+
+const VALID_FILE_ID = /^[\w-]{8,160}$/;
+const VALID_UID = /^[A-Za-z0-9]{1,128}$/;
+const NO_DRIVE_ACCESS = 'DRIVE_FILE_ACCESS: Google Drive has not allowed PostDove to read this file.';
+
+function sharePath(ownerUid: string, fileId: string): string | null {
+  const base = firestoreEndpoint();
+  if (!base || !VALID_UID.test(ownerUid) || !VALID_FILE_ID.test(fileId)) return null;
+  return `${base}/shares/${ownerUid}_${fileId}`;
+}
+
+async function relayOwner(fileId: string): Promise<string | null> {
+  const fb = await getWebFirebaseCredentials();
+  const base = firestoreEndpoint();
+  if (!fb || !base) return null;
+  const link = `https://drive.google.com/file/d/${fileId}/view`;
+  try {
+    const resp = await fetch(`${base}:runQuery`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${fb.idToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'invitations' }],
+          where: { fieldFilter: { field: { fieldPath: 'recipient' }, op: 'EQUAL', value: { stringValue: fb.email } } },
+          limit: 50,
+        },
+      }),
+    });
+    if (resp.ok) {
+      const rows = (await resp.json()) as Array<{
+        document?: { fields?: { link?: { stringValue?: string }; senderUid?: { stringValue?: string } } };
+      }>;
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const fields = row.document?.fields;
+        const uid = fields?.senderUid?.stringValue;
+        if (fields?.link?.stringValue === link && uid && VALID_UID.test(uid)) return uid;
+      }
+    }
+  } catch {
+    // fall through to this account's own share
+  }
+  return fb.uid;
+}
+
+async function relayGet(ownerUid: string, fileId: string) {
+  const fb = await getWebFirebaseCredentials();
+  const path = sharePath(ownerUid, fileId);
+  if (!fb || !path) return null;
+  try {
+    const resp = await fetch(path, { headers: { Authorization: `Bearer ${fb.idToken}` } });
+    if (!resp.ok) return null;
+    const doc = (await resp.json()) as {
+      updateTime?: string;
+      fields?: { snapshot?: { stringValue?: string }; updatedBy?: { stringValue?: string } };
+    };
+    const text = doc.fields?.snapshot?.stringValue;
+    if (typeof text !== 'string') return null;
+    return {
+      raw: JSON.parse(text) as RawDriveSnapshot,
+      updateTime: String(doc.updateTime ?? ''),
+      updatedBy: doc.fields?.updatedBy?.stringValue,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function relayPut(
+  ownerUid: string,
+  fileId: string,
+  recipient: string | null,
+  content: string,
+  expected: string | null,
+): Promise<StoreOutcome> {
+  const fb = await getWebFirebaseCredentials();
+  const path = sharePath(ownerUid, fileId);
+  if (!fb || !path) return 'denied';
+  const fields: Record<string, unknown> = {
+    snapshot: { stringValue: content },
+    updatedBy: { stringValue: fb.email },
+  };
+  const params = new URLSearchParams();
+  if (recipient) {
+    if (fb.uid !== ownerUid) return 'denied';
+    fields.ownerUid = { stringValue: fb.uid };
+    fields.owner = { stringValue: fb.email };
+    fields.recipient = { stringValue: recipient.trim().toLowerCase() };
+    fields.fileId = { stringValue: fileId };
+  } else {
+    params.append('updateMask.fieldPaths', 'snapshot');
+    params.append('updateMask.fieldPaths', 'updatedBy');
+  }
+  if (expected) params.append('currentDocument.updateTime', expected);
+  const query = params.toString();
+  const resp = await fetch(query ? `${path}?${query}` : path, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${fb.idToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields }),
+  });
+  if (resp.ok) return 'saved';
+  if (resp.status === 403) return 'denied';
+  if (resp.status === 409 || resp.status === 404) return 'conflict';
+  if (resp.status === 400 && (await resp.text()).includes('FAILED_PRECONDITION')) return 'conflict';
+  throw new Error(`The PostDove sharing service rejected the shared collection (HTTP ${resp.status}).`);
+}
+
+/** Owner-side, best effort: create or refresh the relay copy. */
+async function relayPublish(fileId: string, recipient: string, content: string) {
+  const fb = await getWebFirebaseCredentials();
+  if (!fb) return;
+  try {
+    await relayPut(fb.uid, fileId, recipient, content, null);
+  } catch {
+    // sharing rules not deployed yet: Drive keeps working
+  }
+}
+
+async function relayDelete(fileId: string) {
+  const fb = await getWebFirebaseCredentials();
+  const path = fb ? sharePath(fb.uid, fileId) : null;
+  if (!fb || !path) return;
+  try {
+    await fetch(path, { method: 'DELETE', headers: { Authorization: `Bearer ${fb.idToken}` } });
+  } catch {
+    // best effort
+  }
+}
+
+async function ownUid(): Promise<string | null> {
+  return (await getWebFirebaseCredentials())?.uid ?? null;
+}
+
+/** Read a shared snapshot: relay copy first, then the Drive file. */
+async function loadShared(token: string | undefined, id: string, ownerUid: string | null) {
+  if (ownerUid) {
+    const doc = await relayGet(ownerUid, id);
+    if (doc) {
+      const version: ShareVersion = { kind: 'relay', ownerUid, updateTime: doc.updateTime };
+      return { raw: doc.raw, version, lastModifyingEmail: doc.updatedBy };
+    }
+  }
+  if (!token) throw new Error(NO_DRIVE_ACCESS);
+  const { raw, etag, lastModifyingEmail } = await readSnapshotWithMeta(token, id);
+  const version: ShareVersion = { kind: 'drive', etag };
+  return { raw, version, lastModifyingEmail };
+}
+
+async function writeDriveSnapshot(token: string, id: string, encoded: string, etag: string | null): Promise<StoreOutcome> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+  if (etag) headers['If-Match'] = etag;
+  const resp = await fetch(`${UPLOAD}/${encodeURIComponent(id)}?uploadType=media&fields=id`, {
+    method: 'PATCH',
+    headers,
+    body: encoded,
+  });
+  if (resp.status === 412) return 'conflict';
+  if (resp.status === 403) return 'denied';
+  if (!resp.ok) throw new Error(`Could not save the shared collection (HTTP ${resp.status}).`);
+  return 'saved';
+}
+
+/** Write back where it was read from; the owner also refreshes Drive / creates the relay copy. */
+async function storeShared(
+  token: string | undefined,
+  id: string,
+  version: ShareVersion,
+  encoded: string,
+  ownerRecipient: string | null,
+  guarded = true,
+): Promise<StoreOutcome> {
+  if (version.kind === 'relay') {
+    const outcome = await relayPut(version.ownerUid, id, ownerRecipient, encoded, guarded ? version.updateTime : null);
+    if (outcome === 'saved' && ownerRecipient && token) {
+      await writeDriveSnapshot(token, id, encoded, null).catch(() => undefined);
+    }
+    return outcome;
+  }
+  if (!token) throw new Error(NO_DRIVE_ACCESS);
+  const outcome = await writeDriveSnapshot(token, id, encoded, guarded ? version.etag : null);
+  if (outcome === 'saved' && ownerRecipient) await relayPublish(id, ownerRecipient, encoded);
+  return outcome;
+}
+
 export async function webFirebaseInvitations(): Promise<OnlineInvitation[]> {
   const localSaved = getWebSavedInvitations();
   const fb = await getWebFirebaseCredentials();
@@ -734,10 +930,9 @@ async function sha256Hex(input: string): Promise<string> {
 }
 
 export async function webReadSharedSnapshot(link: string): Promise<SharedSnapshot> {
-  const token = session?.token;
-  if (!token) throw new Error('Connect your Google Drive account first.');
+  if (!session) throw new Error('Connect your Google Drive account first.');
   const id = webFileId(link);
-  const { raw } = await readSnapshotWithMeta(token, id);
+  const { raw } = await loadShared(session.token, id, await relayOwner(id));
   return decodeWebSnapshot(raw);
 }
 
@@ -757,13 +952,14 @@ export async function webSaveSharedRequest(args: {
   actionSummary: string;
   force: boolean;
 }): Promise<SharedSnapshot> {
-  const token = session?.token;
-  if (!token) throw new Error('Connect your Google Drive account first.');
-  const actorEmail = session?.profile?.email ?? 'Unknown user';
+  if (!session) throw new Error('Connect your Google Drive account first.');
+  const token = session.token;
+  const actorEmail = session.profile?.email ?? 'Unknown user';
   const id = webFileId(args.link);
+  const owner = await relayOwner(id);
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const { raw, etag, lastModifyingEmail } = await readSnapshotWithMeta(token, id);
+    const { raw, version, lastModifyingEmail } = await loadShared(token, id, owner);
     const snap = decodeWebSnapshot(raw);
     const rawList = raw.requests ?? [];
     const pos = rawList.findIndex(r => r.id === args.requestId);
@@ -847,19 +1043,10 @@ export async function webSaveSharedRequest(args: {
     if (new Blob([encoded]).size > MAX_SNAPSHOT_BYTES) {
       throw new Error('The online snapshot exceeds the size limit.');
     }
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    };
-    if (etag) headers['If-Match'] = etag;
-    const uploadResp = await fetch(`${UPLOAD}/${encodeURIComponent(id)}?uploadType=media&fields=id`, {
-      method: 'PATCH',
-      headers,
-      body: encoded,
-    });
-    if (uploadResp.status === 412) {
+    const outcome = await storeShared(token, id, version, encoded, null);
+    if (outcome === 'conflict') {
       if (args.force && attempt === 0) continue;
-      const latest = await readSnapshotWithMeta(token, id);
+      const latest = await loadShared(token, id, owner);
       const latestReq = latest.raw.requests?.find(r => r.id === args.requestId);
       const actor = extractRemoteActor(latestReq, latest.raw, latest.lastModifyingEmail);
       throw makeConflictError({
@@ -870,11 +1057,8 @@ export async function webSaveSharedRequest(args: {
         latestSnapshot: decodeWebSnapshot(latest.raw),
       });
     }
-    if (uploadResp.status === 403) {
-      throw new Error('Google Drive denied editing. Ask the owner for Editor access.');
-    }
-    if (!uploadResp.ok) {
-      throw new Error(`Could not save the online request (HTTP ${uploadResp.status}).`);
+    if (outcome === 'denied') {
+      throw new Error('Editing was denied. Ask the owner for Editor access.');
     }
     return decodeWebSnapshot(raw);
   }
@@ -948,7 +1132,7 @@ export async function webShareEnabled(args: {
     `Updated shared collections (${enabledFolders.slice(0, 3).map(f => f.name).join(', ')})`;
 
   if (previous?.fileId) {
-    const { raw: prior, lastModifyingEmail } = await readSnapshotWithMeta(token, previous.fileId);
+    const { raw: prior, lastModifyingEmail } = await loadShared(token, previous.fileId, await ownUid());
     if (!args.force) {
       for (const priorReq of prior.requests ?? []) {
         if (priorReq.editedOnline !== true || typeof priorReq.id !== 'string') continue;
@@ -1048,6 +1232,8 @@ export async function webShareEnabled(args: {
     }
   }
 
+  await relayPublish(sharedFileId, targetEmail, encodedSnap);
+
   const nextPairings = [
     ...pairings.filter(p => p.email.toLowerCase() !== targetEmail),
     { email: targetEmail, folderIds: enabledIds, fileId: sharedFileId },
@@ -1086,6 +1272,7 @@ export async function webDisconnectPairing(email: string): Promise<void> {
   const { fileId: pairingsFileId, etag: pairingsEtag, pairings } = await loadWebPairingsFile();
   const target = pairings.find(p => p.email.toLowerCase() === email.trim().toLowerCase());
   if (!target) throw new Error('This online pairing is no longer active.');
+  if (target.fileId) await relayDelete(target.fileId);
   const nextPairings = pairings.filter(p => p.email.toLowerCase() !== target.email.toLowerCase());
   if (pairingsFileId) {
     await uploadMultipartJson(
@@ -1103,11 +1290,16 @@ export async function webOutgoingEdits() {
   const token = session?.token;
   if (!token) return [];
   const pairings = await webDrivePairings();
+  const uid = await ownUid();
   const edits: Array<Record<string, unknown>> = [];
   for (const pairing of pairings) {
     if (!pairing.fileId) continue;
     try {
-      const { raw, lastModifyingEmail } = await readSnapshotWithMeta(token, pairing.fileId);
+      const { raw, version, lastModifyingEmail } = await loadShared(token, pairing.fileId, uid);
+      if (version.kind === 'drive') {
+        // Share made before the relay existed: give the recipient a relay copy.
+        await relayPublish(pairing.fileId, pairing.email, JSON.stringify(raw));
+      }
       const snap = decodeWebSnapshot(raw);
       for (const reqRaw of raw.requests ?? []) {
         if (reqRaw.editedOnline !== true || typeof reqRaw.id !== 'string') continue;
@@ -1157,9 +1349,10 @@ export async function webPushLocalRequest(args: {
 
   let pushed = 0;
   let latestRevision: string | null = null;
+  const uid = await ownUid();
   for (const pairing of pairings) {
     if (!pairing.fileId) continue;
-    const { raw, etag, lastModifyingEmail } = await readSnapshotWithMeta(token, pairing.fileId);
+    const { raw, version, lastModifyingEmail } = await loadShared(token, pairing.fileId, uid);
     const list = raw.requests ?? [];
     const pos = list.findIndex(r => r.id === requestId);
     if (pos === -1) continue;
@@ -1213,18 +1406,11 @@ export async function webPushLocalRequest(args: {
     raw.snapshotUpdatedClientId = args.clientId;
 
     const encoded = JSON.stringify(raw);
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    };
-    if (!args.force && etag) headers['If-Match'] = etag;
-    const uploadResp = await fetch(`${UPLOAD}/${encodeURIComponent(pairing.fileId)}?uploadType=media&fields=id`, {
-      method: 'PATCH',
-      headers,
-      body: encoded,
-    });
-    if (!uploadResp.ok) {
-      throw new Error(`Could not sync shared collection (HTTP ${uploadResp.status}).`);
+    const outcome = await storeShared(token, pairing.fileId, version, encoded, pairing.email, !args.force);
+    if (outcome !== 'saved') {
+      throw new Error(outcome === 'conflict'
+        ? 'The shared collection changed while syncing. Try again.'
+        : 'Could not sync the shared collection.');
     }
     const pub = decodeWebSnapshot(raw).requests.find(r => r.id === requestId);
     if (pub) {

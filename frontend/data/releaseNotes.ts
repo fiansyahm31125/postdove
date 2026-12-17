@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.40',
+    title: 'Shared Collections Open Instantly',
+    date: '2026-12-17',
+    summary: 'Invited collaborators open and edit shared collections right away: no Google file picker, no extra approval, no unverified-app warning.',
+    items: [
+      {
+        category: 'new',
+        text: 'Shared collections now travel through PostDove sharing, readable only by you and the person you invited. Accepting an invitation is all it takes.',
+      },
+      {
+        category: 'improved',
+        text: 'Edits from both sides sync through the same channel, with the same conflict protection. Your Google Drive copy stays as the owner backup.',
+      },
+      {
+        category: 'improved',
+        text: 'Collections shared with older versions upgrade automatically the next time the owner opens PostDove.',
+      },
+    ],
+  },
+  {
     version: '0.2.39',
     title: 'No More "Google Has Not Verified This App" Warning',
     date: '2026-12-17',

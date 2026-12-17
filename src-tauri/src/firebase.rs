@@ -227,6 +227,8 @@ pub struct Invitation {
     link: String,
     created_at: String,
     accepted: bool,
+    #[serde(skip)]
+    sender_uid: String,
 }
 
 fn invitation_id(uid: &str, recipient: &str, file: &str) -> String {
@@ -277,6 +279,10 @@ pub(crate) async fn notify(firebase: &Firebase, recipient: &str, file: &str) -> 
 pub async fn firebase_invitations(
     firebase: State<'_, Firebase>,
 ) -> Result<Vec<Invitation>, String> {
+    list_invitations(&firebase).await
+}
+
+async fn list_invitations(firebase: &Firebase) -> Result<Vec<Invitation>, String> {
     let (_, recipient, token) = firebase.credentials().await?;
     let response = client()?.post(format!("{}:runQuery", endpoint()?)).bearer_auth(token)
         .json(&json!({"structuredQuery":{
@@ -297,6 +303,10 @@ pub async fn firebase_invitations(
                 accepted: doc["fields"]["accepted"]["booleanValue"]
                     .as_bool()
                     .unwrap_or(false),
+                sender_uid: doc["fields"]["senderUid"]["stringValue"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
             })
         })
         .collect();
@@ -342,4 +352,198 @@ pub async fn firebase_dismiss(firebase: State<'_, Firebase>, id: String) -> Resu
         .map_err(|_| "Could not dismiss the invitation.")?;
     let _: Value = read_json(response, 100_000).await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shared-collection relay.
+//
+// Google only lets an app read another person's Drive file after a per-file
+// approval (Google Picker) or with the restricted full-Drive scope (which shows
+// the "unverified app" warning). To let invited collaborators open shared
+// collections with neither, the owner also stores each shared snapshot in
+// Firestore at `shares/{ownerUid}_{fileId}`. Security rules only let the owner
+// and the invited recipient read it; the recipient may only replace the
+// snapshot. Drive stays the owner's own backup copy.
+// ---------------------------------------------------------------------------
+
+pub(crate) struct RelayDoc {
+    pub snapshot: Value,
+    pub update_time: String,
+    pub updated_by: Option<String>,
+}
+
+pub(crate) enum RelayWrite {
+    Saved,
+    Conflict,
+    Denied,
+}
+
+fn valid_file_id(id: &str) -> bool {
+    (8..=160).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn valid_uid(uid: &str) -> bool {
+    !uid.is_empty() && uid.len() <= 128 && uid.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn share_path(owner_uid: &str, file_id: &str) -> Result<String, String> {
+    if !valid_uid(owner_uid) || !valid_file_id(file_id) {
+        return Err("Invalid shared collection reference.".into());
+    }
+    Ok(format!("{}/shares/{owner_uid}_{file_id}", endpoint()?))
+}
+
+impl Firebase {
+    pub(crate) async fn uid(&self) -> Result<String, String> {
+        Ok(self.account().await?.0)
+    }
+}
+
+/// Owner UID of a shared snapshot: the sender of an invitation addressed to
+/// this account for that file, or this account itself (its own share).
+pub(crate) async fn relay_owner(firebase: &Firebase, file_id: &str) -> Option<String> {
+    let link = format!("https://drive.google.com/file/d/{file_id}/view");
+    if let Ok(invitations) = list_invitations(firebase).await {
+        if let Some(found) = invitations
+            .iter()
+            .find(|invitation| invitation.link == link && valid_uid(&invitation.sender_uid))
+        {
+            return Some(found.sender_uid.clone());
+        }
+    }
+    firebase.uid().await.ok()
+}
+
+pub(crate) async fn relay_get(
+    firebase: &Firebase,
+    owner_uid: &str,
+    file_id: &str,
+) -> Result<Option<RelayDoc>, String> {
+    let path = share_path(owner_uid, file_id)?;
+    let (_, _, token) = firebase.credentials().await?;
+    let response = client()?
+        .get(path)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| "Could not reach the PostDove sharing service.")?;
+    // Missing, or rules not deployed / not a member: let callers fall back to Drive.
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Ok(None);
+    }
+    let doc: Value = read_json(response, 4_000_000).await?;
+    let raw = doc["fields"]["snapshot"]["stringValue"]
+        .as_str()
+        .ok_or("The shared collection is empty.")?;
+    let snapshot = serde_json::from_str(raw).map_err(|_| "The shared collection is damaged.")?;
+    Ok(Some(RelayDoc {
+        snapshot,
+        update_time: doc["updateTime"].as_str().unwrap_or_default().to_owned(),
+        updated_by: doc["fields"]["updatedBy"]["stringValue"]
+            .as_str()
+            .map(str::to_owned),
+    }))
+}
+
+/// Write a snapshot. The owner (`recipient` = Some) writes the whole document
+/// and may create it; a recipient (`recipient` = None) only replaces the
+/// snapshot. `expected` guards against overwriting a newer version.
+pub(crate) async fn relay_put(
+    firebase: &Firebase,
+    owner_uid: &str,
+    file_id: &str,
+    recipient: Option<&str>,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<RelayWrite, String> {
+    let path = share_path(owner_uid, file_id)?;
+    let (uid, email, token) = firebase.credentials().await?;
+    let mut fields = json!({
+        "snapshot": {"stringValue": content},
+        "updatedBy": {"stringValue": email},
+    });
+    let mut query: Vec<(&str, String)> = Vec::new();
+    match recipient {
+        Some(recipient) => {
+            if uid != owner_uid {
+                return Err("Only the owner can publish this shared collection.".into());
+            }
+            fields["ownerUid"] = json!({"stringValue": uid});
+            fields["owner"] = json!({"stringValue": email});
+            fields["recipient"] = json!({"stringValue": recipient.trim().to_lowercase()});
+            fields["fileId"] = json!({"stringValue": file_id});
+        }
+        None => {
+            query.push(("updateMask.fieldPaths", "snapshot".into()));
+            query.push(("updateMask.fieldPaths", "updatedBy".into()));
+        }
+    }
+    if let Some(expected) = expected.filter(|value| !value.is_empty()) {
+        query.push(("currentDocument.updateTime", expected.to_owned()));
+    }
+    let response = client()?
+        .patch(path)
+        .query(&query)
+        .bearer_auth(token)
+        .json(&json!({ "fields": fields }))
+        .send()
+        .await
+        .map_err(|_| "Could not save to the PostDove sharing service.")?;
+    let status = response.status();
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Ok(RelayWrite::Denied);
+    }
+    if status == reqwest::StatusCode::CONFLICT
+        || status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::BAD_REQUEST
+    {
+        let body = response.text().await.unwrap_or_default();
+        if status != reqwest::StatusCode::BAD_REQUEST || body.contains("FAILED_PRECONDITION") {
+            return Ok(RelayWrite::Conflict);
+        }
+        return Err("The PostDove sharing service rejected the shared collection.".into());
+    }
+    let _: Value = read_json(response, 4_000_000).await?;
+    Ok(RelayWrite::Saved)
+}
+
+pub(crate) async fn relay_delete(firebase: &Firebase, file_id: &str) -> Result<(), String> {
+    let uid = firebase.uid().await?;
+    let path = share_path(&uid, file_id)?;
+    let (_, _, token) = firebase.credentials().await?;
+    let response = client()?
+        .delete(path)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| "Could not remove the shared collection.")?;
+    if response.status().is_success()
+        || matches!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN
+        )
+    {
+        Ok(())
+    } else {
+        Err("Drive access was removed, but the shared copy could not be deleted.".into())
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[test]
+    fn share_references_are_validated() {
+        assert!(valid_file_id("1AbC-def_GHIjk"));
+        assert!(!valid_file_id("short"));
+        assert!(!valid_file_id("has/slash/inside"));
+        assert!(valid_uid("aZ09xyz"));
+        assert!(!valid_uid("bad_uid"));
+        assert!(!valid_uid(""));
+    }
 }

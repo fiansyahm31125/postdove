@@ -355,7 +355,141 @@ fn find_pairing_conflict(
     None
 }
 
+/// Where a shared snapshot was read from, and the version to guard the next write.
+enum ShareVersion {
+    Drive(Option<reqwest::header::HeaderValue>),
+    Relay { owner_uid: String, update_time: String },
+}
+
+enum StoreOutcome {
+    Saved,
+    Conflict,
+    Forbidden,
+}
+
+/// Read a shared snapshot: the Firestore relay copy first (works for invited
+/// collaborators without any Drive file permission), then the Drive file.
+async fn load_shared(
+    firebase: &crate::firebase::Firebase,
+    token: Option<&str>,
+    id: &str,
+    owner_uid: Option<&str>,
+) -> Result<(Value, ShareVersion, Option<SnapshotRemoteMeta>), String> {
+    if let Some(owner) = owner_uid {
+        if let Ok(Some(doc)) = crate::firebase::relay_get(firebase, owner, id).await {
+            let meta = SnapshotRemoteMeta {
+                last_modifying_email: doc.updated_by,
+                last_modifying_name: None,
+            };
+            return Ok((
+                doc.snapshot,
+                ShareVersion::Relay {
+                    owner_uid: owner.to_owned(),
+                    update_time: doc.update_time,
+                },
+                Some(meta),
+            ));
+        }
+    }
+    let token = token.ok_or(
+        "DRIVE_FILE_ACCESS: Google Drive has not allowed PostDove to read this file.",
+    )?;
+    let (snapshot, etag, meta) = read_snapshot_file_with_meta(token, id).await?;
+    Ok((snapshot, ShareVersion::Drive(etag), meta))
+}
+
+/// Write a shared snapshot back where it was read from. `owner_recipient` is
+/// set when the owner writes: the owner also refreshes its Drive copy and
+/// creates the relay copy for shares made before the relay existed.
+async fn store_shared(
+    firebase: &crate::firebase::Firebase,
+    token: Option<&str>,
+    id: &str,
+    version: &ShareVersion,
+    content: &[u8],
+    owner_recipient: Option<&str>,
+) -> Result<StoreOutcome, String> {
+    let text = std::str::from_utf8(content).map_err(|_| "Could not encode the snapshot.")?;
+    match version {
+        ShareVersion::Relay {
+            owner_uid,
+            update_time,
+        } => {
+            match crate::firebase::relay_put(
+                firebase,
+                owner_uid,
+                id,
+                owner_recipient,
+                text,
+                Some(update_time),
+            )
+            .await?
+            {
+                crate::firebase::RelayWrite::Saved => {
+                    if let (Some(_), Some(token)) = (owner_recipient, token) {
+                        let _ = write_drive_snapshot(token, id, content, None).await;
+                    }
+                    Ok(StoreOutcome::Saved)
+                }
+                crate::firebase::RelayWrite::Conflict => Ok(StoreOutcome::Conflict),
+                crate::firebase::RelayWrite::Denied => Ok(StoreOutcome::Forbidden),
+            }
+        }
+        ShareVersion::Drive(etag) => {
+            let token = token.ok_or(
+                "DRIVE_FILE_ACCESS: Google Drive has not allowed PostDove to read this file.",
+            )?;
+            let outcome = write_drive_snapshot(token, id, content, etag.clone()).await?;
+            if let (StoreOutcome::Saved, Some(recipient)) = (&outcome, owner_recipient) {
+                relay_publish(firebase, id, recipient, text).await;
+            }
+            Ok(outcome)
+        }
+    }
+}
+
+/// Owner-side, best effort: create or refresh the relay copy. If the sharing
+/// rules are not deployed yet this quietly does nothing and Drive keeps working.
+async fn relay_publish(firebase: &crate::firebase::Firebase, id: &str, recipient: &str, text: &str) {
+    if let Ok(uid) = firebase.uid().await {
+        let _ = crate::firebase::relay_put(firebase, &uid, id, Some(recipient), text, None).await;
+    }
+}
+
+async fn write_drive_snapshot(
+    token: &str,
+    id: &str,
+    content: &[u8],
+    etag: Option<reqwest::header::HeaderValue>,
+) -> Result<StoreOutcome, String> {
+    let upload = client()?
+        .patch(format!("{UPLOAD}/{id}"))
+        .bearer_auth(token)
+        .query(&[("uploadType", "media"), ("fields", "id")])
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let upload = match etag {
+        Some(etag) => upload.header(reqwest::header::IF_MATCH, etag),
+        None => upload,
+    };
+    let response = upload
+        .body(content.to_vec())
+        .send()
+        .await
+        .map_err(|_| "Could not update the shared collection.")?;
+    match response.status() {
+        StatusCode::FORBIDDEN => Ok(StoreOutcome::Forbidden),
+        StatusCode::PRECONDITION_FAILED => Ok(StoreOutcome::Conflict),
+        _ => {
+            let _: File = read_json(response, 32_000).await?;
+            Ok(StoreOutcome::Saved)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn publish_pairing(
+    firebase: &crate::firebase::Firebase,
+    recipient: &str,
     http: &Client,
     token: &str,
     mut snapshot: Value,
@@ -369,9 +503,10 @@ async fn publish_pairing(
     fallback_email: Option<&str>,
 ) -> Result<String, String> {
     let timestamp = now_epoch_ms()?;
+    let own_uid = firebase.uid().await.ok();
     if let Some(id) = previous {
         let (prior, _, meta) =
-            read_snapshot_file_with_meta(token, &file_id(id)?).await?;
+            load_shared(firebase, Some(token), &file_id(id)?, own_uid.as_deref()).await?;
         if !force {
             if let Some(conflict) = find_pairing_conflict(
                 &prior,
@@ -452,7 +587,7 @@ async fn publish_pairing(
             (Method::POST, UPLOAD.to_owned())
         }
     };
-    upload_json(
+    let id = upload_json(
         http,
         token,
         method,
@@ -461,7 +596,11 @@ async fn publish_pairing(
         &content,
         None,
     )
-    .await
+    .await?;
+    if let Ok(text) = std::str::from_utf8(&content) {
+        relay_publish(firebase, &id, recipient, text).await;
+    }
+    Ok(id)
 }
 
 async fn upload_json(
@@ -929,15 +1068,24 @@ pub async fn drive_outgoing_edits(
 ) -> Result<Vec<Value>, String> {
     let (directory, _) = pairing_directory(&app, &firebase).await?;
     let token = login.drive_token().await?;
+    let own_uid = firebase.uid().await.ok();
     let (_, pairings) = load_drive_pairings(&client()?, &token, &directory).await?;
     let mut edits = Vec::new();
     for pairing in pairings {
         let Ok(id) = file_id(&pairing.file_id) else {
             continue;
         };
-        let Ok((snapshot, _, meta)) = read_snapshot_file_with_meta(&token, &id).await else {
+        let Ok((snapshot, version, meta)) =
+            load_shared(&firebase, Some(&token), &id, own_uid.as_deref()).await
+        else {
             continue;
         };
+        if matches!(version, ShareVersion::Drive(_)) {
+            // Share made before the relay existed: give the recipient a relay copy.
+            if let Ok(text) = serde_json::to_string(&snapshot) {
+                relay_publish(&firebase, &id, &pairing.email, &text).await;
+            }
+        }
         let encoded = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?;
         let Ok(public) = decode_snapshot(&encoded) else {
             continue;
@@ -1070,6 +1218,8 @@ pub async fn drive_share_enabled(
         });
     let key = format!("{:x}", Sha256::digest(email.as_bytes()));
     let id = publish_pairing(
+        &firebase,
+        &email,
         &http,
         &token,
         snapshot,
@@ -1237,15 +1387,22 @@ pub async fn drive_disconnect_pairing(
         }
     }
     crate::firebase::withdraw(&firebase, &pairing.email, &id).await?;
+    crate::firebase::relay_delete(&firebase, &id).await?;
     pairings.retain(|pairing| pairing.email != email);
     save_drive_pairings(&http, &token, file, &pairings).await
 }
 
 #[tauri::command]
-pub async fn drive_read(login: State<'_, GoogleLogin>, link: String) -> Result<Value, String> {
-    let token = login.drive_token().await?;
+pub async fn drive_read(
+    login: State<'_, GoogleLogin>,
+    firebase: State<'_, crate::firebase::Firebase>,
+    link: String,
+) -> Result<Value, String> {
     let id = file_id(&link)?;
-    read_snapshot(&token, &id).await
+    let token = login.drive_token().await.ok();
+    let owner = crate::firebase::relay_owner(&firebase, &id).await;
+    let (snapshot, _, _) = load_shared(&firebase, token.as_deref(), &id, owner.as_deref()).await?;
+    decode_snapshot(&serde_json::to_vec(&snapshot).map_err(|_| "Could not encode the snapshot.")?)
 }
 
 async fn read_snapshot(token: &str, id: &str) -> Result<Value, String> {
@@ -1467,12 +1624,14 @@ pub async fn drive_save_request(
 ) -> Result<Value, String> {
     let _guard = writes.0.lock().await;
     let id = file_id(&link)?;
-    let token = login.drive_token().await?;
+    let token = login.drive_token().await.ok();
+    let owner = crate::firebase::relay_owner(&firebase, &id).await;
     let actor_email = resolve_actor_email(&firebase, &login).await;
     let force = force.unwrap_or(false);
 
     for attempt in 0..2 {
-        let (mut snapshot, etag, meta) = read_snapshot_file_with_meta(&token, &id).await?;
+        let (mut snapshot, version, meta) =
+            load_shared(&firebase, token.as_deref(), &id, owner.as_deref()).await?;
         if snapshot["format"] != "postdove-drive-v1" {
             return Err("The file is not a PostDove snapshot.".into());
         }
@@ -1553,29 +1712,17 @@ pub async fn drive_save_request(
             return Err("The online snapshot exceeds the size limit.".into());
         }
 
-        let upload = client()?
-            .patch(format!("{UPLOAD}/{id}"))
-            .bearer_auth(&token)
-            .query(&[("uploadType", "media"), ("fields", "id")])
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
-        let upload = match etag {
-            Some(etag) => upload.header(reqwest::header::IF_MATCH, etag),
-            None => upload,
-        };
-        let response = upload
-            .body(content.clone())
-            .send()
-            .await
-            .map_err(|_| "Could not save the online request.")?;
-        match response.status() {
-            StatusCode::FORBIDDEN => {
-                return Err("Google Drive denied editing. Ask the owner to run Update collections to upgrade the pairing to Editor access.".into());
+        match store_shared(&firebase, token.as_deref(), &id, &version, &content, None).await? {
+            StoreOutcome::Forbidden => {
+                return Err("Editing was denied. Ask the owner to run Update collections to give you Editor access.".into());
             }
-            StatusCode::PRECONDITION_FAILED => {
+            StoreOutcome::Conflict => {
                 if force && attempt == 0 {
                     continue;
                 }
-                if let Ok((latest_raw, _, latest_meta)) = read_snapshot_file_with_meta(&token, &id).await {
+                if let Ok((latest_raw, _, latest_meta)) =
+                    load_shared(&firebase, token.as_deref(), &id, owner.as_deref()).await
+                {
                     let latest_req = latest_raw["requests"]
                         .as_array()
                         .into_iter()
@@ -1599,9 +1746,8 @@ pub async fn drive_save_request(
                 }
                 return Err("The online collection changed while saving. Refresh it and try again.".into());
             }
-            _ => {}
+            StoreOutcome::Saved => {}
         }
-        let _: File = read_json(response, 32_000).await?;
         return decode_snapshot(&content);
     }
     Err("Could not save the online request after conflict retry.".into())
@@ -1632,6 +1778,7 @@ pub async fn drive_push_request(
         .to_owned();
     let (directory, actor_email) = pairing_directory(&app, &firebase).await?;
     let token = login.drive_token().await?;
+    let own_uid = firebase.uid().await.ok();
     let http = client()?;
     let (_, pairings) = load_drive_pairings(&http, &token, &directory).await?;
     let matching: Vec<_> = pairings
@@ -1651,7 +1798,8 @@ pub async fn drive_push_request(
             continue;
         };
         for attempt in 0..2 {
-            let (mut snapshot, etag, meta) = read_snapshot_file_with_meta(&token, &id).await?;
+            let (mut snapshot, version, meta) =
+                load_shared(&firebase, Some(&token), &id, own_uid.as_deref()).await?;
             if snapshot["format"] != "postdove-drive-v1" {
                 continue;
             }
@@ -1751,25 +1899,25 @@ pub async fn drive_push_request(
             if content.len() > MAX_BYTES {
                 return Err("The online snapshot exceeds the size limit.".into());
             }
-            let upload = http
-                .patch(format!("{UPLOAD}/{id}"))
-                .bearer_auth(&token)
-                .query(&[("uploadType", "media"), ("fields", "id")])
-                .header(reqwest::header::CONTENT_TYPE, "application/json");
-            let upload = match etag {
-                Some(etag) => upload.header(reqwest::header::IF_MATCH, etag),
-                None => upload,
-            };
-            let response = upload
-                .body(content.clone())
-                .send()
-                .await
-                .map_err(|_| "Could not update the shared collection.")?;
-            if response.status() == StatusCode::PRECONDITION_FAILED {
+            let outcome = store_shared(
+                &firebase,
+                Some(&token),
+                &id,
+                &version,
+                &content,
+                Some(&pairing.email),
+            )
+            .await?;
+            if matches!(outcome, StoreOutcome::Forbidden) {
+                return Err("Could not update the shared collection.".into());
+            }
+            if matches!(outcome, StoreOutcome::Conflict) {
                 if attempt == 0 && force {
                     continue;
                 }
-                if let Ok((latest_raw, _, latest_meta)) = read_snapshot_file_with_meta(&token, &id).await {
+                if let Ok((latest_raw, _, latest_meta)) =
+                    load_shared(&firebase, Some(&token), &id, own_uid.as_deref()).await
+                {
                     let latest_req = latest_raw["requests"]
                         .as_array()
                         .into_iter()
@@ -1794,7 +1942,6 @@ pub async fn drive_push_request(
                 }
                 return Err("The online collection changed while saving. Try again.".into());
             }
-            let _: File = read_json(response, 32_000).await?;
             if let Ok(decoded) = decode_snapshot(&content) {
                 if let Some(pub_req) = decoded["requests"]
                     .as_array()

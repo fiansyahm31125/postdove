@@ -34,5 +34,61 @@ service cloud.firestore {
         && request.resource.data.link is string
         && request.resource.data.link.matches('https://drive[.]google[.]com/file/d/[A-Za-z0-9_-]{8,160}/view');
     }
+
+    // Shared-collection relay: the owner's snapshot for one invited recipient.
+    // Lets the recipient open and edit it without any Google Drive file
+    // permission (no Google Picker, no full-Drive scope).
+    match /shares/{shareId} {
+      function myEmail() {
+        return request.auth.token.email.lower();
+      }
+
+      function isOwner() {
+        return googleUser() && resource.data.ownerUid == request.auth.uid;
+      }
+
+      function isRecipient() {
+        return googleUser() && resource.data.recipient == myEmail();
+      }
+
+      function validRecipient(data) {
+        return data.recipient is string
+          && data.recipient.size() <= 254
+          && data.recipient == data.recipient.lower()
+          && data.recipient.matches('[^ @]+@[^ @]+[.][^ @]+')
+          && data.recipient != data.owner;
+      }
+
+      function validSnapshot(data) {
+        return data.snapshot is string
+          && data.snapshot.size() <= 800000
+          && data.updatedBy == myEmail();
+      }
+
+      allow get: if isOwner() || isRecipient();
+
+      allow create: if googleUser()
+        && request.resource.data.keys().hasOnly(['ownerUid', 'owner', 'recipient', 'fileId', 'snapshot', 'updatedBy'])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.owner == myEmail()
+        && request.resource.data.fileId is string
+        && request.resource.data.fileId.matches('[A-Za-z0-9_-]{8,160}')
+        && shareId == request.auth.uid + '_' + request.resource.data.fileId
+        && validRecipient(request.resource.data)
+        && validSnapshot(request.resource.data);
+
+      allow update: if (
+          isOwner()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['snapshot', 'updatedBy', 'recipient'])
+          && validRecipient(request.resource.data)
+          && validSnapshot(request.resource.data)
+        ) || (
+          isRecipient()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['snapshot', 'updatedBy'])
+          && validSnapshot(request.resource.data)
+        );
+
+      allow delete: if isOwner();
+    }
   }
 }
