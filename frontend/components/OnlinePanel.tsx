@@ -408,10 +408,11 @@ export function OnlinePanel({
 
   return (
     <dialog ref={dialog} aria-labelledby="online-title" onClose={onClose}
-      className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-auto rounded-lg border border-ui-border bg-ui-surface p-5 text-[13px] text-ui-ink ide-shadow backdrop:bg-black/65">
+      className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-[640px] overflow-auto rounded-2xl border border-ui-border bg-ui-surface p-5 text-[13px] text-ui-ink ide-shadow">
       <header className="flex items-center justify-between gap-2">
-        <h2 id="online-title" className="flex items-center gap-2 text-base font-semibold">
-          <Cloud size={17} aria-hidden="true" /> Online Sharing
+        <h2 id="online-title" className="flex items-center gap-2.5 text-[15px] font-semibold">
+          <span className="grid h-8 w-8 place-items-center rounded-[9px] bg-ui-accent/15 text-ui-accent"><Cloud size={17} aria-hidden="true" /></span>
+          Online Sharing
         </h2>
         <button type="button" className="cursor-pointer rounded p-1 hover:bg-ui-hover" aria-label="Close Online Sharing" onClick={onClose}><X size={16} /></button>
       </header>
@@ -479,7 +480,7 @@ export function OnlinePanel({
           const accessIdx = load?.status === 'failed' ? load.error.indexOf('DRIVE_FILE_ACCESS:') : -1;
           const needsFileAccess = accessIdx !== -1;
           return (
-            <div key={invitation.id} className="flex flex-wrap items-center gap-2 border-b border-ui-border pb-2">
+            <div key={invitation.id} className="flex flex-wrap items-center gap-3 rounded-xl border border-ui-border bg-ui-elevated p-3">
               <div className="min-w-[9rem] flex-1">
                 <span className="block break-all">{invitation.sender}</span>
                 <span className="text-[11px] text-ui-secondary">{invitation.accepted ? 'Accepted' : 'Pending'}</span>
@@ -503,10 +504,10 @@ export function OnlinePanel({
                   }
                   onDismiss(invitation.id);
                 })}>{invitation.accepted ? 'Remove' : 'Decline'}</button>
-              {invitation.accepted && (needsFileAccess || (!connected && !load)) && <div className="w-full">
+              {invitation.accepted && (needsFileAccess || (!connected && !load)) && <div className="w-full rounded-xl border border-ui-accent/35 bg-ui-accent/10 p-3">
                 <button type="button" className={primaryStyle} disabled={!!busy}
                   onClick={() => void run(
-                    isTauri() ? 'Waiting for Google Picker in your browser…' : 'Authorizing Google Drive access…',
+                    'Waiting for Google consent in your browser…',
                     async () => {
                       if (isTauri()) {
                         await invoke('drive_authorize_invitation', { link: invitation.link });
@@ -515,15 +516,16 @@ export function OnlinePanel({
                       }
                       onDriveConnected(true);
                       onRetryLoad(invitation.id);
-                      setStatus('File access granted. Loading collection…');
+                      setStatus('Drive access granted. Loading collection…');
                     },
-                  )}>Allow access to this file</button>
+                  )}>Allow Drive access</button>
+                <p className="mt-1 text-[11px] text-ui-secondary">One-time permission. After this, every collection shared with you opens automatically.</p>
               </div>}
               {invitation.accepted && load?.status === 'loading' && <p role="status" className="w-full text-[11px] text-ui-secondary">Loading collection…</p>}
-              {invitation.accepted && load?.status === 'ready' && <p className="w-full text-[11px] text-ui-secondary">Available in Collections.</p>}
+              {invitation.accepted && load?.status === 'ready' && <p className="inline-flex w-full items-center gap-1.5 text-[12px] font-medium text-ui-green"><CheckCircle2 size={13} aria-hidden="true" /> Opened automatically · available in Collections.</p>}
               {invitation.accepted && load?.status === 'failed' && <div className="w-full space-y-1 text-[11px]">
                 <p className="text-ui-error-text">
-                  {needsFileAccess ? load.error.slice(accessIdx + 'DRIVE_FILE_ACCESS:'.length).trim() : load.error}
+                  {needsFileAccess ? 'PostDove needs Google Drive access to open this shared collection.' : load.error}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {connected && <button type="button" className={actionStyle} disabled={!!busy} onClick={() => onRetryLoad(invitation.id)}>Retry loading</button>}

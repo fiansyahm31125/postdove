@@ -1,6 +1,11 @@
 @import "tailwindcss";
 
 @theme {
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.625rem;
+  --radius-xl: 0.875rem;
+  --radius-2xl: 1.125rem;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -37,19 +42,19 @@
 @layer base {
   :root, .theme-preview {
     color-scheme: dark;
-    --ui-canvas: #121316;
-    --ui-surface: #1A1C20;
-    --ui-elevated: #22252A;
-    --ui-hover: #282B31;
-    --ui-border: #2E323A;
-    --ui-ink: #F3F4F6;
-    --ui-secondary: #9CA3AF;
-    --ui-muted: #6B7280;
+    --ui-canvas: #0F1115;
+    --ui-surface: #15181D;
+    --ui-elevated: #1B1F26;
+    --ui-hover: #222731;
+    --ui-border: #262B34;
+    --ui-ink: #ECEEF2;
+    --ui-secondary: #9BA3B0;
+    --ui-muted: #7B8594;
     --ui-accent: #FF6C37;
-    --ui-blue: #3B82F6;
-    --ui-green: #10B981;
-    --ui-danger: #F43F5E;
-    --ui-amber: #F59E0B;
+    --ui-blue: #60A5FA;
+    --ui-green: #34D399;
+    --ui-danger: #F87171;
+    --ui-amber: #FBBF24;
     --ui-accent-hover: #FF7D4D;
     --ui-string: #4EDEA3;
     --ui-number: #FFB59D;
@@ -67,11 +72,11 @@
 
   [data-mode="light"] {
     color-scheme: light;
-    --ui-canvas: #F7F8FA;
+    --ui-canvas: #F6F7F9;
     --ui-surface: #FFFFFF;
-    --ui-elevated: #EBEEF3;
-    --ui-hover: #E1E6EE;
-    --ui-border: #CDD4DF;
+    --ui-elevated: #EEF1F5;
+    --ui-hover: #E4E8EE;
+    --ui-border: #D8DEE7;
     --ui-ink: #192231;
     --ui-secondary: #46556A;
     --ui-muted: #59687D;
@@ -619,4 +624,69 @@ dialog::backdrop {
 .ide-checkbox:disabled {
   cursor: not-allowed;
   opacity: 0.65;
+}
+
+/* ── PostDove Slate polish: applies to every screen and dialog ── */
+html {
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  font-feature-settings: "cv11", "ss03";
+}
+
+::selection {
+  background: color-mix(in srgb, var(--ui-accent) 32%, transparent);
+}
+
+:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ui-accent) 75%, transparent);
+  outline-offset: 2px;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline-offset: 0;
+}
+
+dialog {
+  border-radius: 16px;
+}
+
+dialog::backdrop {
+  background: rgb(5 7 10 / 0.62);
+  backdrop-filter: blur(3px);
+}
+
+.ide-shadow {
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.02);
+}
+
+[data-mode="light"] .ide-shadow {
+  box-shadow: 0 24px 60px rgba(25, 34, 49, 0.18), 0 0 0 1px rgba(25, 34, 49, 0.04);
+}
+
+.ide-cta {
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--ui-accent) 28%, transparent);
+}
+
+/* Softer, rounder controls in the default style (other styles keep their own radius). */
+html[data-style="minimalism"] [class*="rounded-[4px]"],
+html[data-style="minimalism"] .rounded {
+  border-radius: 8px;
+}
+
+html[data-style="minimalism"] [class*="rounded-[3px]"] {
+  border-radius: 6px;
+}
+
+html[data-style="minimalism"] .postdove-shell > header {
+  background: var(--ui-surface);
+}
+
+html[data-style="minimalism"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+html[data-style="minimalism"] textarea {
+  border-radius: 8px;
 }

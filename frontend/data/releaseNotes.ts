@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.38',
+    title: 'PostDove Slate UI & One-Click Shared Collections',
+    date: '2026-12-17',
+    summary: 'A refreshed interface across every screen, and invited collections now open without picking a file in Google Picker.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Accepted invitations open automatically. PostDove now requests Google Drive access once (instead of per-file Google Picker selection), so shared collections load by themselves.',
+      },
+      {
+        category: 'improved',
+        text: 'New "Slate" look: cooler dark palette, higher-contrast muted text, softer 8px radii, clearer focus rings, pill navigation and a glowing Send button.',
+      },
+      {
+        category: 'improved',
+        text: 'Online Sharing dialog redesigned with invitation cards and a single one-time "Allow Drive access" prompt only when needed.',
+      },
+    ],
+  },
+  {
     version: '0.2.36',
     title: 'Fix tauri.conf.json Syntax & Release Build',
     date: '2026-12-17',

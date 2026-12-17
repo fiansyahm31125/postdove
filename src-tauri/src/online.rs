@@ -481,6 +481,7 @@ pub(crate) fn google_client_id() -> Option<String> {
 #[derive(Debug)]
 struct GoogleCallback {
     code: String,
+    #[allow(dead_code)]
     picked_file_ids: Option<String>,
 }
 
@@ -531,7 +532,23 @@ async fn callback(listener: TcpListener, expected_state: &str) -> Result<GoogleC
     }
 }
 
-async fn google_authorize(scope: &str, picker: Option<(&str, &str)>) -> Result<Value, String> {
+/// Full Drive scope: lets an invited collaborator open a file the owner shared
+/// with them by ID, so no Google Picker step is needed.
+const DRIVE_FULL_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+const DRIVE_APP_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+
+fn drive_scope_granted(token: &Value) -> bool {
+    token["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .any(|scope| scope == DRIVE_FULL_SCOPE || scope == DRIVE_APP_SCOPE)
+}
+
+/// Re-consent for an already signed-in account: no account chooser, no file picker.
+struct ConsentFor<'a>(&'a str);
+
+async fn google_authorize(scope: &str, consent: Option<ConsentFor<'_>>) -> Result<Value, String> {
     let config = |name, embedded| std::env::var(name).ok().or(embedded);
     let id = google_client_id()
         .ok_or("Google sign-in is not configured. Set POSTDOVE_GOOGLE_CLIENT_ID for a Google Desktop OAuth client.")?;
@@ -563,32 +580,22 @@ async fn google_authorize(scope: &str, picker: Option<(&str, &str)>) -> Result<V
         ("code_challenge_method", "S256"),
         (
             "prompt",
-            if picker.is_some() {
+            if consent.is_some() {
                 "consent"
             } else {
                 "select_account"
             },
         ),
+        ("access_type", "offline"),
     ]);
-    if let Some((file_id, account)) = picker {
-        url.query_pairs_mut().extend_pairs([
-            ("trigger_onepick", "true"),
-            ("file_ids", file_id),
-            ("login_hint", account),
-        ]);
-    } else {
-        url.query_pairs_mut().extend_pairs([("access_type", "offline")]);
+    if let Some(ConsentFor(account)) = consent {
+        url.query_pairs_mut().extend_pairs([("login_hint", account)]);
     }
     open::that_detached(url.as_str())
         .map_err(|_| "Could not open the browser for Google sign-in.")?;
     let callback = timeout(Duration::from_secs(180), callback(listener, &state))
         .await
         .map_err(|_| "Google sign-in expired. Try again.")??;
-    if let Some((file_id, _)) = picker {
-        if !picked_ids_match(callback.picked_file_ids.as_deref(), file_id) {
-            return Err("Select the file from this PostDove invitation in Google Picker.".into());
-        }
-    }
     let mut form = vec![
         ("client_id", id),
         ("redirect_uri", redirect),
@@ -606,10 +613,6 @@ async fn google_authorize(scope: &str, picker: Option<(&str, &str)>) -> Result<V
         .await
         .map_err(|_| "Could not exchange the Google sign-in code.")?;
     read_json(response, 32_000).await
-}
-
-fn picked_ids_match(picked: Option<&str>, expected_id: &str) -> bool {
-    picked.is_some_and(|raw| raw.split(',').any(|id| id.trim() == expected_id))
 }
 
 impl DriveSession {
@@ -650,12 +653,12 @@ pub async fn drive_authorize_invitation(
         .as_ref()
         .map(|profile| profile.email.clone())
         .ok_or("Sign in to PostDove first.")?;
-    let file_id = crate::drive::file_id(&link)?;
-    let token = google_authorize(
-        "https://www.googleapis.com/auth/drive.file",
-        Some((&file_id, &email)),
-    )
-    .await?;
+    // Validate the invitation link, then ask once for full Drive access.
+    crate::drive::file_id(&link)?;
+    let token = google_authorize(DRIVE_FULL_SCOPE, Some(ConsentFor(&email))).await?;
+    if !drive_scope_granted(&token) {
+        return Err("Google Drive permission was declined. Allow Drive access to open shared collections.".into());
+    }
     let access = token["access_token"]
         .as_str()
         .ok_or("Google did not return a Drive access token.")?;
@@ -665,7 +668,7 @@ pub async fn drive_authorize_invitation(
         .query(&[("fields", "user(emailAddress)")])
         .send()
         .await
-        .map_err(|_| "Could not verify the Google Picker account.")?;
+        .map_err(|_| "Could not verify the Google account.")?;
     let about: Value = read_json(response, 32_000).await?;
     if !about["user"]["emailAddress"]
         .as_str()
@@ -714,7 +717,7 @@ pub async fn google_login(
     crate::firebase::ensure_configured()?;
     let needs_drive = drive.unwrap_or(false);
     let scope = if needs_drive {
-        "openid email profile https://www.googleapis.com/auth/drive.file"
+        "openid email profile https://www.googleapis.com/auth/drive"
     } else {
         "openid email profile"
     };
@@ -733,15 +736,9 @@ pub async fn google_login(
     if !profile.email_verified || profile.email.is_empty() || profile.sub.is_empty() {
         return Err("Google did not return a verified account.".into());
     }
-    if needs_drive
-        && !token["scope"]
-            .as_str()
-            .unwrap_or_default()
-            .split_whitespace()
-            .any(|scope| scope == "https://www.googleapis.com/auth/drive.file")
-    {
+    if needs_drive && !drive_scope_granted(&token) {
         return Err(
-            "Google Drive permission was declined. Connect again and allow access to app files."
+            "Google Drive permission was declined. Connect again and allow Drive access."
                 .into(),
         );
     }
@@ -879,11 +876,13 @@ mod tests {
     }
 
     #[test]
-    fn picked_ids_match_accepts_single_or_comma_separated_ids() {
-        assert!(picked_ids_match(Some("abc123"), "abc123"));
-        assert!(picked_ids_match(Some("other, abc123 ,third"), "abc123"));
-        assert!(!picked_ids_match(Some("other"), "abc123"));
-        assert!(!picked_ids_match(None, "abc123"));
+    fn drive_scope_granted_accepts_full_or_app_scope_only() {
+        let granted = |scope: &str| drive_scope_granted(&json!({ "scope": scope }));
+        assert!(granted("openid email https://www.googleapis.com/auth/drive"));
+        assert!(granted("openid https://www.googleapis.com/auth/drive.file"));
+        assert!(!granted("openid email profile"));
+        assert!(!granted("https://www.googleapis.com/auth/drive.readonly"));
+        assert!(!drive_scope_granted(&json!({})));
     }
 
     #[tokio::test]

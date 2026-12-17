@@ -2521,7 +2521,7 @@ export default function App({
       {/* Top IDE Bar */}
       <header
         data-tauri-drag-region
-        className={`h-[42px] ${isTauri() ? 'pl-3 pr-0' : 'px-3'} bg-ui-surface border-b border-ui-border flex items-center justify-between gap-2 shrink-0 z-30 select-none`}
+        className={`h-[48px] ${isTauri() ? 'pl-3 pr-0' : 'px-3'} bg-ui-surface border-b border-ui-border flex items-center justify-between gap-2 shrink-0 z-30 select-none`}
       >
         {/* Left: Brand & Screen Navigation */}
         <div className="flex items-center gap-3 shrink-0">
@@ -2545,7 +2545,7 @@ export default function App({
             </span>
           </div>
 
-          <nav className="flex items-center gap-0.5 shrink-0">
+          <nav className="flex items-center gap-0.5 shrink-0 rounded-[10px] border border-ui-border bg-ui-canvas p-[3px]">
             {navItems.map((item) => {
               const active = activeScreen === item.id;
               return (
@@ -2553,10 +2553,10 @@ export default function App({
                   key={item.id}
                   type="button"
                   onClick={() => setActiveScreen(item.id)}
-                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-[4px] text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'bg-ui-elevated text-ui-ink'
-                      : 'text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated/50'
+                      ? 'bg-ui-hover text-ui-strong'
+                      : 'text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated'
                   }`}
                 >
                   <span className={active ? 'text-ui-accent' : 'text-ui-muted'}>
@@ -3140,7 +3140,7 @@ export default function App({
                         onClick={() => setActiveRequestId(tabId)}
                         className={`group relative flex items-center gap-2 h-[33px] px-3 border-r border-ui-border cursor-pointer select-none transition-colors shrink-0 max-w-[210px] ${
                           isActive
-                            ? 'bg-ui-elevated text-ui-ink rounded-t-[4px]'
+                            ? 'bg-ui-elevated text-ui-ink rounded-t-[8px]'
                             : 'bg-ui-surface text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated/50'
                         }`}
                       >
@@ -3313,7 +3313,7 @@ export default function App({
                         onClick={() => executeRequest(activeRequest)}
                         disabled={isSendingActive}
                         title="Send HTTP Request (⌘↵)"
-                        className="h-[36px] px-4 inline-flex items-center gap-1.5 bg-ui-accent hover:bg-ui-accent-hover disabled:opacity-70 text-white text-[13px] font-bold rounded-[4px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        className="ide-cta h-[36px] px-4 inline-flex items-center gap-1.5 bg-ui-accent hover:bg-ui-accent-hover disabled:opacity-70 text-white text-[13px] font-semibold rounded-[4px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <Send className="w-3.5 h-3.5" />
                         {isSendingActive ? 'Sending' : 'Send'}
