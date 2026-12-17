@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.39',
+    title: 'No More "Google Has Not Verified This App" Warning',
+    date: '2026-12-17',
+    summary: 'Back to the safe Drive permission so Google no longer shows the unverified-app warning; shared collections ask for approval automatically.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Reverted the full Google Drive permission added in 0.2.38. PostDove uses only the app-file permission again, so sign-in shows no unverified-app warning.',
+      },
+      {
+        category: 'improved',
+        text: 'After you accept an invitation, PostDove opens the one-click Google approval for that file by itself and loads the collection right after you click Allow.',
+      },
+    ],
+  },
+  {
     version: '0.2.38',
     title: 'PostDove Slate UI & One-Click Shared Collections',
     date: '2026-12-17',

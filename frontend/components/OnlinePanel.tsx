@@ -404,6 +404,26 @@ export function OnlinePanel({
 
   const pending = invitations.filter(invitation => !invitation.accepted).length;
 
+  // Accepted invitation whose file Google has not opened to PostDove yet: start the
+  // one-click Google approval by itself, once per invitation, so nobody has to hunt for a button.
+  const autoGrantTried = useRef(new Set<string>());
+  useEffect(() => {
+    if (!isTauri() || busy || !connected) return;
+    const next = invitations.find(invitation =>
+      invitation.accepted
+      && !autoGrantTried.current.has(invitation.id)
+      && invitationSnapshots[invitation.id]?.status === 'failed'
+      && (invitationSnapshots[invitation.id] as { error: string }).error.includes('DRIVE_FILE_ACCESS:'));
+    if (!next) return;
+    autoGrantTried.current.add(next.id);
+    void run('Waiting for Google in your browser…', async () => {
+      await invoke('drive_authorize_invitation', { link: next.link });
+      onDriveConnected(true);
+      onRetryLoad(next.id);
+      setStatus('Access granted. Loading collection…');
+    });
+  }, [invitations, invitationSnapshots, busy, connected]);
+
   const allParentsCollapsed = parentFolderIds.length > 0 && parentFolderIds.every(id => collapsedIds.has(id));
 
   return (
@@ -507,7 +527,7 @@ export function OnlinePanel({
               {invitation.accepted && (needsFileAccess || (!connected && !load)) && <div className="w-full rounded-xl border border-ui-accent/35 bg-ui-accent/10 p-3">
                 <button type="button" className={primaryStyle} disabled={!!busy}
                   onClick={() => void run(
-                    'Waiting for Google consent in your browser…',
+                    isTauri() ? 'Waiting for Google in your browser…' : 'Authorizing Google Drive access…',
                     async () => {
                       if (isTauri()) {
                         await invoke('drive_authorize_invitation', { link: invitation.link });
@@ -516,16 +536,16 @@ export function OnlinePanel({
                       }
                       onDriveConnected(true);
                       onRetryLoad(invitation.id);
-                      setStatus('Drive access granted. Loading collection…');
+                      setStatus('Access granted. Loading collection…');
                     },
-                  )}>Allow Drive access</button>
-                <p className="mt-1 text-[11px] text-ui-secondary">One-time permission. After this, every collection shared with you opens automatically.</p>
+                  )}>Allow access to this file</button>
+                <p className="mt-1 text-[11px] text-ui-secondary">Google asks once per shared file. Just click Allow in your browser — the collection opens right after.</p>
               </div>}
               {invitation.accepted && load?.status === 'loading' && <p role="status" className="w-full text-[11px] text-ui-secondary">Loading collection…</p>}
               {invitation.accepted && load?.status === 'ready' && <p className="inline-flex w-full items-center gap-1.5 text-[12px] font-medium text-ui-green"><CheckCircle2 size={13} aria-hidden="true" /> Opened automatically · available in Collections.</p>}
               {invitation.accepted && load?.status === 'failed' && <div className="w-full space-y-1 text-[11px]">
                 <p className="text-ui-error-text">
-                  {needsFileAccess ? 'PostDove needs Google Drive access to open this shared collection.' : load.error}
+                  {needsFileAccess ? 'Google needs your OK to let PostDove open this shared collection.' : load.error}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {connected && <button type="button" className={actionStyle} disabled={!!busy} onClick={() => onRetryLoad(invitation.id)}>Retry loading</button>}

@@ -5,7 +5,7 @@ import type { ApiRequest, CollectionFolder, GoogleAccountProfile } from './types
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const SHARED_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
-const OAUTH_SCOPES = `${SHARED_DRIVE_SCOPE} openid email profile`;
+const OAUTH_SCOPES = `${DRIVE_SCOPE} openid email profile`;
 const SHARED_OAUTH_SCOPES = `${SHARED_DRIVE_SCOPE} openid email profile`;
 const FILES = 'https://www.googleapis.com/drive/v3/files';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
