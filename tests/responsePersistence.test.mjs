@@ -74,3 +74,34 @@ test('serializeResponsesForWorkspace prunes deleted requests and truncates overs
   assert.ok(serialized.r1.body.startsWith('x'.repeat(20)));
   assert.ok(serialized.r1.body.includes('[Truncated persisted response body at 20 chars]'));
 });
+
+test('saved history keeps every entry but clips bodies and redacts credentials', async () => {
+  const { serializeHistoryForWorkspace } = await import('../frontend/utils/responsePersistence.ts');
+  const big = 'x'.repeat(200_000);
+  const history = Array.from({ length: 150 }, (_, index) => ({
+    id: `h${index}`,
+    requestId: 'r1',
+    requestName: 'Big',
+    method: 'POST',
+    resolvedUrl: 'http://localhost/api',
+    requestHeaders: { Authorization: 'Bearer secret', 'X-Trace': 'abc' },
+    requestBody: big,
+    response: makeResponse(200, new Date(2026, 0, 1, 0, 0, index).toISOString(), big),
+    environmentName: 'Local',
+  }));
+  const saved = serializeHistoryForWorkspace(history);
+  assert.equal(saved.length, 150);
+  assert.equal(saved[0].requestHeaders.Authorization, '[redacted]');
+  assert.equal(saved[0].requestHeaders['X-Trace'], 'abc');
+  assert.ok(saved[0].response.body.length < 40_000);
+  assert.ok(saved[149].response.body.length < 5_000);
+  assert.ok(JSON.stringify(saved).length < 10 * 1024 * 1024);
+  assert.equal(history[0].requestHeaders.Authorization, 'Bearer secret', 'in-memory history is untouched');
+});
+
+test('timestamps from MCP (epoch ms strings) and the Workbench (ISO) both parse', async () => {
+  const { timestampMs } = await import('../frontend/utils/responsePersistence.ts');
+  assert.equal(timestampMs('1797617806104'), 1797617806104);
+  assert.equal(timestampMs('2026-12-18T18:16:46.104Z'), 1797617806104);
+  assert.ok(Number.isNaN(timestampMs('')));
+});

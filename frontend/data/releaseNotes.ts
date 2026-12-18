@@ -14,6 +14,66 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.51',
+    title: 'Bug Sweep & Cleaner Screens',
+    date: '2026-12-19',
+    summary: 'A broad bug sweep across requests, sharing, History, Runner and TestRail, with tidier layouts.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Sharing: "Update collections" on a recipient now refreshes only the collections that person already has. Before, it could send them whatever was ticked in the panel for someone else.',
+      },
+      {
+        category: 'fixed',
+        text: 'Saving no longer fails after many requests. History keeps every entry but clips large bodies, and credentials in request headers are no longer stored in plain text.',
+      },
+      {
+        category: 'fixed',
+        text: 'Typing a non-Latin username in Basic auth no longer crashes the whole window. A recovery screen now appears instead of a blank window if anything unexpected breaks.',
+      },
+      {
+        category: 'fixed',
+        text: 'Raw and XML bodies are sent exactly as typed; text after // (for example https://...) is no longer cut off.',
+      },
+      {
+        category: 'fixed',
+        text: 'A failing post-request script no longer replaces the real response with "Network Error", in the Workbench, Runner and TestRail.',
+      },
+      {
+        category: 'fixed',
+        text: 'History showed "Invalid Date" for entries recorded by MCP.',
+      },
+      {
+        category: 'fixed',
+        text: 'Requests: no more duplicate Authorization headers, query parameters stay before #fragments, + in a query means a space, {{variables}} stay readable in the URL, and header values with accents are accepted.',
+      },
+      {
+        category: 'fixed',
+        text: 'Cookies no longer match sibling paths (/api no longer matches /apiv2). cURL snippets escape single quotes.',
+      },
+      {
+        category: 'fixed',
+        text: 'Runner: failing pm.test checks now count as failed, there is a Stop button, and a run stops when you leave the screen.',
+      },
+      {
+        category: 'fixed',
+        text: 'PostDove asks before closing with unsaved request edits, and before discarding edits on a shared request tab.',
+      },
+      {
+        category: 'fixed',
+        text: 'Deleting a folder also removes its TestRail scenarios and cases. Deleting an environment asks first, and environment names cannot be empty.',
+      },
+      {
+        category: 'fixed',
+        text: 'Desktop recipients who never granted Drive access now keep receiving updates to shared collections.',
+      },
+      {
+        category: 'improved',
+        text: 'Runner: the Run button stays visible under a scrolling folder list. Request tabs fit with shorter Pre-request / Post-request labels, and TestRail scenario fields are no longer cut off.',
+      },
+    ],
+  },
+  {
     version: '0.2.50',
     title: 'Active Tab Always Visible',
     date: '2026-12-18',

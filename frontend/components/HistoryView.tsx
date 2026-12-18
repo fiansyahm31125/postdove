@@ -5,6 +5,7 @@ import { formatBytes } from '../utils/httpUtils';
 import { folderAncestors } from '../utils/folderTree';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 import { JsonViewer } from './JsonViewer';
+import { timestampMs } from '../utils/responsePersistence';
 
 interface HistoryViewProps {
   history: HistoryEntry[];
@@ -173,11 +174,10 @@ export function HistoryView({
               const statusStyle = item.response.error
                 ? { text: 'text-ui-danger', bg: 'bg-ui-danger/12' }
                 : getStatusColorClasses(item.response.status);
-              const timeStr = new Date(item.response.timestamp).toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit',
-              });
+              const timeMs = timestampMs(item.response.timestamp);
+              const timeStr = Number.isFinite(timeMs)
+                ? new Date(timeMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                : '';
               return (
                 <div
                   key={item.id}

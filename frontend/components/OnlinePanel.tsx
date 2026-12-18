@@ -88,6 +88,7 @@ export function OnlinePanel({
   const [copiedEmail, setCopiedEmail] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<{
     recipientEmail: string;
+    folderIds: string[];
     conflict: OnlineConflictPayload;
   } | null>(null);
   const [connCheckBusy, setConnCheckBusy] = useState(false);
@@ -445,8 +446,12 @@ export function OnlinePanel({
     });
   }
 
-  function share(email: string, force = false) {
-    const chosenIds = new Set(Array.from(selectedShareIds).filter(id => enabledSet.has(id)));
+  // Whose collections the selection tree was loaded for (via a pairing's "Select").
+  const [selectionFor, setSelectionFor] = useState<string | null>(null);
+
+  /** Folder ids to publish for `email`: an explicit list, else the selection tree. */
+  function share(email: string, force = false, folderIds?: string[]) {
+    const chosenIds = new Set((folderIds ?? Array.from(selectedShareIds)).filter(id => enabledSet.has(id)));
     if (busy || pairingError || !connected || !chosenIds.size || !email.trim()) return;
     setPendingConflict(null);
     void run(force ? 'Overwriting remote changes…' : 'Publishing and sending invitation…', async () => {
@@ -480,7 +485,7 @@ export function OnlinePanel({
       } catch (err) {
         const conflict = parseOnlineConflict(err);
         if (conflict) {
-          setPendingConflict({ recipientEmail: email, conflict });
+          setPendingConflict({ recipientEmail: email, folderIds: [...chosenIds], conflict });
           return;
         }
         throw err;
@@ -697,7 +702,10 @@ export function OnlinePanel({
           <div className="grid gap-2.5 sm:grid-cols-[1fr_auto] sm:items-end">
             <label className="grid gap-1">Recipient’s Google email
               <input type="email" required className={inputStyle} value={recipient} disabled={!!busy}
-                onChange={event => setRecipient(event.target.value)} />
+                onChange={event => {
+                  setRecipient(event.target.value);
+                  if (event.target.value.trim().toLowerCase() !== selectionFor?.toLowerCase()) setSelectionFor(null);
+                }} />
             </label>
             <button className={primaryStyle}
               disabled={!!busy || !!pairingError || !connected || !selectedShareIds.size || !recipient.trim()}>
@@ -744,13 +752,23 @@ export function OnlinePanel({
                       const validIds = pairing.folderIds.filter(id => enabledSet.has(id));
                       setSelectedShareIds(new Set(validIds));
                       setRecipient(pairing.email);
+                      setSelectionFor(pairing.email);
                     }}
                   >
                     Select
                   </button>
                   <button type="button" className={actionStyle}
-                    disabled={!!busy || !!pairingError || !connected || !selectedShareIds.size}
-                    onClick={() => share(pairing.email)}>Update collections</button>
+                    disabled={!!busy || !!pairingError || !connected}
+                    title={selectionFor === pairing.email
+                      ? 'Share the collections selected above with this user'
+                      : 'Refresh the collections this user already has (use Select to change which ones)'}
+                    onClick={() => share(
+                      pairing.email,
+                      false,
+                      // Only use the tree when it was loaded for this user; otherwise
+                      // refresh exactly what they already have, never someone else's picks.
+                      selectionFor === pairing.email ? undefined : pairing.folderIds,
+                    )}>Update collections</button>
                   <button type="button" className={actionStyle} disabled={!!busy || !connected}
                     onClick={() => setDisconnect(pairing.email)}>Disconnect</button>
                 </div>}
@@ -823,7 +841,7 @@ export function OnlinePanel({
               type="button"
               disabled={!!busy}
               className="cursor-pointer rounded bg-ui-amber px-3 py-1.5 font-semibold text-black hover:opacity-90 disabled:opacity-50"
-              onClick={() => share(pendingConflict.recipientEmail, true)}
+              onClick={() => share(pendingConflict.recipientEmail, true, pendingConflict.folderIds)}
             >
               Continue & Overwrite
             </button>

@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client';
-import { useEffect, useState } from 'react';
+import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import App from './App';
 import { UpdateDialog, UpdateStatusButton, useAppUpdate } from './components/UpdateNotice';
@@ -258,4 +258,58 @@ function Desktop() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<Desktop />);
+/**
+ * Last line of defence: an unexpected render error shows a recoverable screen
+ * instead of a blank window. Saved work is untouched (it lives in the workspace).
+ */
+class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('PostDove crashed while rendering', error, info.componentStack);
+  }
+
+  render() {
+    const { error } = this.state;
+    if (!error) return this.props.children;
+    return (
+      <main className="h-screen w-screen grid place-items-center bg-ui-canvas text-ui-ink p-6">
+        <section role="alert" className="w-full max-w-[460px] rounded-2xl border border-ui-border bg-ui-surface p-6 ide-shadow">
+          <h1 className="text-[16px] font-semibold">Something went wrong</h1>
+          <p className="mt-2 text-[13px] text-ui-secondary">
+            PostDove hit an unexpected error. Your saved collections are safe — reload to continue.
+          </p>
+          <pre className="mt-3 max-h-[140px] overflow-auto rounded-lg border border-ui-border bg-ui-canvas p-2.5 font-mono text-[11px] text-ui-danger whitespace-pre-wrap">
+            {error.message || String(error)}
+          </pre>
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ error: null })}
+              className="h-[32px] px-3 rounded-lg border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[12px] font-medium cursor-pointer"
+            >
+              Try again
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="ide-cta h-[32px] px-3 rounded-lg bg-ui-accent hover:bg-ui-accent-hover text-white text-[12px] font-semibold cursor-pointer"
+            >
+              Reload PostDove
+            </button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+}
+
+createRoot(document.getElementById('root')!).render(
+  <AppErrorBoundary>
+    <Desktop />
+  </AppErrorBoundary>,
+);

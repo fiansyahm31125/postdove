@@ -126,7 +126,10 @@ export function matchCookiesForUrl(cookies: StoredCookie[], targetUrl: string): 
     const hostMatch = parsed.host === domain || parsed.host.endsWith(`.${domain}`);
     if (!hostMatch) return false;
     const cookiePath = cookie.path?.trim() || '/';
-    if (!parsed.path.startsWith(cookiePath)) return false;
+    // RFC 6265 path-match: "/api" matches "/api" and "/api/x", not "/apiv2".
+    const pathMatch = parsed.path === cookiePath
+      || (parsed.path.startsWith(cookiePath) && (cookiePath.endsWith('/') || parsed.path[cookiePath.length] === '/'));
+    if (!pathMatch) return false;
     if (cookie.secure && !parsed.isHttps) return false;
     if (isCookieExpired(cookie, now)) return false;
     return true;

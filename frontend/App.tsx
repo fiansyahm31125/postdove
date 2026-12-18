@@ -94,7 +94,7 @@ import { CookieManagerModal } from './components/CookieManagerModal';
 import { DevToolsDrawer, type DevToolsTab } from './components/DevToolsDrawer';
 import { CommandPalette, ImportCurlModal } from './components/CommandPalette';
 import { buildCookieHeader, mergeCapturedCookies } from './utils/cookieJar';
-import { hydrateResponsesById, serializeResponsesForWorkspace } from './utils/responsePersistence';
+import { hydrateResponsesById, serializeHistoryForWorkspace, serializeResponsesForWorkspace } from './utils/responsePersistence';
 import { applyScenarioToRequest, mergeScenarioEnvironment, upsertScenarioEvidenceImage } from './utils/testScenarios';
 import { fetchWebMirrorWorkspace, getLastPushedMirrorVersion, subscribeWebMirrorEvents } from './utils/webMirror';
 import { parseOnlineConflict } from './utils/onlineConflict';
@@ -401,7 +401,11 @@ export default function App({
   const [driveConnected, setDriveConnected] = useState(() => (!isTauri() ? isWebDriveConnected() : false));
   const [invitationSnapshots, setInvitationSnapshots] = useState<Record<string, InvitationSnapshot>>({});
   const readySnapshots = useRef<Record<string, InvitationSnapshot>>({});
-  useEffect(() => { readySnapshots.current = driveConnected ? invitationSnapshots : {}; }, [driveConnected, invitationSnapshots]);
+  // Desktop reads shared collections through the Firestore relay, so it keeps
+  // refreshing them even when the Drive scope was never granted.
+  useEffect(() => {
+    readySnapshots.current = driveConnected || isTauri() ? invitationSnapshots : {};
+  }, [driveConnected, invitationSnapshots]);
   const [invitations, setInvitations] = useState<OnlineInvitation[]>([]);
   const pendingInvitations = invitations.filter(invitation => !invitation.accepted).length;
   const [invitationError, setInvitationError] = useState('');
@@ -1116,7 +1120,26 @@ export default function App({
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
-    void getCurrentWindow().onCloseRequested(async () => {
+    void getCurrentWindow().onCloseRequested(async (event) => {
+      // Unsaved request edits only live in memory: ask before throwing them away.
+      const unsaved = unsavedDraftCount.current;
+      if (unsaved > 0 && !closeConfirmed.current) {
+        event.preventDefault();
+        reportResult({
+          action: 'Close PostDove',
+          ok: false,
+          detail: `${unsaved} request${unsaved === 1 ? ' has' : 's have'} unsaved changes. Closing now discards ${unsaved === 1 ? 'it' : 'them'}.`,
+          confirmation: {
+            title: 'Close without saving?',
+            label: 'Close without saving',
+            run: () => {
+              closeConfirmed.current = true;
+              void getCurrentWindow().close();
+            },
+          },
+        });
+        return;
+      }
       await Promise.race([
         flushWorkspaceSave().catch(() => undefined),
         new Promise(resolve => window.setTimeout(resolve, 6000)),
@@ -1129,7 +1152,12 @@ export default function App({
       disposed = true;
       unlisten?.();
     };
-  }, [flushWorkspaceSave]);
+  }, [flushWorkspaceSave, reportResult]);
+  const unsavedDraftCount = useRef(0);
+  const closeConfirmed = useRef(false);
+  useEffect(() => {
+    unsavedDraftCount.current = Object.keys(drafts).length;
+  }, [drafts]);
 
   const workspaceOpened = useRef(false);
   useEffect(() => {
@@ -1138,7 +1166,7 @@ export default function App({
       requests,
       environments,
       activeEnvId,
-      history,
+      history: serializeHistoryForWorkspace(history),
       responsesById: serializeResponsesForWorkspace(responsesById, requests),
       testScenarios,
       testCases,
@@ -1636,8 +1664,22 @@ export default function App({
   }, []);
 
   const handleCloseTab = useCallback(
-    (id: string, e?: React.MouseEvent) => {
+    (id: string, e?: React.MouseEvent, discardConfirmed = false) => {
       if (e) e.stopPropagation();
+      // Closing a shared (online) request's tab discards its unsaved edits: confirm first.
+      if (!discardConfirmed && drafts[id] && onlineEditBase.current.has(id) && !onlineSaveInFlight.current.has(id)) {
+        reportResult({
+          action: 'Close tab',
+          ok: false,
+          detail: `“${drafts[id].name}” has unsaved changes to a shared request. Closing the tab discards them.`,
+          confirmation: {
+            title: 'Discard unsaved changes?',
+            label: 'Discard and close',
+            run: () => handleCloseTabRef.current(id, undefined, true),
+          },
+        });
+        return;
+      }
       if (onlineEditBase.current.has(id) && !onlineSaveInFlight.current.has(id)) {
         onlineEditBase.current.delete(id);
         setDrafts(current => {
@@ -1656,8 +1698,10 @@ export default function App({
         return next;
       });
     },
-    [activeRequestId]
+    [activeRequestId, drafts, reportResult]
   );
+  const handleCloseTabRef = useRef(handleCloseTab);
+  handleCloseTabRef.current = handleCloseTab;
 
   const handleDraftChange = useCallback((updated: ApiRequest) => {
     const source = onlineSnapshot?.requests.find(request => request.id === updated.id);
@@ -2185,7 +2229,7 @@ export default function App({
     reportResult({
       action,
       ok: false,
-      detail: `Delete “${folder.name}” and all its subfolders and requests?`,
+      detail: `Delete “${folder.name}” and all its subfolders, requests and TestRail scenarios?`,
       confirmation: {
         title: `${action}?`,
         label: action,
@@ -2197,6 +2241,9 @@ export default function App({
           setFolders(current => current.filter(item => !subtree.has(item.id)));
           setRequests(current => current.filter(request => !subtree.has(request.folderId)));
           setDrafts(current => Object.fromEntries(Object.entries(current).filter(([, request]) => !subtree.has(request.folderId))));
+          // TestRail scenarios and cases belong to the deleted sections too.
+          setTestScenarios(current => current.filter(scenario => !subtree.has(scenario.folderId)));
+          setTestCases(current => current.filter(testCase => !subtree.has(testCase.sectionId)));
           setOpenTabIds(remainingTabs);
           setActiveRequestId(current => current && removedRequests.has(current) ? remainingTabs.at(-1) ?? null : current);
         },
@@ -2332,18 +2379,25 @@ export default function App({
         if (ok && !data.error) {
           const postScriptSource = afterPre.request.postRequestScript === undefined ? DEFAULT_POST_REQUEST_SCRIPT : afterPre.request.postRequestScript;
           const postEffectiveEnv = environmentForRequest(afterPre.request, afterPre.env);
-          const postResult = await runRequestScript(
-            postScriptSource,
-            postEffectiveEnv,
-            { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
-            {
-              hasScope: Boolean(afterPre.request.collectionProfile || afterPre.env),
-              request: { method: resolved.method, url: resolved.url, headers: resolved.headers, body: resolved.body },
-              onHttpRequest: scriptHttpBridge,
-            }
-          );
-          appendConsoleLogs('Post-request', scenarioReq.name, postResult.logs);
-          applyScriptChanges(postResult.changes, afterPre.request, afterPre.env);
+          // A broken post-request script must not hide the response the server sent.
+          try {
+            const postResult = await runRequestScript(
+              postScriptSource,
+              postEffectiveEnv,
+              { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
+              {
+                hasScope: Boolean(afterPre.request.collectionProfile || afterPre.env),
+                request: { method: resolved.method, url: resolved.url, headers: resolved.headers, body: resolved.body },
+                onHttpRequest: scriptHttpBridge,
+              }
+            );
+            appendConsoleLogs('Post-request', scenarioReq.name, postResult.logs);
+            applyScriptChanges(postResult.changes, afterPre.request, afterPre.env);
+          } catch (scriptError) {
+            const message = scriptError instanceof Error ? scriptError.message : String(scriptError);
+            appendConsoleLogs('Post-request', scenarioReq.name, [`[error] Post-request script failed: ${message}`]);
+            pushNotification({ kind: 'info', title: 'Post-request script failed', detail: message });
+          }
         }
 
         let apiResponse: ApiResponse;
@@ -2557,8 +2611,13 @@ export default function App({
   };
 
   const handleUpdateEnvironment = (updated: ApiEnvironment) => {
+    const name = updated.name.trim();
+    if (!name) {
+      reportResult({ action: 'Save environment', ok: false, detail: 'Give the environment a name before saving.' });
+      return;
+    }
     markChange("Save environment");
-    setEnvironments((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
+    setEnvironments((prev) => prev.map((e) => (e.id === updated.id ? { ...updated, name } : e)));
     setEnvironmentDrafts(current => {
       const next = { ...current };
       delete next[updated.id];
@@ -2601,17 +2660,27 @@ export default function App({
 
   const handleDeleteEnvironment = (id: string) => {
     if (environments.length <= 1) return;
-    const remaining = environments.filter((e) => e.id !== id);
-    markChange("Delete environment");
-    setEnvironments(remaining);
-    setEnvironmentDrafts(current => {
-      const next = { ...current };
-      delete next[id];
-      return next;
+    const target = environments.find((e) => e.id === id);
+    if (!target) return;
+    reportResult({
+      action: 'Delete environment',
+      ok: false,
+      detail: `Delete “${target.name}” and its ${target.variables.length} variable${target.variables.length === 1 ? '' : 's'}?`,
+      confirmation: {
+        title: 'Delete environment?',
+        label: 'Delete environment',
+        run: () => {
+          markChange('Delete environment');
+          setEnvironments(current => current.filter((e) => e.id !== id));
+          setEnvironmentDrafts(current => {
+            const next = { ...current };
+            delete next[id];
+            return next;
+          });
+          setActiveEnvId(current => (current === id ? environments.find((e) => e.id !== id)?.id ?? '' : current));
+        },
+      },
     });
-    if (activeEnvId === id) {
-      setActiveEnvId(remaining[0].id);
-    }
   };
 
   const activeResponse = activeRequest ? responsesById[activeRequest.id] || null : null;

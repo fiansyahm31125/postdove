@@ -163,8 +163,8 @@ export async function runRequestScript(
             fn();
             logs.push('[PASS] ' + name);
           } catch (err) {
+            // Like Postman: a failing test is reported, the rest of the script still runs.
             logs.push('[FAIL] ' + name + ': ' + String(err));
-            throw err;
           }
         },
         sendRequest: pw.sendRequest,

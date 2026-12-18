@@ -139,8 +139,13 @@ pub async fn send(request: Request) -> Result<Response, String> {
         }
         let invalid = || format!("Invalid header on line {}. Use Name: value.", index + 1);
         let (name, value) = line.split_once(':').ok_or_else(invalid)?;
-        let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| invalid())?;
-        let value = HeaderValue::from_str(value.trim()).map_err(|_| invalid())?;
+        let name_text = name.trim();
+        let name = HeaderName::from_bytes(name_text.as_bytes())
+            .map_err(|_| format!("Invalid header name \"{name_text}\"."))?;
+        // Values are sent as UTF-8 bytes (e.g. "X-User: José"); only control
+        // characters such as line breaks are rejected.
+        let value = HeaderValue::from_bytes(value.trim().as_bytes())
+            .map_err(|_| format!("Header \"{name_text}\" contains a line break or control character."))?;
         headers.append(name, value);
     }
     let token = request.bearer.trim();

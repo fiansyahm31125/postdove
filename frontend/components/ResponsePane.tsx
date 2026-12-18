@@ -19,12 +19,13 @@ import { formatBytes } from '../utils/httpUtils';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 import { JsonViewer } from './JsonViewer';
 import { ENTER_KEY, MOD_KEY } from '../utils/shortcuts';
+import { timestampMs } from '../utils/responsePersistence';
 
 type ResponseTab = 'body' | 'headers' | 'cookies' | 'tests' | 'timeline';
 type TimelineSubTab = 'request' | 'response' | 'network';
 
 function formatRelativeTime(timestamp: string): string {
-  const ms = Date.parse(timestamp);
+  const ms = timestampMs(timestamp);
   if (!Number.isFinite(ms)) return '';
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diffSec < 60) return 'just now';
@@ -355,7 +356,7 @@ export function ResponsePane({
                               ],
                               ['Total Duration', `${entry.response.durationMs} ms`],
                               ['Response Size', `${formatBytes(entry.response.sizeBytes)} (${entry.response.sizeBytes} B)`],
-                              ['Timestamp', new Date(entry.response.timestamp).toLocaleString()],
+                              ['Timestamp', Number.isFinite(timestampMs(entry.response.timestamp)) ? new Date(timestampMs(entry.response.timestamp)).toLocaleString() : '—'],
                               ['Environment', entry.environmentName || 'Local'],
                               ...Object.entries(entry.response.headers ?? {})
                                 .filter(([k]) =>

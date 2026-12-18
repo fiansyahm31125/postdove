@@ -48,20 +48,50 @@ export function extractTemplateVariables(input: string): string[] {
   return Array.from(matches);
 }
 
+/** Percent-encode a query component but keep `{{variable}}` placeholders readable. */
+function encodeQueryComponent(value: string): string {
+  return value
+    .split(/(\{\{[^{}]*\}\})/)
+    .map((part, index) => (index % 2 === 1 ? part : encodeURIComponent(part)))
+    .join('');
+}
+
 export function buildUrlWithParams(baseUrl: string, params: KeyValueItem[]): string {
   const active = params.filter((p) => p.enabled && p.key.trim().length > 0);
-  const [withoutQuery] = baseUrl.split('?');
-  if (active.length === 0) return withoutQuery;
+  // A #fragment always comes last; the query must go before it or it is never sent.
+  const hashIndex = baseUrl.indexOf('#');
+  const fragment = hashIndex === -1 ? '' : baseUrl.slice(hashIndex);
+  const beforeFragment = hashIndex === -1 ? baseUrl : baseUrl.slice(0, hashIndex);
+  const [withoutQuery] = beforeFragment.split('?');
+  if (active.length === 0) return `${withoutQuery}${fragment}`;
   const query = active
-    .map((p) => `${encodeURIComponent(p.key.trim())}=${encodeURIComponent(p.value)}`)
+    .map((p) => `${encodeQueryComponent(p.key.trim())}=${encodeQueryComponent(p.value)}`)
     .join('&');
-  return `${withoutQuery}?${query}`;
+  return `${withoutQuery}?${query}${fragment}`;
+}
+
+/** Decode a query component the way servers do: `+` is a space. */
+function decodeQueryComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, ' '));
+  } catch {
+    return raw;
+  }
+}
+
+/** Base64 of the UTF-8 bytes (btoa alone throws on non-Latin-1 text). */
+export function utf8ToBase64(text: string): string {
+  let binary = '';
+  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
+  return btoa(binary);
 }
 
 export function parseParamsFromUrl(url: string): KeyValueItem[] {
-  const qIndex = url.indexOf('?');
+  const hashIndex = url.indexOf('#');
+  const withoutFragment = hashIndex === -1 ? url : url.slice(0, hashIndex);
+  const qIndex = withoutFragment.indexOf('?');
   if (qIndex === -1) return [];
-  const queryStr = url.slice(qIndex + 1);
+  const queryStr = withoutFragment.slice(qIndex + 1);
   if (!queryStr.trim()) return [];
   return queryStr
     .split('&')
@@ -70,14 +100,8 @@ export function parseParamsFromUrl(url: string): KeyValueItem[] {
       const eqIndex = pair.indexOf('=');
       const rawKey = eqIndex === -1 ? pair : pair.slice(0, eqIndex);
       const rawVal = eqIndex === -1 ? '' : pair.slice(eqIndex + 1);
-      let key = rawKey;
-      let value = rawVal;
-      try {
-        key = decodeURIComponent(rawKey);
-        value = decodeURIComponent(rawVal);
-      } catch {
-        // Keep raw if malformed encoding
-      }
+      const key = decodeQueryComponent(rawKey);
+      const value = decodeQueryComponent(rawVal);
       return {
         id: uid('param'),
         key,
@@ -222,22 +246,29 @@ export function resolveRequestPayload(request: ApiRequest, env: ApiEnvironment |
     }
   }
 
-  // Inject Auth headers
+  // Inject Auth headers. Header names are case-insensitive: drop any same-named
+  // header first so the request never carries two Authorization headers.
+  const setHeader = (name: string, value: string) => {
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing];
+    }
+    headers[name] = value;
+  };
   if (request.auth.type === 'bearer' && request.auth.bearerToken.trim()) {
-    headers['Authorization'] = `Bearer ${interpolateVariables(request.auth.bearerToken.trim(), env)}`;
+    setHeader('Authorization', `Bearer ${interpolateVariables(request.auth.bearerToken.trim(), env)}`);
   } else if (
     request.auth.type === 'apikey' &&
     request.auth.apiKeyIn === 'header' &&
     request.auth.apiKeyName.trim()
   ) {
-    headers[interpolateVariables(request.auth.apiKeyName.trim(), env)] = interpolateVariables(
-      request.auth.apiKeyValue,
-      env
+    setHeader(
+      interpolateVariables(request.auth.apiKeyName.trim(), env),
+      interpolateVariables(request.auth.apiKeyValue, env),
     );
   } else if (request.auth.type === 'basic' && (request.auth.basicUsername || request.auth.basicPassword)) {
     const u = interpolateVariables(request.auth.basicUsername, env);
     const p = interpolateVariables(request.auth.basicPassword, env);
-    headers['Authorization'] = `Basic ${btoa(`${u}:${p}`)}`;
+    setHeader('Authorization', `Basic ${utf8ToBase64(`${u}:${p}`)}`);
   }
 
   let body = '';
@@ -252,14 +283,16 @@ export function resolveRequestPayload(request: ApiRequest, env: ApiEnvironment |
       headers['Content-Type'] = 'application/json';
     }
   } else if (request.bodyMode === 'xml') {
-    body = interpolateVariables(stripLineComments(request.bodyContent, false), env);
+    // XML is sent as typed: `//` is part of URLs and text there, not a comment.
+    body = interpolateVariables(request.bodyContent, env);
     if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
       headers['Content-Type'] = 'application/xml';
     }
   } else if (request.bodyMode === 'raw') {
     const trimmed = request.bodyContent.trimStart();
     const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
-    body = interpolateVariables(stripLineComments(request.bodyContent, looksLikeJson), env);
+    // Only JSON-looking raw bodies get the JSON-with-comments cleanup.
+    body = interpolateVariables(looksLikeJson ? stripLineComments(request.bodyContent, true) : request.bodyContent, env);
   } else if (request.bodyMode === 'form') {
     const activeForm = request.formBody.filter((f) => f.enabled && f.key.trim());
     body = activeForm
@@ -457,10 +490,12 @@ export function generateCodeSnippet(
   const fullUrl = url.startsWith('/') ? `${window.location.origin}${url}` : url;
 
   if (lang === 'curl') {
-    const lines = [`curl --request ${method} \\`, `  --url '${fullUrl}'`];
+    // Single-quote for the shell: a ' inside becomes '\'' so the command stays valid.
+    const sq = (value: string) => value.replace(/'/g, "'\\''");
+    const lines = [`curl --request ${method} \\`, `  --url '${sq(fullUrl)}'`];
     for (const [k, v] of Object.entries(headers)) {
       lines[lines.length - 1] += ' \\';
-      lines.push(`  --header '${k}: ${v}'`);
+      lines.push(`  --header '${sq(`${k}: ${v}`)}'`);
     }
     if (multipart && multipart.length > 0 && method !== 'GET') {
       for (const field of multipart) {

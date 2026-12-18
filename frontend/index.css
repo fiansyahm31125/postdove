@@ -692,9 +692,11 @@ html[data-style="minimalism"] textarea {
 }
 
 /* Request tab strip: scrolls sideways without a scrollbar eating into its 34px height. */
-.request-tab-strip {
+.request-tab-strip,
+.no-scrollbar {
   scrollbar-width: none;
 }
-.request-tab-strip::-webkit-scrollbar {
+.request-tab-strip::-webkit-scrollbar,
+.no-scrollbar::-webkit-scrollbar {
   display: none;
 }

@@ -234,28 +234,44 @@ export function RequestPane({ request, activeEnv, activeResponse, onChange, vari
     }
   };
 
-  const tabs: Array<{ id: RequestTab; label: string; count?: number; indicator?: boolean }> = [
+  const tabs: Array<{ id: RequestTab; label: string; title?: string; count?: number; indicator?: boolean }> = [
     { id: 'params', label: 'Params', count: activeParamsCount },
     { id: 'headers', label: 'Headers', count: activeHeadersCount },
     { id: 'auth', label: 'Auth', indicator: request.auth.type !== 'none' },
     { id: 'body', label: 'Body', indicator: request.bodyMode !== 'none' },
     { id: 'tests', label: 'Assertions', count: activeAssertionsCount },
-    { id: 'preScript', label: 'Pre-request Script', indicator: Boolean((request.preRequestScript ?? scriptDefaults.preScript).trim()) },
-    { id: 'postScript', label: 'Post-request Script', indicator: Boolean((request.postRequestScript ?? scriptDefaults.postScript).trim()) },
+    { id: 'preScript', label: 'Pre-request', title: 'Pre-request Script', indicator: Boolean((request.preRequestScript ?? scriptDefaults.preScript).trim()) },
+    { id: 'postScript', label: 'Post-request', title: 'Post-request Script', indicator: Boolean((request.postRequestScript ?? scriptDefaults.postScript).trim()) },
     { id: 'code', label: 'Code' },
   ];
 
   return (
     <section className="flex flex-col h-full min-h-0 bg-ui-surface">
       {/* Request Sub-tab Strip */}
-      <div className="flex items-center gap-0.5 px-3 pt-1.5 border-b border-ui-border bg-ui-surface shrink-0 overflow-x-auto">
+      <div
+        role="tablist"
+        aria-label="Request settings"
+        onWheel={(event) => {
+          const strip = event.currentTarget;
+          if (strip.scrollWidth > strip.clientWidth && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+            strip.scrollLeft += event.deltaY;
+          }
+        }}
+        className="no-scrollbar flex items-center gap-0.5 px-3 pt-1.5 border-b border-ui-border bg-ui-surface shrink-0 overflow-x-auto"
+      >
         {tabs.map((tab) => {
           const isActive = activeTab === tab.id;
           return (
             <button
               key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id)}
+              role="tab"
+              aria-selected={isActive}
+              title={tab.title}
+              onClick={(event) => {
+                setActiveTab(tab.id);
+                event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+              }}
               className={`relative flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-t-[4px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 isActive
                   ? 'bg-ui-elevated text-ui-ink border-t border-x border-ui-border -mb-[1px]'

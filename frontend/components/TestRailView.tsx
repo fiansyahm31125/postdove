@@ -550,13 +550,18 @@ export function TestRailView({
           const { ok, data } = await executeDesktop(resolved);
           if (ok && !data.error) {
             const postScript = req.postRequestScript === undefined ? DEFAULT_POST_REQUEST_SCRIPT : req.postRequestScript;
-            const postRes = await runRequestScript(
-              postScript,
-              environmentForRequest(req, runnerEnv),
-              { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
-              { hasScope: Boolean(req.collectionProfile || runnerEnv) }
-            );
-            mergeChanges(postRes.changes);
+            // A broken post-request script must not replace the real HTTP result.
+            try {
+              const postRes = await runRequestScript(
+                postScript,
+                environmentForRequest(req, runnerEnv),
+                { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
+                { hasScope: Boolean(req.collectionProfile || runnerEnv) }
+              );
+              mergeChanges(postRes.changes);
+            } catch (scriptError) {
+              console.warn(`Post-request script failed for ${req.name}:`, scriptError);
+            }
           }
 
           if (!ok || data.error) {
@@ -1891,9 +1896,10 @@ export function TestRailView({
                           <input
                             type="text"
                             value={scn.testId ?? ''}
-                            placeholder="ID (e.g. L-P01)"
+                            placeholder="Test ID"
+                            title="Test ID, e.g. L-P01"
                             onChange={(e) => updateScn({ testId: e.target.value || undefined })}
-                            className="w-[96px] h-[30px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
+                            className="w-[104px] h-[30px] px-2 rounded border border-ui-border bg-ui-canvas font-mono text-[11.5px] text-ui-ink placeholder-ui-muted focus:outline-none focus:border-ui-accent"
                           />
                           <input
                             type="text"
@@ -1966,7 +1972,7 @@ export function TestRailView({
                           {/* Left Column */}
                           <div className="space-y-3 min-w-0">
                             {/* Compact Optional Metadata Row */}
-                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                            <div className="grid grid-cols-2 md:grid-cols-3 2xl:grid-cols-5 gap-2">
                               <div className="space-y-0.5">
                                 <label className="text-[10px] font-semibold uppercase tracking-wide text-ui-muted">Role</label>
                                 <input

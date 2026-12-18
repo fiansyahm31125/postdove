@@ -2,9 +2,24 @@ import type { ApiRequest, ApiResponse, HistoryEntry } from '../types/api';
 
 export const MAX_PERSISTED_RESPONSE_BODY_CHARS = 512 * 1024;
 
+/**
+ * Epoch milliseconds of a response timestamp. Accepts ISO strings (Workbench,
+ * Runner) and epoch-millisecond numbers or numeric strings (MCP history events).
+ */
+export function timestampMs(value: string | number | undefined | null): number {
+  if (value === undefined || value === null || value === '') return Number.NaN;
+  if (typeof value === 'number') return value;
+  const trimmed = value.trim();
+  if (/^\d{10,}$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    // 10 digits = seconds, 13 = milliseconds.
+    return trimmed.length <= 10 ? numeric * 1000 : numeric;
+  }
+  return Date.parse(trimmed);
+}
+
 function parseResponseTime(response: ApiResponse | undefined): number {
-  if (!response?.timestamp) return Number.NaN;
-  return Date.parse(response.timestamp);
+  return timestampMs(response?.timestamp);
 }
 
 /**
@@ -77,4 +92,52 @@ export function serializeResponsesForWorkspace(
   }
 
   return serialized;
+}
+
+const SECRET_HEADER = /(authorization|cookie|api[-_]?key|token|secret|password)/i;
+const HISTORY_RECENT_ENTRIES = 100;
+const HISTORY_RECENT_BODY_CHARS = 32 * 1024;
+const HISTORY_OLD_BODY_CHARS = 4 * 1024;
+const HISTORY_TOTAL_BODY_CHARS = 8 * 1024 * 1024;
+
+function clip(text: string, max: number, budget: { left: number }): string {
+  if (!text) return text;
+  const allowed = Math.max(0, Math.min(max, budget.left));
+  if (allowed === 0) return '[Body not kept in saved history: storage limit reached]';
+  if (text.length <= allowed) {
+    budget.left -= text.length;
+    return text;
+  }
+  budget.left -= allowed;
+  return `${text.slice(0, allowed)}\n\n[Truncated in saved history at ${allowed} chars]`;
+}
+
+function redactHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    result[name] = SECRET_HEADER.test(name) && value ? '[redacted]' : value;
+  }
+  return result;
+}
+
+/**
+ * The copy of execution history written to the workspace. Every entry is kept
+ * (url, status, timing, assertions), but bodies are clipped and, past a total
+ * budget, dropped, so history can never push the workspace over Drive's size
+ * limit and make every save fail. Credentials in request headers are redacted.
+ */
+export function serializeHistoryForWorkspace(history: readonly HistoryEntry[]): HistoryEntry[] {
+  const budget = { left: HISTORY_TOTAL_BODY_CHARS };
+  return history.map((entry, index) => {
+    const max = index < HISTORY_RECENT_ENTRIES ? HISTORY_RECENT_BODY_CHARS : HISTORY_OLD_BODY_CHARS;
+    const response = entry.response
+      ? { ...entry.response, body: clip(entry.response.body ?? '', max, budget) }
+      : entry.response;
+    return {
+      ...entry,
+      requestHeaders: redactHeaders(entry.requestHeaders),
+      requestBody: clip(entry.requestBody ?? '', max, budget),
+      response,
+    };
+  });
 }

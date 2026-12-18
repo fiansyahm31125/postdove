@@ -1,6 +1,6 @@
 import { type OperationResult } from './OperationResultDialog';
 import { executeDesktop } from '../main';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -12,8 +12,9 @@ import {
   Play,
   RotateCcw,
   XCircle,
+  Square,
 } from 'lucide-react';
-import type { ApiEnvironment, ApiRequest, CollectionFolder, RunnerExecutionItem } from '../types/api';
+import type { ApiEnvironment, ApiRequest, AssertionResult, CollectionFolder, RunnerExecutionItem } from '../types/api';
 import { environmentForRequest, evaluateAssertions, formatBytes, resolveRequestPayload, uid } from '../utils/httpUtils';
 import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT, runRequestScript } from '../utils/requestScript';
 import { folderAncestors } from '../utils/folderTree';
@@ -62,8 +63,14 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
       return next;
     });
   };
+  // Stop between requests when asked, or when the Runner screen is left.
+  const stopRequested = useRef(false);
+  useEffect(() => () => {
+    stopRequested.current = true;
+  }, []);
   const handleRunCollection = async () => {
     if (running || targetRequests.length === 0) return;
+    stopRequested.current = false;
     setRunning(true);
     setResults([]);
     setProgressIndex(0);
@@ -72,6 +79,7 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
     let runnerEnv = activeEnv ? { ...activeEnv, variables: [...activeEnv.variables] } : undefined;
     const runnerCollectionVars = new Map<string, ApiEnvironment['variables']>();
     for (let i = 0; i < targetRequests.length; i++) {
+      if (stopRequested.current) break;
       let req = targetRequests[i];
       const rootFolder = folderAncestors(req.folderId, folderById)[0]?.id ?? req.folderId;
       if (req.collectionProfile && runnerCollectionVars.has(rootFolder)) {
@@ -136,15 +144,40 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
         mergeChanges(preRes.changes);
         const resolved = resolveRequestPayload(req, runnerEnv);
         const { ok, data } = await executeDesktop(resolved);
+        // pm.test / pw.assert failures count as failed checks, like in Postman.
+        const scriptResults: AssertionResult[] = [];
         if (ok && !data.error) {
           const postScript = req.postRequestScript === undefined ? DEFAULT_POST_REQUEST_SCRIPT : req.postRequestScript;
-          const postRes = await runRequestScript(
-            postScript,
-            environmentForRequest(req, runnerEnv),
-            { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
-            { hasScope: Boolean(req.collectionProfile || runnerEnv), onHttpRequest: scriptHttpBridge },
-          );
-          mergeChanges(postRes.changes);
+          // A broken post-request script is logged; the response still counts.
+          try {
+            const postRes = await runRequestScript(
+              postScript,
+              environmentForRequest(req, runnerEnv),
+              { body: data.body ?? '', status: data.status, headers: data.headers ?? {} },
+              { hasScope: Boolean(req.collectionProfile || runnerEnv), onHttpRequest: scriptHttpBridge },
+            );
+            mergeChanges(postRes.changes);
+            for (const line of postRes.logs) {
+              const match = /^\[(PASS|FAIL)\] (.*)$/.exec(line);
+              if (!match) continue;
+              const [name, ...detail] = match[2].split(': ');
+              scriptResults.push({
+                ruleId: uid('script'),
+                label: `Script test: ${name}`,
+                passed: match[1] === 'PASS',
+                actual: match[1] === 'PASS' ? 'passed' : detail.join(': ') || 'failed',
+                expected: 'passes',
+              });
+            }
+          } catch (scriptError) {
+            scriptResults.push({
+              ruleId: uid('script'),
+              label: 'Post-request script',
+              passed: false,
+              actual: scriptError instanceof Error ? scriptError.message : String(scriptError),
+              expected: 'runs without errors',
+            });
+          }
         }
         if (!ok || data.error) {
           collected.push({
@@ -162,13 +195,10 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
             error: data.error || 'Proxy execution failed',
           });
         } else {
-          const assertionResults = evaluateAssertions(
-            req.assertions,
-            data.status,
-            data.durationMs,
-            data.headers || {},
-            data.body || '',
-          );
+          const assertionResults = [
+            ...evaluateAssertions(req.assertions, data.status, data.durationMs, data.headers || {}, data.body || ''),
+            ...scriptResults,
+          ];
           const passedCount = assertionResults.filter((a) => a.passed).length;
           const failedCount = assertionResults.length - passedCount;
           collected.push({
@@ -235,12 +265,12 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
           {' '}
           <h2 className="text-[13px] font-semibold text-ui-ink">Collection Runner</h2>{' '}
         </div>{' '}
-        <div className="p-3.5 space-y-4 flex-1 overflow-y-auto">
-          {' '}
-          <div className="space-y-1.5">
-            {' '}
-            <label className="block text-[11px] font-semibold text-ui-secondary"> Collection or folder </label>{' '}
-            <div className="space-y-1.5">
+        <div className="px-3.5 pt-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-ui-muted">
+          Collection or folder
+        </div>
+        <div className="px-2.5 pb-3 flex-1 min-h-0 overflow-y-auto">
+          <div>
+            <div className="space-y-0.5">
               {' '}
               {folders.map((f) => {
                 const count = requestsByFolder.get(f.id)?.length ?? 0;
@@ -250,16 +280,18 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
                   <button
                     key={f.id}
                     type="button"
+                    disabled={running}
                     onClick={() => {
                       setSelectedFolderId(f.id);
                       setResults([]);
                     }}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-[6px] border text-left transition-colors cursor-pointer ${active ? 'bg-ui-elevated border-ui-accent/70 text-ui-ink' : 'bg-ui-canvas border-ui-border text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated/60'}`}
+                    aria-pressed={active}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[6px] text-left transition-colors cursor-pointer ${active ? 'bg-ui-accent/10 text-ui-ink ring-1 ring-inset ring-ui-accent/40' : 'text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated'}`}
                   >
                     {' '}
                     <span className="inline-flex items-center gap-2 min-w-0">
                       {' '}
-                      <Folder className="w-3.5 h-3.5 shrink-0 text-ui-secondary" />{' '}
+                      <Folder className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-ui-accent' : 'text-ui-muted'}`} />{' '}
                       <span title={path} className="text-[12px] font-medium truncate">
                         {path}
                       </span>{' '}
@@ -268,12 +300,17 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
                   </button>
                 );
               })}{' '}
-            </div>{' '}
-          </div>{' '}
+            </div>
+          </div>
+        </div>
+        {/* Run settings stay pinned under the list, so Run is always reachable. */}
+        <div className="shrink-0 border-t border-ui-border bg-ui-surface p-3.5 space-y-3">
           <div className="space-y-1.5">
-            {' '}
-            <label className="block text-[11px] font-semibold text-ui-secondary"> Inter-Request Delay (ms) </label>{' '}
+            <label htmlFor="runner-delay" className="block text-[11px] font-semibold text-ui-secondary">
+              Inter-Request Delay (ms)
+            </label>
             <input
+              id="runner-delay"
               type="number"
               min={0}
               max={5000}
@@ -283,21 +320,21 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
               className="w-full h-[32px] px-2.5 bg-ui-canvas border border-ui-border rounded-[4px] font-mono text-[12px] text-ui-ink tabular-nums focus:outline-none focus:border-ui-accent"
             />{' '}
           </div>{' '}
-          <div className="p-3 rounded-[8px] bg-ui-canvas border border-ui-border space-y-1">
-            {' '}
-            <div className="text-[11px] font-semibold text-ui-secondary">Active Environment</div>{' '}
-            <div className="text-[12px] font-medium text-ui-ink"> {activeEnv?.name || 'None'} </div>{' '}
-            <div className="text-[11px] text-ui-muted">
-              {' '}
-              {targetRequests.length} endpoints queued with{' '}
-              {targetRequests.reduce((acc, r) => acc + r.assertions.filter((a) => a.enabled).length, 0)} assertions{' '}
-            </div>{' '}
-          </div>{' '}
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 min-w-0 text-ui-secondary">
+              <span className="w-1.5 h-1.5 rounded-full bg-ui-green shrink-0" aria-hidden="true" />
+              <span className="truncate" title="Active environment">{activeEnv?.name || 'No environment'}</span>
+            </span>
+            <span className="font-mono text-ui-muted tabular-nums shrink-0">
+              {targetRequests.length} req · {targetRequests.reduce((acc, r) => acc + r.assertions.filter((a) => a.enabled).length, 0)} checks
+            </span>
+          </div>
+          <div className="flex gap-2">
           <button
             type="button"
             disabled={running || targetRequests.length === 0}
             onClick={handleRunCollection}
-            className="w-full h-[34px] inline-flex items-center justify-center gap-2 bg-ui-accent hover:bg-ui-accent-hover disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13px] font-semibold rounded-[4px] transition-colors cursor-pointer"
+            className="ide-cta flex-1 min-w-0 h-[36px] inline-flex items-center justify-center gap-2 bg-ui-accent hover:bg-ui-accent-hover disabled:opacity-50 disabled:cursor-not-allowed text-white text-[13px] font-semibold rounded-[8px] transition-colors cursor-pointer"
           >
             {' '}
             {running ? (
@@ -311,7 +348,20 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
                 <Play className="w-3.5 h-3.5 fill-current" /> Run Collection{' '}
               </>
             )}{' '}
-          </button>{' '}
+          </button>
+          {running && (
+            <button
+              type="button"
+              onClick={() => {
+                stopRequested.current = true;
+              }}
+              title="Stop after the request in progress"
+              className="h-[36px] px-3 inline-flex items-center gap-1.5 rounded-[8px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[12px] font-semibold text-ui-ink cursor-pointer"
+            >
+              <Square className="w-3 h-3 fill-current" /> Stop
+            </button>
+          )}
+          </div>
         </div>{' '}
       </aside>{' '}
       {/* Right Execution Results */}{' '}
