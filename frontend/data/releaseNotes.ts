@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.45',
+    title: 'Auto-Connect Accepted Invitations & Clear Enabled Share Tree',
+    date: '2026-12-18',
+    summary: 'Accepted invitations now auto-connect directly without the Google Drive file-approval prompt, and Share collections displays only enabled (green) collections with their full folder hierarchy and requests.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Removed the "Allow access to this file" prompt and auto-connected accepted invitations immediately in Tauri.',
+      },
+      {
+        category: 'improved',
+        text: 'Share collections now lists only collections/folders enabled in the sidebar (green share icon) with nested subfolders and request items.',
+      },
+    ],
+  },
+  {
     version: '0.2.44',
     title: 'Double-Click Inline Request Rename in Sidebar',
     date: '2026-12-18',

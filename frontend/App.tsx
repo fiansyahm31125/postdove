@@ -402,7 +402,7 @@ export default function App({
     return () => { active = false; };
   }, []);
   useEffect(() => {
-    if (!driveConnected) return;
+    if (!driveConnected && !isTauri()) return;
     const jobs = invitations.filter(invitation => invitation.accepted && !invitationSnapshots[invitation.id]);
     if (!jobs.length) return;
     const loading: InvitationSnapshot = { status: 'loading' };

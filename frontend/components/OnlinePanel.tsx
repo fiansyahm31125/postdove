@@ -1,13 +1,13 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Cloud, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Folder, FolderOpen, RefreshCw, AlertTriangle, X } from 'lucide-react';
-import type { ApiRequest, CollectionFolder } from '../types/api';
+import type { ApiRequest, CollectionFolder, HttpMethod } from '../types/api';
+import { METHOD_STYLES, MethodBadge } from './MethodBadge';
 import type { SharedSnapshot } from './LanPanel';
 import { parseOnlineConflict, type OnlineConflictPayload } from '../utils/onlineConflict';
 import {
   getWebProfile,
   isWebDriveConnected,
-  webAuthorizeSharedAccess,
   webDisconnectPairing,
   webFirebaseAccept,
   webFirebaseDismiss,
@@ -128,14 +128,31 @@ export function OnlinePanel({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const enabledFolderIds = folders.filter(folder => folder.lanShared).map(folder => folder.id);
 
-  const { childrenByParent, rootFolders, parentFolderIds, requestCountByFolder } = useMemo(() => {
+  const { childrenByParent, rootFolders, parentFolderIds, requestCountByFolder, requestsByFolder, enabledSet } = useMemo(() => {
     const byId = new Map(folders.map(folder => [folder.id, folder]));
+    const enabled = new Set(
+      folders
+        .filter(folder => Boolean(folder.lanShared) || Boolean(lockedFolderIds?.has(folder.id)))
+        .map(folder => folder.id),
+    );
+    const visibleIds = new Set<string>(enabled);
+    for (const id of enabled) {
+      let cur = byId.get(id)?.desktopParent;
+      const guard = new Set<string>([id]);
+      while (cur && !guard.has(cur) && byId.has(cur)) {
+        guard.add(cur);
+        visibleIds.add(cur);
+        cur = byId.get(cur)?.desktopParent;
+      }
+    }
+
     const children = new Map<string, CollectionFolder[]>();
     const roots: CollectionFolder[] = [];
 
     for (const folder of folders) {
+      if (!visibleIds.has(folder.id)) continue;
       const parentId = folder.desktopParent;
-      if (parentId && parentId !== folder.id && byId.has(parentId)) {
+      if (parentId && parentId !== folder.id && visibleIds.has(parentId)) {
         const list = children.get(parentId);
         if (list) list.push(folder);
         else children.set(parentId, [folder]);
@@ -145,17 +162,29 @@ export function OnlinePanel({
     }
 
     const reqCounts = new Map<string, number>();
+    const reqsByFolder = new Map<string, ApiRequest[]>();
     for (const req of requests) {
+      if (!visibleIds.has(req.folderId)) continue;
       reqCounts.set(req.folderId, (reqCounts.get(req.folderId) ?? 0) + 1);
+      const list = reqsByFolder.get(req.folderId);
+      if (list) list.push(req);
+      else reqsByFolder.set(req.folderId, [req]);
+    }
+
+    const parentsWithContents = new Set<string>(children.keys());
+    for (const [folderId, list] of reqsByFolder.entries()) {
+      if (list.length > 0 && visibleIds.has(folderId)) parentsWithContents.add(folderId);
     }
 
     return {
       childrenByParent: children,
       rootFolders: roots,
-      parentFolderIds: Array.from(children.keys()),
+      parentFolderIds: Array.from(parentsWithContents),
       requestCountByFolder: reqCounts,
+      requestsByFolder: reqsByFolder,
+      enabledSet: enabled,
     };
-  }, [folders, requests]);
+  }, [folders, requests, lockedFolderIds]);
 
   function toggleCollapse(folderId: string) {
     setCollapsedIds(prev => {
@@ -166,40 +195,25 @@ export function OnlinePanel({
     });
   }
 
-  function countSelectedDescendants(folderId: string, seen = new Set<string>()): number {
-    if (seen.has(folderId)) return 0;
-    const nextSeen = new Set(seen);
-    nextSeen.add(folderId);
-    let count = 0;
-    for (const child of childrenByParent.get(folderId) ?? []) {
-      if (Boolean(child.lanShared) || Boolean(lockedFolderIds?.has(child.id))) {
-        count += 1;
-      }
-      count += countSelectedDescendants(child.id, nextSeen);
-    }
-    return count;
-  }
-
   function renderFolderNode(folder: CollectionFolder, depth: number, visited: Set<string>) {
     if (visited.has(folder.id)) return null;
     const nextVisited = new Set(visited);
     nextVisited.add(folder.id);
 
     const children = childrenByParent.get(folder.id) ?? [];
-    const hasChildren = children.length > 0;
+    const folderRequests = requestsByFolder.get(folder.id) ?? [];
+    const hasSubfolders = children.length > 0;
+    const hasChildren = hasSubfolders || folderRequests.length > 0;
     const isCollapsed = collapsedIds.has(folder.id);
     const locked = Boolean(lockedFolderIds?.has(folder.id));
-    const checked = Boolean(folder.lanShared) || locked;
+    const isEnabled = enabledSet.has(folder.id);
     const reqCount = requestCountByFolder.get(folder.id) ?? 0;
-    const selectedDescendants = hasChildren ? countSelectedDescendants(folder.id) : 0;
-    const selectedInside = isCollapsed ? selectedDescendants : 0;
-    const indeterminate = !checked && selectedDescendants > 0;
 
     return (
       <li key={folder.id} role="treeitem" aria-expanded={hasChildren ? !isCollapsed : undefined}>
         <div
-          className={`flex items-center gap-1.5 rounded px-2 py-1.5 text-[12.5px] transition-colors ${
-            locked ? 'bg-ui-green/8' : checked ? 'bg-ui-accent/10' : indeterminate ? 'bg-ui-accent/5 hover:bg-ui-hover/70' : 'hover:bg-ui-hover/70'
+          className={`flex min-w-0 items-center gap-1.5 rounded px-2 py-1.5 text-[12.5px] transition-colors ${
+            locked ? 'bg-ui-green/8' : isEnabled ? 'bg-ui-green/5 hover:bg-ui-hover/70' : 'opacity-75 hover:bg-ui-hover/70'
           }`}
         >
           {hasChildren ? (
@@ -216,33 +230,18 @@ export function OnlinePanel({
             <span className="w-5 shrink-0" aria-hidden="true" />
           )}
 
-          <label className={`flex min-w-0 flex-1 items-center gap-2 ${locked ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'}`}>
-            <input
-              type="checkbox"
-              ref={el => {
-                if (el) el.indeterminate = indeterminate;
-              }}
-              checked={checked}
-              disabled={locked || !!busy}
-              onChange={() => onToggleFolderSharing?.(folder)}
-              className="ide-checkbox"
-            />
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             {hasChildren && !isCollapsed ? (
-              <FolderOpen size={14} className={depth === 0 ? 'shrink-0 text-ui-accent' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
+              <FolderOpen size={14} className={isEnabled ? 'shrink-0 text-ui-green' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
             ) : (
-              <Folder size={14} className={depth === 0 ? 'shrink-0 text-ui-accent' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
+              <Folder size={14} className={isEnabled ? 'shrink-0 text-ui-green' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
             )}
             <span className={`truncate ${depth === 0 ? 'font-medium text-ui-ink' : 'text-ui-ink/90'}`} title={folder.name}>
               {folder.name}
             </span>
-          </label>
+          </div>
 
           <span className="flex shrink-0 items-center gap-2">
-            {selectedInside > 0 && (
-              <span className="rounded bg-ui-accent/15 px-1.5 py-0.5 font-mono text-[10px] text-ui-accent">
-                {selectedInside} selected
-              </span>
-            )}
             {reqCount > 0 && (
               <span className="font-mono text-[10.5px] text-ui-muted tabular-nums">
                 {reqCount} req
@@ -259,6 +258,24 @@ export function OnlinePanel({
         {hasChildren && !isCollapsed && (
           <ul role="group" className="ml-[17px] mt-0.5 space-y-0.5 border-l border-ui-border/80 pl-3">
             {children.map(child => renderFolderNode(child, depth + 1, nextVisited))}
+            {folderRequests.map(req => {
+              const method = req.method.toUpperCase() as HttpMethod;
+              return (
+                <li
+                  key={req.id}
+                  className="flex min-w-0 items-center gap-2 rounded px-2 py-1 text-[12px] text-ui-secondary"
+                >
+                  {Object.hasOwn(METHOD_STYLES, method) ? (
+                    <MethodBadge method={method} compact />
+                  ) : (
+                    <span className="font-mono text-[10px]">{req.method}</span>
+                  )}
+                  <span className="min-w-0 flex-1 truncate" title={req.name}>
+                    {req.name}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         )}
       </li>
@@ -404,26 +421,6 @@ export function OnlinePanel({
 
   const pending = invitations.filter(invitation => !invitation.accepted).length;
 
-  // Accepted invitation whose file Google has not opened to PostDove yet: start the
-  // one-click Google approval by itself, once per invitation, so nobody has to hunt for a button.
-  const autoGrantTried = useRef(new Set<string>());
-  useEffect(() => {
-    if (!isTauri() || busy || !connected) return;
-    const next = invitations.find(invitation =>
-      invitation.accepted
-      && !autoGrantTried.current.has(invitation.id)
-      && invitationSnapshots[invitation.id]?.status === 'failed'
-      && (invitationSnapshots[invitation.id] as { error: string }).error.includes('DRIVE_FILE_ACCESS:'));
-    if (!next) return;
-    autoGrantTried.current.add(next.id);
-    void run('Waiting for Google in your browser…', async () => {
-      await invoke('drive_authorize_invitation', { link: next.link });
-      onDriveConnected(true);
-      onRetryLoad(next.id);
-      setStatus('Access granted. Loading collection…');
-    });
-  }, [invitations, invitationSnapshots, busy, connected]);
-
   const allParentsCollapsed = parentFolderIds.length > 0 && parentFolderIds.every(id => collapsedIds.has(id));
 
   return (
@@ -513,7 +510,7 @@ export function OnlinePanel({
                     await webFirebaseAccept(invitation.id);
                   }
                   onAccept(invitation.id);
-                  setStatus(connected ? 'Invitation accepted.' : 'Invitation accepted. Connect Google Drive to load it.');
+                  setStatus('Invitation accepted. Loading shared collection…');
                 })}>Accept</button>}
               <button type="button" className="cursor-pointer rounded px-2 py-1.5 text-ui-secondary hover:text-ui-ink disabled:opacity-50" disabled={!!busy}
                 onClick={() => void run(invitation.accepted ? 'Removing invitation…' : 'Declining invitation…', async () => {
@@ -524,31 +521,18 @@ export function OnlinePanel({
                   }
                   onDismiss(invitation.id);
                 })}>{invitation.accepted ? 'Remove' : 'Decline'}</button>
-              {invitation.accepted && (needsFileAccess || (!connected && !load)) && <div className="w-full rounded-xl border border-ui-accent/35 bg-ui-accent/10 p-3">
-                <button type="button" className={primaryStyle} disabled={!!busy}
-                  onClick={() => void run(
-                    isTauri() ? 'Waiting for Google in your browser…' : 'Authorizing Google Drive access…',
-                    async () => {
-                      if (isTauri()) {
-                        await invoke('drive_authorize_invitation', { link: invitation.link });
-                      } else {
-                        await webAuthorizeSharedAccess();
-                      }
-                      onDriveConnected(true);
-                      onRetryLoad(invitation.id);
-                      setStatus('Access granted. Loading collection…');
-                    },
-                  )}>Allow access to this file</button>
-                <p className="mt-1 text-[11px] text-ui-secondary">Google asks once per shared file. Just click Allow in your browser — the collection opens right after.</p>
-              </div>}
-              {invitation.accepted && load?.status === 'loading' && <p role="status" className="w-full text-[11px] text-ui-secondary">Loading collection…</p>}
+              {invitation.accepted && (load?.status === 'loading' || !load) && (
+                <p role="status" className="w-full text-[11px] text-ui-secondary">Loading collection…</p>
+              )}
               {invitation.accepted && load?.status === 'ready' && <p className="inline-flex w-full items-center gap-1.5 text-[12px] font-medium text-ui-green"><CheckCircle2 size={13} aria-hidden="true" /> Opened automatically · available in Collections.</p>}
               {invitation.accepted && load?.status === 'failed' && <div className="w-full space-y-1 text-[11px]">
                 <p className="text-ui-error-text">
-                  {needsFileAccess ? 'Google needs your OK to let PostDove open this shared collection.' : load.error}
+                  {needsFileAccess
+                    ? 'Waiting for the owner to sync this shared collection in PostDove. Click Retry loading once synced.'
+                    : load.error}
                 </p>
                 <div className="flex flex-wrap gap-2">
-                  {connected && <button type="button" className={actionStyle} disabled={!!busy} onClick={() => onRetryLoad(invitation.id)}>Retry loading</button>}
+                  <button type="button" className={actionStyle} disabled={!!busy} onClick={() => onRetryLoad(invitation.id)}>Retry loading</button>
                   <button type="button" className={actionStyle} onClick={() => {
                     setOpenLink(invitation.link);
                     if (options.current) options.current.open = true;
@@ -601,10 +585,10 @@ export function OnlinePanel({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-ui-secondary">
                 {enabledFolderIds.length
-                  ? `${enabledFolderIds.length} enabled ${enabledFolderIds.length === 1 ? 'collection or folder' : 'collections or folders'} will be shared.`
-                  : 'Select at least one collection or folder to share:'}
+                  ? `${enabledFolderIds.length} enabled ${enabledFolderIds.length === 1 ? 'collection or folder' : 'collections or folders'} will be shared:`
+                  : 'No collections enabled for sharing. Enable the green share icon on a collection in the left sidebar first.'}
               </p>
-              {parentFolderIds.length > 0 && (
+              {parentFolderIds.length > 0 && rootFolders.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setCollapsedIds(allParentsCollapsed ? new Set() : new Set(parentFolderIds))}
@@ -614,9 +598,9 @@ export function OnlinePanel({
                 </button>
               )}
             </div>
-            {onToggleFolderSharing && folders.length > 0 && (
-              <div className="max-h-[42vh] min-h-[180px] overflow-y-auto rounded-md border border-ui-border bg-ui-canvas/70 p-2">
-                <ul role="tree" aria-label="Collections and folders" className="space-y-0.5">
+            {rootFolders.length > 0 && (
+              <div className="max-h-[42vh] min-h-[120px] overflow-y-auto overflow-x-hidden rounded-md border border-ui-border bg-ui-canvas/70 p-2">
+                <ul role="tree" aria-label="Enabled collections and folders" className="space-y-0.5">
                   {rootFolders.map(folder => renderFolderNode(folder, 0, new Set()))}
                 </ul>
               </div>
