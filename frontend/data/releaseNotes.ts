@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.47',
+    title: '20s Auto-Logout Countdown on Workspace Open Failure',
+    date: '2026-12-18',
+    summary: 'When opening the Drive workspace fails after sign-in, PostDove now shows a 20-second countdown to automatic logout along with a manual Logout button.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Added a 20-second auto-logout countdown and Logout button on the "Retry opening workspace" error screen.',
+      },
+    ],
+  },
+  {
     version: '0.2.46',
     title: 'Per-Recipient Collection Selection & Shared List in Pairings',
     date: '2026-12-18',

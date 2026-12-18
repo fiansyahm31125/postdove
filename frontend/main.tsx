@@ -27,6 +27,39 @@ function Desktop() {
   const [restoring, setRestoring] = useState(desktop);
   const [oauthReady, setOAuthReady] = useState(desktop);
   const [mirrorMode, setMirrorMode] = useState<'checking' | 'active' | 'off'>(desktop ? 'off' : 'checking');
+  const [logoutCountdown, setLogoutCountdown] = useState<number | null>(null);
+
+  async function signOutFromGate() {
+    setLogoutCountdown(null);
+    setError('');
+    setSignedIn(false);
+    setInitial(undefined);
+    if (desktop) {
+      await invoke('google_logout').catch(() => {});
+    } else {
+      disconnectWebWorkspace();
+    }
+  }
+
+  useEffect(() => {
+    if (!desktop || !signedIn || !error || restoring || busy) {
+      setLogoutCountdown(null);
+      return;
+    }
+    setLogoutCountdown(20);
+    const interval = window.setInterval(() => {
+      setLogoutCountdown((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          window.clearInterval(interval);
+          void signOutFromGate();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [desktop, signedIn, error, restoring, busy]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -189,10 +222,22 @@ function Desktop() {
         <section className="w-full max-w-sm rounded-lg border border-ui-border bg-ui-surface p-6" aria-labelledby="sign-in-title">
           <h1 id="sign-in-title" className="text-xl font-semibold">{desktop ? 'Sign in to PostDove' : 'PostDove Web'}</h1>
           <p className="mt-2 text-ui-secondary">Sign in and connect Google Drive to open your private workspace.</p>
-          <button type="button" disabled={busy || restoring || !oauthReady} onClick={() => void signIn()}
-            className="mt-5 cursor-pointer rounded border border-ui-border bg-ui-elevated px-4 py-2 hover:bg-ui-hover disabled:opacity-50">
-            {restoring ? 'Restoring session…' : signedIn ? 'Retry opening workspace' : 'Sign in with Google'}
-          </button>
+          <div className="mt-5 flex flex-wrap items-center gap-2">
+            <button type="button" disabled={busy || restoring || !oauthReady} onClick={() => void signIn()}
+              className="cursor-pointer rounded border border-ui-border bg-ui-elevated px-4 py-2 hover:bg-ui-hover disabled:opacity-50">
+              {restoring ? 'Restoring session…' : signedIn ? 'Retry opening workspace' : 'Sign in with Google'}
+            </button>
+            {signedIn && !restoring && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void signOutFromGate()}
+                className="cursor-pointer rounded border border-ui-border px-3 py-2 text-ui-secondary hover:bg-ui-hover hover:text-ui-ink disabled:opacity-50"
+              >
+                Logout
+              </button>
+            )}
+          </div>
           {(busy || restoring) && (
             <p className="mt-3 text-ui-secondary" role="status">
               {restoring ? 'Checking saved Google session…' : 'Continue in your browser…'}
@@ -200,6 +245,11 @@ function Desktop() {
           )}
           {!desktop && !webSignInConfigured && <p className="mt-3 text-ui-secondary" role="status">Google Web OAuth has not been configured for this deployment.</p>}
           {error && <p className="mt-3 break-words text-ui-error-text" role="alert">{error}</p>}
+          {logoutCountdown !== null && (
+            <p className="mt-2 text-[12px] text-ui-secondary" role="status">
+              Logging out automatically in {logoutCountdown}s…
+            </p>
+          )}
         </section>
       </main>
       <UpdateStatusButton updater={updater} />
