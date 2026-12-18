@@ -1,6 +1,6 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlignLeft, AlertCircle, CheckCircle2, Minimize2 } from 'lucide-react';
-import { extractTemplateVariables, findLineCommentIndex, stripLineComments } from '../utils/httpUtils';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlignLeft, AlertCircle, Check, CheckCircle2, ChevronDown, Copy, Minimize2 } from 'lucide-react';
+import { extractTemplateVariables, findLineCommentIndex, resolveTemplateVariables, stripLineComments } from '../utils/httpUtils';
 import { VariableText, type VariableActions } from './VariableEditor';
 import { highlightCode } from './ScriptCodeEditor';
 
@@ -24,9 +24,36 @@ export function JsonCodeEditor({
   const previewRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLPreElement>(null);
   const scroll = useRef({ left: 0, top: 0 });
+  const copyMenuRef = useRef<HTMLDivElement>(null);
   const [editing, setEditing] = useState(false);
+  const [copyMenuOpen, setCopyMenuOpen] = useState(false);
+  const [copiedMode, setCopiedMode] = useState<'raw' | 'resolved' | null>(null);
   const hasVariables = Boolean(variableActions) && extractTemplateVariables(value).length > 0;
   const showPreview = hasVariables && !editing;
+
+  useEffect(() => {
+    if (!copyMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (copyMenuRef.current && !copyMenuRef.current.contains(e.target as Node)) {
+        setCopyMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCopyMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [copyMenuOpen]);
+
+  useEffect(() => {
+    if (!copiedMode) return;
+    const timer = window.setTimeout(() => setCopiedMode(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copiedMode]);
 
   useLayoutEffect(() => {
     const field = showPreview ? previewRef.current : textareaRef.current;
@@ -128,6 +155,36 @@ export function JsonCodeEditor({
     }
   };
 
+  const handleCopy = async (copyMode: 'raw' | 'resolved') => {
+    if (!value) return;
+    const textToCopy =
+      copyMode === 'resolved' && variableActions
+        ? resolveTemplateVariables(value, (name) =>
+            variableActions.inspect ? variableActions.inspect(name)?.variable : variableActions.lookup(name),
+          )
+        : value;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(textToCopy);
+      } else {
+        const helper = document.createElement('textarea');
+        helper.value = textToCopy;
+        helper.setAttribute('readonly', '');
+        helper.style.position = 'fixed';
+        helper.style.opacity = '0';
+        document.body.appendChild(helper);
+        helper.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(helper);
+        if (!ok) return;
+      }
+      setCopiedMode(copyMode);
+      setCopyMenuOpen(false);
+    } catch {
+      // Clipboard write failed; do not show copied state
+    }
+  };
+
   return (
     <div className="flex flex-col h-full min-h-[200px] border border-ui-border rounded-[4px] bg-ui-canvas overflow-hidden focus-within:border-ui-accent transition-colors">
       {/* Editor Toolbar */}
@@ -155,32 +212,95 @@ export function JsonCodeEditor({
           )}
         </div>
 
-        {(mode === 'json' || showPreview) && (
-          <div className="flex items-center gap-1.5">
-            {showPreview && <button type="button" onClick={() => setEditing(true)}
-              className="rounded border border-ui-border px-2 py-0.5 text-[11px] text-ui-secondary hover:text-ui-ink">Edit body</button>}
-            {mode === 'json' && <>
+        <div className="flex items-center gap-1.5">
+          {showPreview && (
             <button
               type="button"
-              onClick={handleFormat}
-              disabled={!jsonValidation.valid || !value.trim()}
-              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-ui-ink bg-ui-elevated hover:bg-ui-hover disabled:opacity-40 disabled:cursor-not-allowed border border-ui-border rounded-[4px] transition-colors cursor-pointer whitespace-nowrap"
+              onClick={() => setEditing(true)}
+              className="rounded border border-ui-border px-2 py-0.5 text-[11px] text-ui-secondary hover:text-ui-ink cursor-pointer whitespace-nowrap"
             >
-              <AlignLeft className="w-3 h-3" />
-              Format
+              Edit body
             </button>
-            </>}
+          )}
+          <div ref={copyMenuRef} className="relative">
             <button
               type="button"
-              onClick={handleMinify}
-              disabled={!jsonValidation.valid || !value.trim()}
+              onClick={() => setCopyMenuOpen((open) => !open)}
+              disabled={!value}
+              aria-haspopup="menu"
+              aria-expanded={copyMenuOpen}
               className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-ui-secondary hover:text-ui-ink bg-ui-elevated hover:bg-ui-hover disabled:opacity-40 disabled:cursor-not-allowed border border-ui-border rounded-[4px] transition-colors cursor-pointer whitespace-nowrap"
+              title="Copy body"
             >
-              <Minimize2 className="w-3 h-3" />
-              Minify
+              {copiedMode ? (
+                <>
+                  <Check className="w-3 h-3 text-ui-green" />
+                  <span className="text-ui-green">
+                    {copiedMode === 'resolved' ? 'Copied resolved' : 'Copied'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  <span>Copy</span>
+                </>
+              )}
+              <ChevronDown className="w-3 h-3 opacity-70" />
             </button>
+            {copyMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-full mt-1 z-30 min-w-[220px] rounded-[6px] border border-ui-border bg-ui-surface shadow-lg py-1"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void handleCopy('raw')}
+                  className="w-full text-left px-3 py-1.5 text-[11px] hover:bg-ui-hover transition-colors cursor-pointer flex flex-col gap-0.5"
+                >
+                  <span className="font-medium text-ui-ink">Copy raw</span>
+                  <span className="text-[10px] text-ui-secondary">
+                    Keep {'{{variables}}'} as shown
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!variableActions}
+                  onClick={() => void handleCopy('resolved')}
+                  className="w-full text-left px-3 py-1.5 text-[11px] hover:bg-ui-hover disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer flex flex-col gap-0.5"
+                >
+                  <span className="font-medium text-ui-ink">Copy with resolved variables</span>
+                  <span className="text-[10px] text-ui-secondary">
+                    Replace {'{{variables}}'} with values
+                  </span>
+                </button>
+              </div>
+            )}
           </div>
-        )}
+          {mode === 'json' && (
+            <>
+              <button
+                type="button"
+                onClick={handleFormat}
+                disabled={!jsonValidation.valid || !value.trim()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-ui-ink bg-ui-elevated hover:bg-ui-hover disabled:opacity-40 disabled:cursor-not-allowed border border-ui-border rounded-[4px] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <AlignLeft className="w-3 h-3" />
+                Format
+              </button>
+              <button
+                type="button"
+                onClick={handleMinify}
+                disabled={!jsonValidation.valid || !value.trim()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-ui-secondary hover:text-ui-ink bg-ui-elevated hover:bg-ui-hover disabled:opacity-40 disabled:cursor-not-allowed border border-ui-border rounded-[4px] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Minimize2 className="w-3 h-3" />
+                Minify
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {/* Gutter + Textarea */}

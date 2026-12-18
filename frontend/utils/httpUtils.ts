@@ -26,6 +26,18 @@ export function interpolateVariables(input: string, env: ApiEnvironment | undefi
   });
 }
 
+export function resolveTemplateVariables(
+  input: string,
+  lookup: (name: string) => { enabled: boolean; currentValue?: string; initialValue?: string } | undefined,
+): string {
+  if (!input) return input;
+  return input.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, key: string) => {
+    const variable = lookup(key);
+    if (!variable || !variable.enabled) return match;
+    return variable.currentValue ?? variable.initialValue ?? '';
+  });
+}
+
 export function extractTemplateVariables(input: string): string[] {
   const matches = new Set<string>();
   const regex = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;

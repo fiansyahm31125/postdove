@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.43',
+    title: 'Body Copy Dropdown (Raw & Resolved Variables)',
+    date: '2026-12-18',
+    summary: 'Added a Copy dropdown beside Edit body in the JSON/Raw body editor so you can copy either the raw template or the payload with {{variables}} resolved to their current values.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added Copy select menu in JsonCodeEditor toolbar with "Copy raw" and "Copy with resolved variables" options.',
+      },
+    ],
+  },
+  {
     version: '0.2.42',
     title: 'Response Timeline Tab (Request, Response & Network)',
     date: '2026-12-18',
