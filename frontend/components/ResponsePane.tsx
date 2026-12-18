@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   Loader2,
@@ -12,28 +14,54 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { ApiResponse } from '../types/api';
+import type { ApiResponse, HistoryEntry } from '../types/api';
 import { formatBytes } from '../utils/httpUtils';
-import { getStatusColorClasses } from './MethodBadge';
+import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 import { JsonViewer } from './JsonViewer';
 import { ENTER_KEY, MOD_KEY } from '../utils/shortcuts';
 
-type ResponseTab = 'body' | 'headers' | 'cookies' | 'tests';
+type ResponseTab = 'body' | 'headers' | 'cookies' | 'tests' | 'timeline';
+type TimelineSubTab = 'request' | 'response' | 'network';
+
+function formatRelativeTime(timestamp: string): string {
+  const ms = Date.parse(timestamp);
+  if (!Number.isFinite(ms)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} minute${diffMin === 1 ? '' : 's'} ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} hour${diffHr === 1 ? '' : 's'} ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay} day${diffDay === 1 ? '' : 's'} ago`;
+}
 
 interface ResponsePaneProps {
   response: ApiResponse | null;
   loading: boolean;
   onSend: () => void;
   onCancel?: () => void;
+  timelineEntries?: HistoryEntry[];
+  onClearTimeline?: () => void;
 }
 
-export function ResponsePane({ response, loading, onSend, onCancel }: ResponsePaneProps) {
+export function ResponsePane({
+  response,
+  loading,
+  onSend,
+  onCancel,
+  timelineEntries = [],
+  onClearTimeline,
+}: ResponsePaneProps) {
   const [activeTab, setActiveTab] = useState<ResponseTab>('body');
   const [bodyMode, setBodyMode] = useState<'pretty' | 'tree' | 'raw'>('pretty');
   const [wrapLines, setWrapLines] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearch, setShowSearch] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [expandedTimelineIds, setExpandedTimelineIds] = useState<Set<string>>(() => new Set());
+  const [timelineSubTabs, setTimelineSubTabs] = useState<Record<string, TimelineSubTab>>({});
+  const [collapsedHeaderIds, setCollapsedHeaderIds] = useState<Record<string, boolean>>({});
 
   const headerEntries = useMemo(() => {
     if (!response) return [];
@@ -88,6 +116,277 @@ export function ResponsePane({ response, loading, onSend, onCancel }: ResponsePa
       </section>
     );
   }
+
+  const latestTimelineId = timelineEntries[0]?.id;
+  const isEntryExpanded = (id: string) =>
+    expandedTimelineIds.has(id) || (expandedTimelineIds.size === 0 && id === latestTimelineId);
+
+  const toggleTimelineEntry = (id: string) => {
+    setExpandedTimelineIds((prev) => {
+      const next = new Set(prev.size === 0 && latestTimelineId ? [latestTimelineId] : prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const renderTimelinePanel = () => (
+    <div className="h-full overflow-auto p-3 space-y-2.5 bg-ui-canvas">
+      {timelineEntries.length === 0 ? (
+        <div className="p-6 text-center text-[12px] text-ui-muted border border-ui-border rounded-[4px] bg-ui-surface">
+          No execution timeline yet for this request. Send a request to record its Request, Response, and Network details.
+        </div>
+      ) : (
+        timelineEntries.map((entry) => {
+          const expanded = isEntryExpanded(entry.id);
+          const subTab: TimelineSubTab = timelineSubTabs[entry.id] ?? 'response';
+          const entryStatus = entry.response.error
+            ? { bg: 'bg-ui-danger/15', text: 'text-ui-danger' }
+            : getStatusColorClasses(entry.response.status);
+          const entryHeaders = Object.entries(entry.response.headers ?? {});
+          const reqHeaders = Object.entries(entry.requestHeaders ?? {});
+          const headersCollapsed = Boolean(collapsedHeaderIds[entry.id]);
+
+          return (
+            <div
+              key={entry.id}
+              className="rounded-[6px] border border-ui-border bg-ui-surface overflow-hidden"
+            >
+              {/* Timeline Entry Row Header */}
+              <button
+                type="button"
+                onClick={() => toggleTimelineEntry(entry.id)}
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-ui-elevated/45 hover:bg-ui-elevated/75 text-left transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  {expanded ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-ui-muted shrink-0" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-ui-muted shrink-0" />
+                  )}
+                  <span
+                    className={`px-1.5 py-0.5 rounded-[4px] font-mono text-[10.5px] font-semibold tabular-nums shrink-0 ${entryStatus.bg} ${entryStatus.text}`}
+                  >
+                    {entry.response.error ? 'ERR' : entry.response.status}
+                  </span>
+                  <MethodBadge method={entry.method} compact />
+                  <span className="font-mono text-[11.5px] text-ui-ink truncate">
+                    {entry.resolvedUrl}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded-full bg-ui-green/12 border border-ui-green/30 text-[10px] font-medium text-ui-green shrink-0">
+                    request
+                  </span>
+                </div>
+                <span className="text-[11px] text-ui-muted whitespace-nowrap shrink-0">
+                  {formatRelativeTime(entry.response.timestamp)}
+                </span>
+              </button>
+
+              {expanded && (
+                <div className="border-t border-ui-border bg-ui-surface p-3 space-y-3">
+                  {/* Full Method + URL */}
+                  <div className="flex items-center gap-2 font-mono text-[12px] text-ui-ink break-all">
+                    <span className="font-bold text-ui-ink shrink-0">{entry.method}</span>
+                    <span className="select-all text-ui-secondary">{entry.resolvedUrl}</span>
+                  </div>
+
+                  {/* Request / Response / Network Sub-tabs */}
+                  <div className="flex items-center gap-4 border-b border-ui-border">
+                    {(['request', 'response', 'network'] as const).map((tab) => {
+                      const active = subTab === tab;
+                      return (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() =>
+                            setTimelineSubTabs((prev) => ({ ...prev, [entry.id]: tab }))
+                          }
+                          className={`pb-1.5 text-[12px] font-medium capitalize border-b-2 transition-colors cursor-pointer -mb-[1px] ${
+                            active
+                              ? 'border-ui-accent text-ui-ink'
+                              : 'border-transparent text-ui-secondary hover:text-ui-ink'
+                          }`}
+                        >
+                          {tab}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* SUB-TAB: REQUEST */}
+                  {subTab === 'request' && (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center gap-3 text-[11.5px] font-mono">
+                        <span className="text-ui-muted">
+                          Env: <strong className="text-ui-ink">{entry.environmentName || 'Local'}</strong>
+                        </span>
+                        <span className="text-ui-muted">
+                          Headers: <strong className="text-ui-ink">{reqHeaders.length}</strong>
+                        </span>
+                      </div>
+
+                      {reqHeaders.length > 0 && (
+                        <div className="border border-ui-border rounded-[4px] overflow-hidden bg-ui-canvas">
+                          <table className="w-full border-collapse table-fixed">
+                            <tbody>
+                              {reqHeaders.map(([k, v]) => (
+                                <tr key={k} className="border-b last:border-b-0 border-ui-border">
+                                  <td className="w-[34%] px-3 py-1 border-r border-ui-border font-mono text-[11.5px] text-ui-key truncate select-all">
+                                    {k}
+                                  </td>
+                                  <td className="px-3 py-1 font-mono text-[11.5px] text-ui-ink break-all select-all">
+                                    {v}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {entry.requestBody ? (
+                        <div className="h-[220px] border border-ui-border rounded-[4px] overflow-hidden bg-ui-canvas">
+                          <JsonViewer
+                            body={entry.requestBody}
+                            viewMode="pretty"
+                            wrapLines={false}
+                            searchQuery=""
+                          />
+                        </div>
+                      ) : (
+                        <div className="p-3 rounded-[4px] border border-ui-border bg-ui-canvas text-[11.5px] text-ui-muted">
+                          No request body.
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* SUB-TAB: RESPONSE */}
+                  {subTab === 'response' && (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-3 font-mono text-[12px] tabular-nums">
+                        <span
+                          className={`px-1.5 py-0.5 rounded-[4px] font-semibold text-[11px] ${entryStatus.bg} ${entryStatus.text}`}
+                        >
+                          {entry.response.error
+                            ? 'Error'
+                            : `${entry.response.status} ${entry.response.statusText}`}
+                        </span>
+                        <span className="text-ui-secondary">{entry.response.durationMs}ms</span>
+                        <span className="text-ui-secondary">{formatBytes(entry.response.sizeBytes)}</span>
+                      </div>
+
+                      {entry.response.error ? (
+                        <div className="p-3 rounded-[4px] border border-ui-danger/40 bg-ui-canvas font-mono text-[11.5px] text-ui-danger break-all">
+                          {entry.response.error}
+                        </div>
+                      ) : (
+                        <>
+                          {entryHeaders.length > 0 && (
+                            <div className="space-y-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCollapsedHeaderIds((prev) => ({
+                                    ...prev,
+                                    [entry.id]: !prev[entry.id],
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-ui-secondary hover:text-ui-ink cursor-pointer"
+                              >
+                                {headersCollapsed ? (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                )}
+                                <span>HEADERS ({entryHeaders.length})</span>
+                              </button>
+                              {!headersCollapsed && (
+                                <div className="border border-ui-border rounded-[4px] overflow-hidden bg-ui-canvas">
+                                  <table className="w-full border-collapse table-fixed">
+                                    <tbody>
+                                      {entryHeaders.map(([k, v]) => (
+                                        <tr
+                                          key={k}
+                                          className="border-b last:border-b-0 border-ui-border hover:bg-ui-surface"
+                                        >
+                                          <td className="w-[34%] px-3 py-1 border-r border-ui-border font-mono text-[11.5px] text-ui-key truncate select-all">
+                                            {k}
+                                          </td>
+                                          <td className="px-3 py-1 font-mono text-[11.5px] text-ui-ink break-all select-all">
+                                            {v}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="h-[260px] border border-ui-border rounded-[4px] overflow-hidden bg-ui-canvas">
+                            <JsonViewer
+                              body={entry.response.body}
+                              viewMode="pretty"
+                              wrapLines={false}
+                              searchQuery=""
+                            />
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* SUB-TAB: NETWORK */}
+                  {subTab === 'network' && (
+                    <div className="border border-ui-border rounded-[4px] overflow-hidden bg-ui-canvas">
+                      <table className="w-full border-collapse table-fixed">
+                        <tbody>
+                          {(
+                            [
+                              ['Final URL', entry.response.finalUrl || entry.resolvedUrl],
+                              ['Method', entry.method],
+                              [
+                                'Status',
+                                entry.response.error
+                                  ? `Error: ${entry.response.error}`
+                                  : `${entry.response.status} ${entry.response.statusText}`,
+                              ],
+                              ['Total Duration', `${entry.response.durationMs} ms`],
+                              ['Response Size', `${formatBytes(entry.response.sizeBytes)} (${entry.response.sizeBytes} B)`],
+                              ['Timestamp', new Date(entry.response.timestamp).toLocaleString()],
+                              ['Environment', entry.environmentName || 'Local'],
+                              ...Object.entries(entry.response.headers ?? {})
+                                .filter(([k]) =>
+                                  ['server', 'content-type', 'x-process-time', 'connection', 'date'].includes(
+                                    k.toLowerCase(),
+                                  ),
+                                )
+                                .map(([k, v]) => [k, v] as [string, string]),
+                            ] as Array<[string, string]>
+                          ).map(([label, val]) => (
+                            <tr key={label} className="border-b last:border-b-0 border-ui-border">
+                              <td className="w-[34%] px-3 py-1.5 border-r border-ui-border font-mono text-[11.5px] text-ui-key truncate">
+                                {label}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono text-[11.5px] text-ui-ink break-all select-all">
+                                {val}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
 
   if (!response) {
     return (
@@ -149,6 +448,7 @@ export function ResponsePane({ response, loading, onSend, onCancel }: ResponsePa
               { id: 'headers', label: 'Headers', count: headerEntries.length },
               { id: 'cookies', label: 'Cookies', count: response.cookies.length },
               { id: 'tests', label: 'Test Results', count: totalAssertions },
+              { id: 'timeline', label: 'Timeline', count: timelineEntries.length },
             ] as Array<{ id: ResponseTab; label: string; count?: number }>
           ).map((tab) => {
             const isActive = activeTab === tab.id;
@@ -203,6 +503,15 @@ export function ResponsePane({ response, loading, onSend, onCancel }: ResponsePa
             <span className="text-ui-muted mr-1">Size</span>
             <span className="text-ui-ink">{formatBytes(response.sizeBytes)}</span>
           </span>
+          {activeTab === 'timeline' && timelineEntries.length > 0 && onClearTimeline && (
+            <button
+              type="button"
+              onClick={onClearTimeline}
+              className="text-[11px] font-sans font-medium text-ui-accent hover:underline cursor-pointer"
+            >
+              Clear Timeline
+            </button>
+          )}
         </div>
       </div>
 
@@ -481,6 +790,7 @@ export function ResponsePane({ response, loading, onSend, onCancel }: ResponsePa
             )}
           </div>
         )}
+        {activeTab === 'timeline' && renderTimelinePanel()}
       </div>
     </section>
   );

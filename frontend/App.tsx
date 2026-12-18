@@ -3455,6 +3455,10 @@ export default function App({
                           abortControllerRef.current?.abort();
                           setLoadingRequestId(null);
                         }}
+                        timelineEntries={history.filter((h) => h.requestId === activeRequest.id)}
+                        onClearTimeline={() =>
+                          setHistory((prev) => prev.filter((h) => h.requestId !== activeRequest.id))
+                        }
                       />
                     </div>
                   </div>

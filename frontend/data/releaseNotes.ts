@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.42',
+    title: 'Response Timeline Tab (Request, Response & Network)',
+    date: '2026-12-18',
+    summary: 'Added a Timeline tab to the Response pane showing execution history for the active request with expandable Request, Response, and Network sub-views.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added Timeline tab in ResponsePane with execution count badge and Clear Timeline button.',
+      },
+      {
+        category: 'new',
+        text: 'Added expandable timeline entries with Request, Response (status, duration, size, collapsible headers, and formatted body), and Network sub-tabs.',
+      },
+    ],
+  },
+  {
     version: '0.2.41',
     title: 'Stay Signed In & Correct Environment Labels',
     date: '2026-12-18',
