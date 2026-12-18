@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.44',
+    title: 'Double-Click Inline Request Rename in Sidebar',
+    date: '2026-12-18',
+    summary: 'Double-clicking any request in the Collections sidebar now opens an inline rename input with confirm (check) and cancel (X) buttons.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added double-click inline rename mode for requests in Sidebar with check/cancel actions, Enter to save, and Escape to cancel.',
+      },
+    ],
+  },
+  {
     version: '0.2.43',
     title: 'Body Copy Dropdown (Raw & Resolved Variables)',
     date: '2026-12-18',

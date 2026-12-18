@@ -1961,6 +1961,27 @@ export default function App({
     handleSelectRequest(sourceId);
   }
 
+  const handleRenameRequest = useCallback(
+    (id: string, name: string): boolean => {
+      const trimmed = name.trim();
+      if (!trimmed) return false;
+      const target = requestsById.get(id);
+      if (!target) return false;
+      if (target.name === trimmed) return true;
+      const now = new Date().toISOString();
+      markChange("Rename request");
+      setRequests((prev) =>
+        prev.map((r) => (r.id === id ? { ...r, name: trimmed, updatedAt: now } : r))
+      );
+      setDrafts((prev) => {
+        if (!prev[id]) return prev;
+        return { ...prev, [id]: { ...prev[id], name: trimmed, updatedAt: now } };
+      });
+      return true;
+    },
+    [requestsById, markChange]
+  );
+
   const handleDuplicateRequest = useCallback(
     (id: string) => {
       const source = drafts[id] || requestsById.get(id);
@@ -3122,6 +3143,7 @@ export default function App({
                   dirtyRequestIds={dirtyRequestIds}
                   onSelectRequest={handleSelectRequest}
                   onCreateRequest={handleCreateRequest}
+                  onRenameRequest={handleRenameRequest}
                   onDuplicateRequest={handleDuplicateRequest}
                   onDeleteRequest={handleDeleteRequest}
                   onCreateFolder={handleCreateFolder}
@@ -3168,6 +3190,7 @@ export default function App({
                     dirtyRequestIds={dirtyRequestIds}
                     onSelectRequest={handleSelectRequest}
                     onCreateRequest={handleCreateRequest}
+                    onRenameRequest={handleRenameRequest}
                     onDuplicateRequest={handleDuplicateRequest}
                     onDeleteRequest={handleDeleteRequest}
                     onCreateFolder={handleCreateFolder}

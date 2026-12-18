@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -31,6 +32,7 @@ interface SidebarProps {
   dirtyRequestIds: Set<string>;
   onSelectRequest: (id: string) => void;
   onCreateRequest: (folderId: string) => void;
+  onRenameRequest?: (id: string, name: string) => boolean;
   onDuplicateRequest: (id: string) => void;
   onDeleteRequest: (id: string) => void;
   onCreateFolder: (name: string, parent?: string) => boolean;
@@ -61,6 +63,7 @@ export function Sidebar({
   dirtyRequestIds,
   onSelectRequest,
   onCreateRequest,
+  onRenameRequest,
   onDuplicateRequest,
   onDeleteRequest,
   onCreateFolder,
@@ -103,6 +106,7 @@ export function Sidebar({
   const [folderTarget, setFolderTarget] = useState<{ parent?: string }>();
   const [newFolderName, setNewFolderName] = useState('');
   const [renameTarget, setRenameTarget] = useState<{ id: string; name: string }>();
+  const [editingRequest, setEditingRequest] = useState<{ id: string; name: string } | null>(null);
   type DropTarget = { id: string | null; position: FolderDropPosition };
   const [draggingFolderId, setDraggingFolderId] = useState<string>();
   const [dropTarget, setDropTarget] = useState<DropTarget>();
@@ -396,6 +400,7 @@ export function Sidebar({
                 const isActive = req.id === activeRequestId;
                 const method = req.method.toUpperCase() as HttpMethod;
                 const isDirty = dirtyRequestIds.has(req.id);
+                const isEditingReq = !isOnline && Boolean(onRenameRequest) && editingRequest?.id === req.id;
                 return (
                   <div
                     key={req.id}
@@ -412,44 +417,100 @@ export function Sidebar({
                         className="absolute left-0 top-0 bottom-0 w-[2px] bg-ui-accent"
                       />
                     )}
-                    <button type="button" title={isOnline ? 'Open shared request' : undefined}
-                      className="flex min-w-0 flex-1 items-center gap-2 self-stretch text-left"
-                      onClick={() => {
-                        if (isOnline) onOpenOnlineRequest(req.id);
-                        else onSelectRequest(req.id);
-                        if (isOverlay && onCloseOverlay) onCloseOverlay();
-                      }}>
-                      {Object.hasOwn(METHOD_STYLES, method) ? <MethodBadge method={method} compact />
-                        : <span className="font-mono text-[10px]">{req.method}</span>}
-                      <span className="text-[12px] truncate flex-1">{req.name}</span>
-                    </button>
-                    {isDirty && (
-                      <span
-                        title="Unsaved changes"
-                        className="w-1.5 h-1.5 rounded-full bg-ui-accent shrink-0 group-hover:hidden"
-                      />
+                    {isEditingReq && editingRequest ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (onRenameRequest && onRenameRequest(req.id, editingRequest.name)) {
+                            setEditingRequest(null);
+                          }
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="flex min-w-0 flex-1 items-center gap-1"
+                      >
+                        {Object.hasOwn(METHOD_STYLES, method) ? <MethodBadge method={method} compact />
+                          : <span className="font-mono text-[10px]">{req.method}</span>}
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editingRequest.name}
+                          onFocus={(e) => e.currentTarget.select()}
+                          onChange={(e) => setEditingRequest({ id: req.id, name: e.target.value })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.stopPropagation();
+                              setEditingRequest(null);
+                            }
+                          }}
+                          aria-label="Rename request"
+                          className="min-w-0 flex-1 h-[22px] px-1.5 bg-ui-canvas border border-ui-accent rounded-[3px] text-[12px] text-ui-ink focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          title="Save rename"
+                          aria-label="Save rename"
+                          className="p-0.5 rounded-[3px] text-ui-green hover:bg-ui-border cursor-pointer shrink-0"
+                        >
+                          <Check className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title="Cancel rename"
+                          aria-label="Cancel rename"
+                          onClick={() => setEditingRequest(null)}
+                          className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-danger hover:bg-ui-border cursor-pointer shrink-0"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        <button type="button" title={isOnline ? 'Open shared request' : 'Double-click to rename'}
+                          className="flex min-w-0 flex-1 items-center gap-2 self-stretch text-left"
+                          onClick={() => {
+                            if (isOnline) onOpenOnlineRequest(req.id);
+                            else onSelectRequest(req.id);
+                            if (isOverlay && onCloseOverlay) onCloseOverlay();
+                          }}
+                          onDoubleClick={(e) => {
+                            if (!isOnline && onRenameRequest) {
+                              e.stopPropagation();
+                              setEditingRequest({ id: req.id, name: req.name });
+                            }
+                          }}>
+                          {Object.hasOwn(METHOD_STYLES, method) ? <MethodBadge method={method} compact />
+                            : <span className="font-mono text-[10px]">{req.method}</span>}
+                          <span className="text-[12px] truncate flex-1">{req.name}</span>
+                        </button>
+                        {isDirty && (
+                          <span
+                            title="Unsaved changes"
+                            className="w-1.5 h-1.5 rounded-full bg-ui-accent shrink-0 group-hover:hidden"
+                          />
+                        )}
+                        {!isOnline && <div
+                          className="hidden group-hover:flex items-center gap-0.5 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onDuplicateRequest(req.id)}
+                            title="Duplicate request"
+                            className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-ink hover:bg-ui-border cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteRequest(req.id)}
+                            title="Delete request"
+                            className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-danger hover:bg-ui-border cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>}
+                      </>
                     )}
-                    {!isOnline && <div
-                      className="hidden group-hover:flex items-center gap-0.5 shrink-0"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onDuplicateRequest(req.id)}
-                        title="Duplicate request"
-                        className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-ink hover:bg-ui-border cursor-pointer"
-                      >
-                        <Copy className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteRequest(req.id)}
-                        title="Delete request"
-                        className="p-0.5 rounded-[3px] text-ui-secondary hover:text-ui-danger hover:bg-ui-border cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>}
                   </div>
                 );
               })
