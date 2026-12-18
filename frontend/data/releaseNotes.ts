@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.49',
+    title: 'Keep All Execution History (Display Limited in History Tab)',
+    date: '2026-12-18',
+    summary: 'Removed the storage cap on execution history so all past runs and Timeline records are preserved, while the History tab continues to display up to 60 entries.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Stored all execution history entries across Workbench, MCP runs, and workspace saves without truncation.',
+      },
+    ],
+  },
+  {
     version: '0.2.48',
     title: 'Preserve Execution History (500 Stored, 60 Displayed)',
     date: '2026-12-18',
