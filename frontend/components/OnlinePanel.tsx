@@ -126,7 +126,22 @@ export function OnlinePanel({
     }
   }
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
-  const enabledFolderIds = folders.filter(folder => folder.lanShared).map(folder => folder.id);
+  const enabledFolderIds = useMemo(
+    () => folders.filter(folder => folder.lanShared).map(folder => folder.id),
+    [folders],
+  );
+  const [selectedShareIds, setSelectedShareIds] = useState<Set<string>>(() => new Set(enabledFolderIds));
+
+  useEffect(() => {
+    const enabledSetNow = new Set(enabledFolderIds);
+    setSelectedShareIds(prev => {
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (enabledSetNow.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [enabledFolderIds]);
 
   const { childrenByParent, rootFolders, parentFolderIds, requestCountByFolder, requestsByFolder, enabledSet } = useMemo(() => {
     const byId = new Map(folders.map(folder => [folder.id, folder]));
@@ -195,6 +210,33 @@ export function OnlinePanel({
     });
   }
 
+  function collectEnabledSubtree(folderId: string, seen = new Set<string>()): string[] {
+    if (seen.has(folderId)) return [];
+    seen.add(folderId);
+    const ids: string[] = [];
+    if (enabledSet.has(folderId) && folders.some(f => f.id === folderId && f.lanShared)) {
+      ids.push(folderId);
+    }
+    for (const child of childrenByParent.get(folderId) ?? []) {
+      ids.push(...collectEnabledSubtree(child.id, seen));
+    }
+    return ids;
+  }
+
+  function toggleShareSelection(folderId: string) {
+    const subtree = collectEnabledSubtree(folderId);
+    if (!subtree.length) return;
+    setSelectedShareIds(prev => {
+      const next = new Set(prev);
+      const allSelected = subtree.every(id => next.has(id));
+      for (const id of subtree) {
+        if (allSelected) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }
+
   function renderFolderNode(folder: CollectionFolder, depth: number, visited: Set<string>) {
     if (visited.has(folder.id)) return null;
     const nextVisited = new Set(visited);
@@ -207,13 +249,18 @@ export function OnlinePanel({
     const isCollapsed = collapsedIds.has(folder.id);
     const locked = Boolean(lockedFolderIds?.has(folder.id));
     const isEnabled = enabledSet.has(folder.id);
+    const canSelect = Boolean(folder.lanShared);
+    const isSelected = canSelect && selectedShareIds.has(folder.id);
+    const subtreeIds = hasSubfolders ? collectEnabledSubtree(folder.id) : [];
+    const selectedSubtreeCount = subtreeIds.filter(id => id !== folder.id && selectedShareIds.has(id)).length;
+    const indeterminate = canSelect && !isSelected && selectedSubtreeCount > 0;
     const reqCount = requestCountByFolder.get(folder.id) ?? 0;
 
     return (
       <li key={folder.id} role="treeitem" aria-expanded={hasChildren ? !isCollapsed : undefined}>
         <div
           className={`flex min-w-0 items-center gap-1.5 rounded px-2 py-1.5 text-[12.5px] transition-colors ${
-            locked ? 'bg-ui-green/8' : isEnabled ? 'bg-ui-green/5 hover:bg-ui-hover/70' : 'opacity-75 hover:bg-ui-hover/70'
+            isSelected ? 'bg-ui-green/10 hover:bg-ui-green/15' : locked ? 'bg-ui-green/8' : isEnabled ? 'hover:bg-ui-hover/70' : 'opacity-75 hover:bg-ui-hover/70'
           }`}
         >
           {hasChildren ? (
@@ -230,16 +277,39 @@ export function OnlinePanel({
             <span className="w-5 shrink-0" aria-hidden="true" />
           )}
 
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            {hasChildren && !isCollapsed ? (
-              <FolderOpen size={14} className={isEnabled ? 'shrink-0 text-ui-green' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
-            ) : (
-              <Folder size={14} className={isEnabled ? 'shrink-0 text-ui-green' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
-            )}
-            <span className={`truncate ${depth === 0 ? 'font-medium text-ui-ink' : 'text-ui-ink/90'}`} title={folder.name}>
-              {folder.name}
-            </span>
-          </div>
+          {canSelect ? (
+            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                ref={el => {
+                  if (el) el.indeterminate = indeterminate;
+                }}
+                checked={isSelected}
+                disabled={!!busy}
+                onChange={() => toggleShareSelection(folder.id)}
+                className="ide-checkbox"
+              />
+              {hasChildren && !isCollapsed ? (
+                <FolderOpen size={14} className={isSelected ? 'shrink-0 text-ui-green' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
+              ) : (
+                <Folder size={14} className={isSelected ? 'shrink-0 text-ui-green' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
+              )}
+              <span className={`truncate ${depth === 0 ? 'font-medium text-ui-ink' : 'text-ui-ink/90'}`} title={folder.name}>
+                {folder.name}
+              </span>
+            </label>
+          ) : (
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {hasChildren && !isCollapsed ? (
+                <FolderOpen size={14} className={isEnabled ? 'shrink-0 text-ui-green' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
+              ) : (
+                <Folder size={14} className={isEnabled ? 'shrink-0 text-ui-green' : 'shrink-0 text-ui-secondary'} aria-hidden="true" />
+              )}
+              <span className={`truncate ${depth === 0 ? 'font-medium text-ui-ink' : 'text-ui-ink/90'}`} title={folder.name}>
+                {folder.name}
+              </span>
+            </div>
+          )}
 
           <span className="flex shrink-0 items-center gap-2">
             {reqCount > 0 && (
@@ -376,15 +446,16 @@ export function OnlinePanel({
   }
 
   function share(email: string, force = false) {
-    if (busy || pairingError || !connected || !enabledFolderIds.length || !email.trim()) return;
+    const chosenIds = new Set(Array.from(selectedShareIds).filter(id => enabledSet.has(id)));
+    if (busy || pairingError || !connected || !chosenIds.size || !email.trim()) return;
     setPendingConflict(null);
     void run(force ? 'Overwriting remote changes…' : 'Publishing and sending invitation…', async () => {
       try {
         const payload = {
           email,
           workspace: {
-            folders: folders.filter(folder => folder.lanShared),
-            requests: requests.filter(request => enabledFolderIds.includes(request.folderId)),
+            folders: folders.filter(folder => chosenIds.has(folder.id)),
+            requests: requests.filter(request => chosenIds.has(request.folderId)),
           },
           force,
           clientId,
@@ -585,18 +656,35 @@ export function OnlinePanel({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-ui-secondary">
                 {enabledFolderIds.length
-                  ? `${enabledFolderIds.length} enabled ${enabledFolderIds.length === 1 ? 'collection or folder' : 'collections or folders'} will be shared:`
+                  ? `${selectedShareIds.size} of ${enabledFolderIds.length} enabled ${enabledFolderIds.length === 1 ? 'collection or folder' : 'collections or folders'} selected to share:`
                   : 'No collections enabled for sharing. Enable the green share icon on a collection in the left sidebar first.'}
               </p>
-              {parentFolderIds.length > 0 && rootFolders.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setCollapsedIds(allParentsCollapsed ? new Set() : new Set(parentFolderIds))}
-                  className="cursor-pointer text-[11.5px] text-ui-secondary hover:text-ui-ink"
-                >
-                  {allParentsCollapsed ? 'Expand all' : 'Collapse all'}
-                </button>
-              )}
+              <div className="flex items-center gap-3">
+                {enabledFolderIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedShareIds(
+                        selectedShareIds.size === enabledFolderIds.length
+                          ? new Set()
+                          : new Set(enabledFolderIds),
+                      )
+                    }
+                    className="cursor-pointer text-[11.5px] text-ui-accent hover:underline"
+                  >
+                    {selectedShareIds.size === enabledFolderIds.length ? 'Clear selection' : 'Select all'}
+                  </button>
+                )}
+                {parentFolderIds.length > 0 && rootFolders.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCollapsedIds(allParentsCollapsed ? new Set() : new Set(parentFolderIds))}
+                    className="cursor-pointer text-[11.5px] text-ui-secondary hover:text-ui-ink"
+                  >
+                    {allParentsCollapsed ? 'Expand all' : 'Collapse all'}
+                  </button>
+                )}
+              </div>
             </div>
             {rootFolders.length > 0 && (
               <div className="max-h-[42vh] min-h-[120px] overflow-y-auto overflow-x-hidden rounded-md border border-ui-border bg-ui-canvas/70 p-2">
@@ -612,7 +700,7 @@ export function OnlinePanel({
                 onChange={event => setRecipient(event.target.value)} />
             </label>
             <button className={primaryStyle}
-              disabled={!!busy || !!pairingError || !connected || !enabledFolderIds.length || !recipient.trim()}>
+              disabled={!!busy || !!pairingError || !connected || !selectedShareIds.size || !recipient.trim()}>
               Send invitation
             </button>
           </div>
@@ -620,10 +708,13 @@ export function OnlinePanel({
         {pairingError && <p className="text-ui-error-text" role="alert">{pairingError}</p>}
         {pairings.length > 0 && <div className="space-y-2 border-t border-ui-border pt-3">
           <h3 className="font-semibold">Online pairings</h3>
-          {pairings.map(pairing => (
+          {pairings.map(pairing => {
+            const folderById = new Map(folders.map(f => [f.id, f]));
+            const sharedNames = pairing.folderIds.map(id => folderById.get(id)?.name ?? id);
+            return (
             <div key={pairing.email} className="space-y-2 rounded border border-ui-border p-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="min-w-0 break-all">{pairing.email}</span>
+                <span className="min-w-0 break-all font-medium">{pairing.email}</span>
                 {disconnect !== pairing.email && <div className="flex flex-wrap gap-2">
                   {pairing.fileId && (
                     <button
@@ -644,12 +735,39 @@ export function OnlinePanel({
                       <span>{copiedEmail === pairing.email ? 'Copied' : 'Copy link'}</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className={actionStyle}
+                    disabled={!!busy}
+                    title="Load this user's shared collections into selection above"
+                    onClick={() => {
+                      const validIds = pairing.folderIds.filter(id => enabledSet.has(id));
+                      setSelectedShareIds(new Set(validIds));
+                      setRecipient(pairing.email);
+                    }}
+                  >
+                    Select
+                  </button>
                   <button type="button" className={actionStyle}
-                    disabled={!!busy || !!pairingError || !connected || !enabledFolderIds.length}
+                    disabled={!!busy || !!pairingError || !connected || !selectedShareIds.size}
                     onClick={() => share(pairing.email)}>Update collections</button>
                   <button type="button" className={actionStyle} disabled={!!busy || !connected}
                     onClick={() => setDisconnect(pairing.email)}>Disconnect</button>
                 </div>}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-ui-secondary">Shared collections ({sharedNames.length}):</span>
+                {sharedNames.length > 0 ? sharedNames.map((name, idx) => (
+                  <span
+                    key={`${pairing.email}-${pairing.folderIds[idx]}`}
+                    className="inline-flex items-center gap-1 rounded border border-ui-green/35 bg-ui-green/10 px-1.5 py-0.5 text-ui-ink"
+                  >
+                    <Folder size={10} className="text-ui-green" aria-hidden="true" />
+                    <span>{name}</span>
+                  </span>
+                )) : (
+                  <span className="text-ui-muted italic">None</span>
+                )}
               </div>
               {disconnect === pairing.email && <div role="group" aria-label="Confirm disconnect" className="space-y-2">
                 <p className="text-ui-secondary">Remove this recipient’s access to the shared collections?</p>
@@ -672,7 +790,8 @@ export function OnlinePanel({
                 </div>
               </div>}
             </div>
-          ))}
+            );
+          })}
         </div>}
       </section>}
 

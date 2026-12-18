@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.46',
+    title: 'Per-Recipient Collection Selection & Shared List in Pairings',
+    date: '2026-12-18',
+    summary: 'Choose which enabled (green) collections/folders to share per recipient, and see which collections are shared with each user in Online pairings.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added checkboxes to enabled (green) collections in Share collections so you can pick a subset per recipient instead of sharing all green collections.',
+      },
+      {
+        category: 'new',
+        text: 'Online pairings now lists the shared collection badges for each user with a quick Select button to load and update their shared collections.',
+      },
+    ],
+  },
+  {
     version: '0.2.45',
     title: 'Auto-Connect Accepted Invitations & Clear Enabled Share Tree',
     date: '2026-12-18',
