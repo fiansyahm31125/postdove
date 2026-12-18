@@ -73,8 +73,9 @@ export function HistoryView({
     });
   }, [history, search, collectionFilter, methodFilter, statusFilter, folderById, requestFolderById]);
 
+  const visible = useMemo(() => filtered.slice(0, 60), [filtered]);
   const selectedEntry =
-    filtered.find((h) => h.id === selectedId) || filtered[0] || null;
+    visible.find((h) => h.id === selectedId) || visible[0] || null;
   const selectedEntryFolder = selectedEntry ? getEntryFolderInfo(selectedEntry.requestId) : null;
 
   return (
@@ -85,7 +86,7 @@ export function HistoryView({
           <div className="flex items-center gap-2">
             <h2 className="text-[13px] font-semibold text-ui-ink">Execution History</h2>
             <span className="font-mono text-[11px] text-ui-muted tabular-nums">
-              ({history.length})
+              ({visible.length})
             </span>
           </div>
           {history.length > 0 && (
@@ -157,7 +158,7 @@ export function HistoryView({
 
         {/* Feed Rows */}
         <div className="flex-1 overflow-y-auto">
-          {filtered.length === 0 ? (
+          {visible.length === 0 ? (
             <div className="p-8 text-center space-y-1.5">
               <Clock className="w-5 h-5 text-ui-muted mx-auto" />
               <p className="text-[12px] font-medium text-ui-secondary">No execution logs yet</p>
@@ -166,7 +167,7 @@ export function HistoryView({
               </p>
             </div>
           ) : (
-            filtered.map((item) => {
+            visible.map((item) => {
               const isSelected = selectedEntry?.id === item.id;
               const entryFolder = getEntryFolderInfo(item.requestId);
               const statusStyle = item.response.error

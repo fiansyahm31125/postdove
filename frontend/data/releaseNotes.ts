@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.48',
+    title: 'Preserve Execution History (500 Stored, 60 Displayed)',
+    date: '2026-12-18',
+    summary: 'Increased persisted execution history capacity from 60 to 500 entries so older request runs and Timeline records are preserved, while keeping the History feed capped at 60 displayed items.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Preserved up to 500 execution history entries across Workbench, MCP runs, and workspace saves so Timeline & last responses are not evicted prematurely.',
+      },
+      {
+        category: 'improved',
+        text: 'Kept the Execution History feed displaying the latest 60 matching entries.',
+      },
+    ],
+  },
+  {
     version: '0.2.47',
     title: '20s Auto-Logout Countdown on Workspace Open Failure',
     date: '2026-12-18',

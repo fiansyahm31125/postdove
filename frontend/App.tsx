@@ -641,7 +641,7 @@ export default function App({
             environmentName: incoming.environmentName ?? 'MCP',
           },
           ...prev,
-        ].slice(0, 60));
+        ].slice(0, 500));
       }),
       listen<{
         action: string;
@@ -1123,7 +1123,7 @@ export default function App({
       requests,
       environments,
       activeEnvId,
-      history: history.slice(0, 60),
+      history: history.slice(0, 500),
       responsesById: serializeResponsesForWorkspace(responsesById, requests),
       testScenarios,
       testCases,
@@ -2419,7 +2419,7 @@ export default function App({
             response: apiResponse,
             environmentName: [activeEnv?.name, reqToRun.collectionProfile].filter(Boolean).join(' · ') || 'None',
           },
-          ...prev.slice(0, 59),
+          ...prev.slice(0, 499),
         ]);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
@@ -2661,7 +2661,7 @@ export default function App({
                   <span>{item.label}</span>
                   {item.id === 'history' && history.length > 0 && (
                     <span className="font-mono text-[10px] text-ui-muted tabular-nums">
-                      {history.length}
+                      {Math.min(history.length, 60)}
                     </span>
                   )}
                   {item.id === 'mcp' && (
