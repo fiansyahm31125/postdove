@@ -690,3 +690,11 @@ html[data-style="minimalism"] input:not([type="checkbox"]):not([type="radio"]):n
 html[data-style="minimalism"] textarea {
   border-radius: 8px;
 }
+
+/* Request tab strip: scrolls sideways without a scrollbar eating into its 34px height. */
+.request-tab-strip {
+  scrollbar-width: none;
+}
+.request-tab-strip::-webkit-scrollbar {
+  display: none;
+}

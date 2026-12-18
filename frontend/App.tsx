@@ -299,6 +299,7 @@ export default function App({
     initial.requests[0]?.id,
     initial.requests[1]?.id,
   ].filter(Boolean) as string[]);
+  const tabStripRef = useRef<HTMLDivElement>(null);
   const [activeRequestId, setActiveRequestId] = useState<string | null>(
     initial.requests[0]?.id || null
   );
@@ -309,6 +310,20 @@ export default function App({
   const [loadingRequestId, setLoadingRequestId] = useState<string | null>(null);
 
   // Layout & responsive state
+  // Keep the active request's tab visible: picking a request from the sidebar (or
+  // opening one from History) must never leave the strip showing only other tabs.
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    if (!strip || !activeRequestId) return;
+    const tab = Array.from(strip.querySelectorAll<HTMLElement>('[data-tab-id]'))
+      .find((element) => element.dataset.tabId === activeRequestId);
+    if (!tab) return;
+    const left = tab.offsetLeft;
+    const right = left + tab.offsetWidth;
+    if (left < strip.scrollLeft) strip.scrollLeft = left;
+    else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
+  }, [activeRequestId, openTabIds, activeScreen]);
+
   const savedLayout = useMemo(readSavedLayout, []);
   const [sidebarOpen, setSidebarOpen] = useState(savedLayout.sidebarOpen);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -3230,7 +3245,17 @@ export default function App({
             <div className="flex-1 min-w-0 flex flex-col overflow-hidden bg-ui-canvas">
               {/* Open Tabs Bar */}
               <div className="h-[34px] bg-ui-surface border-b border-ui-border flex items-center justify-between pr-2 shrink-0">
-                <div className="flex items-end h-full overflow-x-auto min-w-0">
+                <div
+                  ref={tabStripRef}
+                  onWheel={(event) => {
+                    // Mouse wheel scrolls the tab strip sideways, since its scrollbar is hidden.
+                    const strip = event.currentTarget;
+                    if (strip.scrollWidth > strip.clientWidth && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+                      strip.scrollLeft += event.deltaY;
+                    }
+                  }}
+                  className="request-tab-strip relative flex items-end h-full overflow-x-auto min-w-0"
+                >
                   {openTabIds.map((tabId) => {
                     const req = drafts[tabId] ?? requestsById.get(tabId) ?? onlineRequests.get(tabId);
                     if (!req) return null;
@@ -3239,6 +3264,7 @@ export default function App({
                     return (
                       <div
                         key={tabId}
+                        data-tab-id={tabId}
                         onClick={() => setActiveRequestId(tabId)}
                         className={`group relative flex items-center gap-2 h-[33px] px-3 border-r border-ui-border cursor-pointer select-none transition-colors shrink-0 max-w-[210px] ${
                           isActive

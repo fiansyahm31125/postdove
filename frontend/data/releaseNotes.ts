@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.50',
+    title: 'Active Tab Always Visible',
+    date: '2026-12-18',
+    summary: 'The request tab strip now keeps the request you are working on in view.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Selecting a request from the sidebar or History scrolls its tab into view. Before, with many tabs open, the active tab could sit off-screen and no tab looked selected.',
+      },
+      {
+        category: 'improved',
+        text: 'The tab strip no longer shows a scrollbar over the tabs. Scroll it sideways with the mouse wheel.',
+      },
+    ],
+  },
+  {
     version: '0.2.49',
     title: 'Keep All Execution History (Display Limited in History Tab)',
     date: '2026-12-18',
