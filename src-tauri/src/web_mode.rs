@@ -78,6 +78,32 @@ pub struct WebModeManager {
     running: Mutex<Option<RunningWebMode>>,
     config: Mutex<WebModeConfig>,
     permits: Arc<Semaphore>,
+    /// Random secret created each time Web Mode starts. Every data route needs it,
+    /// so other local programs or users cannot read or replace the workspace.
+    token: RwLock<Option<String>>,
+}
+
+/// Compare secrets without stopping at the first differing byte.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// The token a request presents: `X-PostDove-Token` header, or `?token=` (EventSource
+/// cannot set headers).
+fn presented_token(req: &HttpRequest) -> Option<String> {
+    if let Some(value) = req.headers.get("x-postdove-token") {
+        return Some(value.trim().to_owned());
+    }
+    // Tokens are URL-safe base64, so no percent-decoding is needed.
+    let query = req.target.split_once('?')?.1;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "token")
+        .map(|(_, value)| value.to_owned())
 }
 
 impl WebModeManager {
@@ -92,11 +118,19 @@ impl WebModeManager {
             sandbox,
             app: RwLock::new(None),
             workspace: RwLock::new(None),
-            version: AtomicU64::new(0),
+            // Starts at the current time so a browser tab left open across a restart
+            // never mistakes the new run's events for old ones.
+            version: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+            ),
             events,
             running: Mutex::new(None),
             config: Mutex::new(config),
             permits: Arc::new(Semaphore::new(64)),
+            token: RwLock::new(None),
         })
     }
 
@@ -174,6 +208,9 @@ impl WebModeManager {
             ));
         }
 
+        if let Ok(mut token) = self.token.write() {
+            *token = Some(crate::online::random_token()?);
+        }
         *guard = Some(RunningWebMode {
             port,
             shutdown_tx,
@@ -187,6 +224,9 @@ impl WebModeManager {
             let mut guard = self.running.lock().await;
             guard.take()
         };
+        if let Ok(mut token) = self.token.write() {
+            *token = None;
+        }
         if let Some(active) = active {
             let _ = active.shutdown_tx.send(true);
             for mut task in active.tasks {
@@ -611,6 +651,24 @@ async fn handle_connection(
 
     let path = req.target.split('?').next().unwrap_or(&req.target);
 
+    // Everything except the page itself and the status probe needs the session token.
+    if path.starts_with("/api/web-mode/") && path != "/api/web-mode/status" {
+        let expected = manager.token.read().ok().and_then(|guard| guard.clone());
+        let authorized = match (expected, presented_token(&req)) {
+            (Some(expected), Some(given)) => constant_time_eq(expected.as_bytes(), given.as_bytes()),
+            _ => false,
+        };
+        if !authorized {
+            return write_json_response(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &json!({ "error": "Open Web Mode from PostDove Desktop to get access." }),
+            )
+            .await;
+        }
+    }
+
     match (req.method.as_str(), path) {
         ("GET", "/api/web-mode/status") => {
             let ready = manager.workspace.read().map(|g| g.is_some()).unwrap_or(false);
@@ -623,7 +681,8 @@ async fn handle_connection(
                     "mirror": true,
                     "ready": ready,
                     "version": version,
-                    "port": port
+                    "port": port,
+                    "authRequired": true
                 }),
             )
             .await
@@ -701,6 +760,24 @@ async fn handle_connection(
                     .await;
                 }
             };
+            // A browser tab has no business reading local files by path: uploads
+            // from disk are a desktop-only feature.
+            let reads_local_file = studio_req
+                .binary_file
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+                || studio_req.multipart.as_deref().is_some_and(|fields| {
+                    fields.iter().any(|field| field.field_type.eq_ignore_ascii_case("file"))
+                });
+            if reads_local_file {
+                return write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "File uploads from disk are only available in the PostDove desktop app." }),
+                )
+                .await;
+            }
             match manager.sandbox.execute(studio_req).await {
                 Ok(resp) => {
                     let val = serde_json::to_value(resp).unwrap_or_else(|_| json!({}));
@@ -832,6 +909,12 @@ pub async fn open_web_mode_url(state: State<'_, Arc<WebModeManager>>) -> Result<
     let Some(url) = status.url else {
         return Err("Web Mode belum diaktifkan.".to_owned());
     };
+    // The token travels in the URL fragment: it is never sent to any server or logged.
+    let token = state.token.read().ok().and_then(|guard| guard.clone());
+    let url = match token {
+        Some(token) => format!("{url}/#t={token}"),
+        None => url,
+    };
     open::that_detached(&url).map_err(|error| format!("Gagal membuka browser: {error}"))
 }
 
@@ -892,6 +975,7 @@ mod tests {
         let port = status.port.unwrap();
         let base = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::new();
+        let token = manager.token.read().unwrap().clone().expect("token exists while running");
 
         // Initially not ready before Desktop syncs a workspace.
         let s0: Value = client
@@ -904,6 +988,27 @@ mod tests {
             .unwrap();
         assert_eq!(s0["mirror"], true);
         assert_eq!(s0["ready"], false);
+        assert_eq!(s0["authRequired"], true);
+
+        // Data routes refuse requests without the session token (or with a wrong one).
+        for route in ["workspace", "events"] {
+            let denied = client.get(format!("{base}/api/web-mode/{route}")).send().await.unwrap();
+            assert_eq!(denied.status().as_u16(), 401, "{route} must need a token");
+        }
+        let wrong = client
+            .get(format!("{base}/api/web-mode/workspace"))
+            .header("X-PostDove-Token", "not-the-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status().as_u16(), 401);
+        let denied_post = client
+            .post(format!("{base}/api/web-mode/execute"))
+            .json(&json!({ "method": "GET", "url": "/api/sandbox/transactions" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_post.status().as_u16(), 401);
 
         // Cross-origin request is rejected with 403.
         let bad_origin = client
@@ -923,10 +1028,11 @@ mod tests {
             "history": []
         });
         let v1 = manager.sync_workspace(Some(sample_ws.clone()));
-        assert_eq!(v1, 1);
+        assert!(v1 > 1_000_000_000_000, "versions start at the current time in ms");
 
         let ws_res: Value = client
             .get(format!("{base}/api/web-mode/workspace"))
+            .header("X-PostDove-Token", &token)
             .send()
             .await
             .unwrap()
@@ -934,7 +1040,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ws_res["ready"], true);
-        assert_eq!(ws_res["version"], 1);
+        assert_eq!(ws_res["version"], v1);
         assert_eq!(ws_res["workspace"]["folders"][0]["name"], "Demo");
 
         // Browser pushes updated workspace -> version increments.
@@ -947,6 +1053,7 @@ mod tests {
         });
         let push_res: Value = client
             .post(format!("{base}/api/web-mode/workspace"))
+            .header("X-PostDove-Token", &token)
             .json(&json!({ "workspace": updated_ws }))
             .send()
             .await
@@ -955,11 +1062,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(push_res["ok"], true);
-        assert_eq!(push_res["version"], 2);
+        assert_eq!(push_res["version"], v1 + 1);
 
         // Execute sandbox request through desktop engine (zero CORS).
         let exec_res: Value = client
             .post(format!("{base}/api/web-mode/execute"))
+            .header("X-PostDove-Token", &token)
             .json(&json!({
                 "method": "GET",
                 "url": "/api/sandbox/transactions",
@@ -973,6 +1081,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exec_res["status"], 200);
+
+        // A browser tab cannot make the desktop read local files by path.
+        let file_read = client
+            .post(format!("{base}/api/web-mode/execute"))
+            .header("X-PostDove-Token", &token)
+            .json(&json!({
+                "method": "POST",
+                "url": "http://127.0.0.1:9/",
+                "headers": {},
+                "body": "",
+                "binaryFile": "C:\\Windows\\win.ini"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(file_read.status().as_u16(), 400);
 
         // Stop shuts down cleanly.
         let stopped = manager.stop().await;

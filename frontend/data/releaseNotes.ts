@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.52',
+    title: 'Safer Web Mode',
+    date: '2026-12-19',
+    summary: 'The local Web Mode mirror now requires a per-session token.',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Web Mode is now protected by a random per-session token. Other programs or users on the same computer can no longer read or replace your workspace through the local mirror. Open it with "Open in browser" from PostDove Desktop.',
+      },
+      {
+        category: 'fixed',
+        text: 'A browser tab can no longer make PostDove Desktop read local files by path; uploads from disk stay a desktop-only feature.',
+      },
+      {
+        category: 'fixed',
+        text: 'A mirror tab left open across a Desktop restart no longer treats the new session as older than itself.',
+      },
+    ],
+  },
+  {
     version: '0.2.51',
     title: 'Bug Sweep & Cleaner Screens',
     date: '2026-12-19',

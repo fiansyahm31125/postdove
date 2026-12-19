@@ -22,6 +22,43 @@ export interface WebMirrorEvent {
 let mirrorActive = false;
 let lastPushedVersion = 0;
 
+// Desktop opens this page as http://localhost:PORT/#t=<token>. The fragment is never
+// sent to a server; we keep the token for this tab only and remove it from the address bar.
+const TOKEN_KEY = 'postdove.webMirrorToken';
+let mirrorToken: string | null = null;
+
+function readMirrorToken(): string | null {
+  if (mirrorToken) return mirrorToken;
+  if (typeof window === 'undefined') return null;
+  const match = /[#&]t=([A-Za-z0-9_-]+)/.exec(window.location.hash);
+  if (match) {
+    mirrorToken = match[1];
+    try {
+      window.sessionStorage.setItem(TOKEN_KEY, mirrorToken);
+    } catch {
+      // Private mode: the in-memory copy still works for this page load.
+    }
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    return mirrorToken;
+  }
+  try {
+    mirrorToken = window.sessionStorage.getItem(TOKEN_KEY);
+  } catch {
+    mirrorToken = null;
+  }
+  return mirrorToken;
+}
+
+function mirrorHeaders(extra?: Record<string, string>): Record<string, string> {
+  const token = readMirrorToken();
+  return { ...(extra ?? {}), ...(token ? { 'X-PostDove-Token': token } : {}) };
+}
+
+/** True when this page is a Desktop mirror that we cannot talk to without opening it from Desktop. */
+export function mirrorNeedsToken(): boolean {
+  return mirrorActive && !readMirrorToken();
+}
+
 export function isWebMirrorActive(): boolean {
   return mirrorActive;
 }
@@ -55,6 +92,12 @@ export async function probeWebMirror(): Promise<WebMirrorStatus> {
     const data = (await resp.json()) as { mirror?: boolean; ready?: boolean; version?: number; port?: number };
     if (data?.mirror === true) {
       mirrorActive = true;
+      // Without the token every data route answers 401: behave as not mirrored
+      // (plain web app) instead of failing on each call.
+      if (!readMirrorToken()) {
+        mirrorActive = false;
+        return { active: false, ready: false, version: 0 };
+      }
       return {
         active: true,
         ready: Boolean(data.ready),
@@ -72,7 +115,7 @@ export async function probeWebMirror(): Promise<WebMirrorStatus> {
 }
 
 export async function fetchWebMirrorWorkspace(): Promise<WebMirrorWorkspacePayload> {
-  const resp = await fetch('/api/web-mode/workspace', { cache: 'no-store' });
+  const resp = await fetch('/api/web-mode/workspace', { cache: 'no-store', headers: mirrorHeaders() });
   if (!resp.ok) {
     throw new Error(`Could not fetch mirrored workspace (HTTP ${resp.status}).`);
   }
@@ -88,7 +131,7 @@ export async function pushWebMirrorWorkspace(workspace: StudioWorkspace): Promis
   const { driveSession: _ignored, ...clean } = workspace;
   const resp = await fetch('/api/web-mode/workspace', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: mirrorHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ workspace: clean }),
   });
   if (!resp.ok) {
@@ -116,7 +159,7 @@ export async function executeViaWebMirror<T>(
 ): Promise<T> {
   const resp = await fetch('/api/web-mode/execute', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: mirrorHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(request),
     signal,
   });
@@ -133,7 +176,10 @@ export async function executeViaWebMirror<T>(
 
 export function subscribeWebMirrorEvents(onEvent: (event: WebMirrorEvent) => void): () => void {
   if (typeof EventSource === 'undefined') return () => {};
-  const es = new EventSource('/api/web-mode/events');
+  const token = readMirrorToken();
+  if (!token) return () => {};
+  // EventSource cannot send headers, so the token rides in the query string.
+  const es = new EventSource(`/api/web-mode/events?token=${encodeURIComponent(token)}`);
   const handle = (ev: MessageEvent) => {
     try {
       const parsed = JSON.parse(String(ev.data)) as Partial<WebMirrorEvent>;
