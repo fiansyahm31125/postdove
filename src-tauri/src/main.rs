@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod lan;
+mod memory;
 mod mcp;
 mod metrics;
 mod terminal;
@@ -424,6 +425,7 @@ fn main() {
             terminal_mgr.attach_app(app.handle().clone());
 
             if let Some(main_win) = app.get_webview_window("main") {
+                memory::install(&main_win);
                 let bounds_file = app.path().app_data_dir()?.join("window-bounds.json");
                 let saved = load_window_bounds(&bounds_file);
                 let (init_w, init_h, scale) = apply_proper_window_bounds(&main_win, &saved);

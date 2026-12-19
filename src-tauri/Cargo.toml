@@ -1,6 +1,6 @@
 [package]
 name = "postdove-desktop"
-version = "0.2.52"
+version = "0.2.53"
 edition = "2024"
 license = "MIT"
 build = "build.rs"
@@ -28,3 +28,7 @@ tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "sync", "
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2.4.0"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }

@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.53',
+    title: 'Lighter on Memory',
+    date: '2026-12-19',
+    summary: 'PostDove gives memory back to Windows when it is in the background.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Lower memory use on Windows: when PostDove is in the background it switches WebView2 to its low-memory mode and hands unused memory back to Windows, and it does the same once shortly after start-up. Nothing changes while you are working in the app.',
+      },
+      {
+        category: 'improved',
+        text: 'WebView2 no longer runs background network checks and component updates.',
+      },
+    ],
+  },
+  {
     version: '0.2.52',
     title: 'Safer Web Mode',
     date: '2026-12-19',

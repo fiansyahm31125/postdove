@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "postdove-desktop"
-version = "0.2.52"
+version = "0.2.53"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -3017,6 +3017,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]
