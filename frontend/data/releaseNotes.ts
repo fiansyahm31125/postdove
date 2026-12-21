@@ -14,6 +14,18 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.54',
+    title: 'Zoom In / Out in TestRail Before vs After Comparison',
+    date: '2026-12-21',
+    summary: 'Added zoom in, zoom out, and reset zoom controls to the TestRail Before vs After Comparison and screenshot preview modal so you can inspect image details closely.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added Zoom Out (-), zoom percentage reset (100%), and Zoom In (+) buttons (50%–400%) to the TestRail screenshot preview & Before vs After Comparison dialog with scrollable image viewports.',
+      },
+    ],
+  },
+  {
     version: '0.2.53',
     title: 'Lighter on Memory',
     date: '2026-12-19',

@@ -32,6 +32,8 @@ import {
   Upload,
   X,
   XCircle,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   ApiEnvironment,
@@ -173,6 +175,7 @@ export function TestRailView({
   const [runRoleFilter, setRunRoleFilter] = useState<string>('all');
   const [previewImage, setPreviewImage] = useState<TestEvidenceImage | null>(null);
   const [previewPair, setPreviewPair] = useState<{ before?: TestEvidenceImage; after?: TestEvidenceImage } | null>(null);
+  const [previewZoom, setPreviewZoom] = useState(1);
   const [driveShareBusy, setDriveShareBusy] = useState(false);
   const [copiedDriveLink, setCopiedDriveLink] = useState(false);
   const [driveLinksById, setDriveLinksById] = useState<Record<string, string>>({});
@@ -692,6 +695,7 @@ export function TestRailView({
 
     setPreviewPair(initialPair);
     setPreviewImage(initialImg);
+    setPreviewZoom(1);
     previewDialog.current?.showModal();
 
     const targets = [initialImg, ...(initialPair ? [initialPair.before, initialPair.after] : [])].filter(
@@ -735,6 +739,7 @@ export function TestRailView({
     previewDialog.current?.close();
     setPreviewImage(null);
     setPreviewPair(null);
+    setPreviewZoom(1);
   };
 
   const compressFilesList = async (
@@ -3027,19 +3032,61 @@ export function TestRailView({
       <dialog
         ref={previewDialog}
         aria-label="Preview screenshot"
-        onClose={() => setPreviewImage(null)}
+        onClose={() => {
+          setPreviewImage(null);
+          setPreviewPair(null);
+          setPreviewZoom(1);
+        }}
         onClick={(e) => {
           if (e.target === previewDialog.current) closeImagePreview();
         }}
         className="m-auto max-h-[92dvh] max-w-[92vw] rounded-lg border border-ui-border bg-ui-surface p-3 text-ui-ink ide-shadow backdrop:bg-black/75"
       >
-        {previewImage && (
+        {previewImage && (() => {
+          const hasPreviewImage = previewPair?.before && previewPair?.after
+            ? !isVideoEvidence(previewPair.before) || !isVideoEvidence(previewPair.after)
+            : !isVideoEvidence(previewImage);
+          const zoomPercent = Math.round(previewZoom * 100);
+          return (
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-4">
               <span className="text-[12px] font-medium truncate max-w-[60vw]">
                 {previewPair ? 'Before vs After Comparison' : `${previewImage.stage ? `[${previewImage.stage.toUpperCase()}] ` : ''}${previewImage.name}`}
               </span>
               <div className="flex items-center gap-2 shrink-0">
+                {hasPreviewImage && (
+                  <div className="inline-flex items-center rounded border border-ui-border bg-ui-elevated overflow-hidden">
+                    <button
+                      type="button"
+                      disabled={previewZoom <= 0.5}
+                      onClick={() => setPreviewZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                      title="Zoom out"
+                      aria-label="Zoom out"
+                      className="inline-flex items-center justify-center px-1.5 py-1 hover:bg-ui-hover disabled:opacity-40 disabled:cursor-not-allowed text-ui-ink cursor-pointer"
+                    >
+                      <ZoomOut className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewZoom(1)}
+                      title="Reset zoom to 100%"
+                      aria-label="Reset zoom"
+                      className="px-2 py-1 text-[11px] font-mono tabular-nums text-ui-secondary hover:text-ui-ink hover:bg-ui-hover border-x border-ui-border cursor-pointer min-w-[46px]"
+                    >
+                      {zoomPercent}%
+                    </button>
+                    <button
+                      type="button"
+                      disabled={previewZoom >= 4}
+                      onClick={() => setPreviewZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
+                      title="Zoom in"
+                      aria-label="Zoom in"
+                      className="inline-flex items-center justify-center px-1.5 py-1 hover:bg-ui-hover disabled:opacity-40 disabled:cursor-not-allowed text-ui-ink cursor-pointer"
+                    >
+                      <ZoomIn className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
                 <a
                   href={previewImage.dataUrl}
                   download={previewImage.name}
@@ -3096,11 +3143,14 @@ export function TestRailView({
                       className="max-h-[70dvh] w-full object-contain rounded border border-ui-amber/40 bg-black"
                     />
                   ) : (
-                    <img
-                      src={previewPair.before.dataUrl}
-                      alt={previewPair.before.name}
-                      className="max-h-[70dvh] w-full object-contain rounded border border-ui-amber/40 bg-black/20"
-                    />
+                    <div className="max-h-[70dvh] w-full overflow-auto rounded border border-ui-amber/40 bg-black/20">
+                      <img
+                        src={previewPair.before.dataUrl}
+                        alt={previewPair.before.name}
+                        style={previewZoom === 1 ? undefined : { width: `${zoomPercent}%`, maxWidth: previewZoom > 1 ? 'none' : undefined }}
+                        className={previewZoom === 1 ? 'max-h-[70dvh] w-full object-contain' : 'block h-auto mx-auto'}
+                      />
+                    </div>
                   )}
                   {previewPair.before.caption && (
                     <p className="text-[11.5px] text-ui-secondary bg-ui-canvas px-2.5 py-1.5 rounded border border-ui-border">
@@ -3123,11 +3173,14 @@ export function TestRailView({
                       className="max-h-[70dvh] w-full object-contain rounded border border-ui-green/40 bg-black"
                     />
                   ) : (
-                    <img
-                      src={previewPair.after.dataUrl}
-                      alt={previewPair.after.name}
-                      className="max-h-[70dvh] w-full object-contain rounded border border-ui-green/40 bg-black/20"
-                    />
+                    <div className="max-h-[70dvh] w-full overflow-auto rounded border border-ui-green/40 bg-black/20">
+                      <img
+                        src={previewPair.after.dataUrl}
+                        alt={previewPair.after.name}
+                        style={previewZoom === 1 ? undefined : { width: `${zoomPercent}%`, maxWidth: previewZoom > 1 ? 'none' : undefined }}
+                        className={previewZoom === 1 ? 'max-h-[70dvh] w-full object-contain' : 'block h-auto mx-auto'}
+                      />
+                    </div>
                   )}
                   {previewPair.after.caption && (
                     <p className="text-[11.5px] text-ui-secondary bg-ui-canvas px-2.5 py-1.5 rounded border border-ui-border">
@@ -3147,11 +3200,14 @@ export function TestRailView({
                     className="max-h-[76dvh] max-w-[86vw] object-contain rounded border border-ui-border bg-black"
                   />
                 ) : (
-                  <img
-                    src={previewImage.dataUrl}
-                    alt={previewImage.name}
-                    className="max-h-[76dvh] max-w-[86vw] object-contain rounded border border-ui-border bg-black/20"
-                  />
+                  <div className="max-h-[76dvh] max-w-[86vw] overflow-auto rounded border border-ui-border bg-black/20">
+                    <img
+                      src={previewImage.dataUrl}
+                      alt={previewImage.name}
+                      style={previewZoom === 1 ? undefined : { width: `${zoomPercent}%`, maxWidth: previewZoom > 1 ? 'none' : undefined }}
+                      className={previewZoom === 1 ? 'max-h-[76dvh] max-w-[86vw] object-contain' : 'block h-auto mx-auto'}
+                    />
+                  </div>
                 )}
                 {previewImage.caption && (
                   <p className="text-[12px] text-ui-secondary bg-ui-canvas px-3 py-1.5 rounded border border-ui-border">
@@ -3161,7 +3217,8 @@ export function TestRailView({
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
       </dialog>
     </div>
   );
