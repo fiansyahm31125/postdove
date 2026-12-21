@@ -2043,7 +2043,7 @@ export function TestRailView({
                             attachToSlot(files, targetStage);
                           }
                         }}
-                        className={`rounded-[8px] border bg-ui-surface p-3.5 space-y-3 transition-colors ${
+                        className={`rounded-[8px] border bg-ui-surface p-3.5 space-y-3 transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_440px] ${
                           scn.enabled ? 'border-ui-border' : 'border-ui-border/50 opacity-70'
                         }`}
                       >

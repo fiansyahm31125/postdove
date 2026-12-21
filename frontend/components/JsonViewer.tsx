@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { ChevronDown, ChevronRight, Copy, Check } from 'lucide-react';
 
 interface JsonViewerProps {
@@ -106,6 +106,7 @@ interface TreeNodeProps {
 
 function JsonTreeNode({ name, value, path, depth, copiedPath, onCopyPath }: TreeNodeProps) {
   const [expanded, setExpanded] = useState(depth < 2);
+  const [limit, setLimit] = useState(TREE_PAGE);
 
   const isArray = Array.isArray(value);
   const isObject = value !== null && typeof value === 'object' && !isArray;
@@ -208,7 +209,7 @@ function JsonTreeNode({ name, value, path, depth, copiedPath, onCopyPath }: Tree
       </div>
       {expanded && (
         <div>
-          {entries.map(([k, v]) => {
+          {entries.slice(0, limit).map(([k, v]) => {
             const childPath = isArray ? `${path}[${k}]` : `${path}.${k}`;
             return (
               <JsonTreeNode
@@ -222,6 +223,16 @@ function JsonTreeNode({ name, value, path, depth, copiedPath, onCopyPath }: Tree
               />
             );
           })}
+          {entries.length > limit && (
+            <button
+              type="button"
+              onClick={() => setLimit(current => current + TREE_PAGE)}
+              className="my-1 rounded-[4px] border border-ui-border bg-ui-elevated px-2 py-0.5 text-[11px] text-ui-secondary hover:text-ui-ink hover:bg-ui-hover cursor-pointer"
+              style={{ marginLeft: `${(depth + 1) * 16 + 18}px` }}
+            >
+              Show {Math.min(TREE_PAGE, entries.length - limit)} more of {entries.length - limit}
+            </button>
+          )}
           <div
             className="font-mono text-[12px] leading-[18px] text-ui-secondary py-[1px]"
             style={{ paddingLeft: `${depth * 16 + 18}px` }}
@@ -234,7 +245,63 @@ function JsonTreeNode({ name, value, path, depth, copiedPath, onCopyPath }: Tree
   );
 }
 
-export function JsonViewer({ body, viewMode, wrapLines, searchQuery }: JsonViewerProps) {
+const LINES_PER_CHUNK = 150;
+const LINE_HEIGHT = 20;
+const TREE_PAGE = 200;
+
+interface LineChunkProps {
+  lines: string[];
+  start: number;
+  gutter: string;
+  highlight: boolean;
+  wrapLines: boolean;
+  searchQuery: string;
+  scroller: RefObject<HTMLDivElement | null>;
+}
+
+/**
+ * A block of lines that only exists in the DOM while it is near the visible area.
+ * A 100 KB response is ~15,000 lines; rendering all of them froze the whole app.
+ */
+const LineChunk = memo(function LineChunk({
+  lines, start, gutter, highlight, wrapLines, searchQuery, scroller,
+}: LineChunkProps) {
+  const block = useRef<HTMLDivElement>(null);
+  const [near, setNear] = useState(start === 0);
+  // Wrapped lines are taller than one row, so remember the real height once seen.
+  const height = useRef(lines.length * LINE_HEIGHT);
+
+  useEffect(() => {
+    const element = block.current;
+    if (!element) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting && element.childElementCount) height.current = element.offsetHeight;
+      setNear(entry.isIntersecting);
+    }, { root: scroller.current, rootMargin: '900px 0px' });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [scroller]);
+
+  return (
+    <div ref={block} style={near ? undefined : { height: height.current }}>
+      {near && lines.map((line, index) => (
+        <div key={index} className="flex min-h-[20px] leading-[20px] hover:bg-ui-surface/70">
+          <span
+            style={{ width: gutter }}
+            className="shrink-0 px-2.5 text-right text-ui-muted select-none border-r border-ui-border/60 tabular-nums"
+          >
+            {start + index + 1}
+          </span>
+          <span className={`min-w-0 flex-1 px-3 ${wrapLines ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}`}>
+            {highlight ? tokenizeJsonLine(line, searchQuery) : line || ' '}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+});
+
+export const JsonViewer = memo(function JsonViewer({ body, viewMode, wrapLines, searchQuery }: JsonViewerProps) {
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
   const parsed = useMemo(() => {
@@ -252,6 +319,19 @@ export function JsonViewer({ body, viewMode, wrapLines, searchQuery }: JsonViewe
     setTimeout(() => setCopiedPath(null), 1500);
   };
 
+  const scroller = useRef<HTMLDivElement>(null);
+  const text = viewMode === 'raw' ? body : parsed.formatted;
+  const { chunks, longest, gutter } = useMemo(() => {
+    const lines = text.split('\n');
+    const groups: string[][] = [];
+    for (let i = 0; i < lines.length; i += LINES_PER_CHUNK) groups.push(lines.slice(i, i + LINES_PER_CHUNK));
+    return {
+      chunks: groups,
+      longest: lines.reduce((max, line) => Math.max(max, line.length), 0),
+      gutter: `calc(${Math.max(3, String(lines.length).length)}ch + 21px)`,
+    };
+  }, [text]);
+
   if (viewMode === 'tree' && parsed.isJson) {
     return (
       <div className="h-full overflow-auto bg-ui-canvas p-2.5">
@@ -266,31 +346,22 @@ export function JsonViewer({ body, viewMode, wrapLines, searchQuery }: JsonViewe
     );
   }
 
-  const text = viewMode === 'raw' ? body : parsed.formatted;
-  const lines = text.split('\n');
-
   return (
-    <div className="h-full overflow-auto bg-ui-canvas font-mono text-[12px] leading-[19px]">
-      <table className="w-full border-collapse">
-        <tbody>
-          {lines.map((line, idx) => (
-            <tr key={idx} className="hover:bg-ui-surface/70">
-              <td className="w-[46px] px-2.5 py-[0.5px] text-right text-ui-muted select-none align-top border-r border-ui-border/60 tabular-nums">
-                {idx + 1}
-              </td>
-              <td
-                className={`px-3 py-[0.5px] align-top ${
-                  wrapLines ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
-                }`}
-              >
-                {parsed.isJson && viewMode === 'pretty'
-                  ? tokenizeJsonLine(line, searchQuery)
-                  : line || ' '}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div ref={scroller} className="h-full overflow-auto bg-ui-canvas font-mono text-[12px]">
+      <div style={wrapLines ? undefined : { minWidth: `calc(${gutter} + ${longest}ch + 24px)` }}>
+        {chunks.map((lines, index) => (
+          <LineChunk
+            key={index}
+            lines={lines}
+            start={index * LINES_PER_CHUNK}
+            gutter={gutter}
+            highlight={parsed.isJson && viewMode === 'pretty'}
+            wrapLines={wrapLines}
+            searchQuery={searchQuery}
+            scroller={scroller}
+          />
+        ))}
+      </div>
     </div>
   );
-}
+});

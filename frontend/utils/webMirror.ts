@@ -79,7 +79,7 @@ export async function probeWebMirror(): Promise<WebMirrorStatus> {
     return { active: false, ready: false, version: 0 };
   }
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 1500);
+  const timer = window.setTimeout(() => controller.abort(), 8000);
   try {
     const resp = await fetch('/api/web-mode/status', {
       cache: 'no-store',

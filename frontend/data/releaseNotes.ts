@@ -14,6 +14,30 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.56',
+    title: 'Much Faster with Large Responses',
+    date: '2026-12-22',
+    summary: 'Typing and switching requests stay quick even with a large JSON response open, and request names and tabs are easier to read.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Large JSON responses only draw the lines near the visible area, and the Tree view loads long lists 200 items at a time. Use the search box in the response panel to search the body.',
+      },
+      {
+        category: 'improved',
+        text: 'Typing in a request no longer redraws the sidebar, response, and saved history. Runner, TestRail, History, and MCP load when first opened.',
+      },
+      {
+        category: 'fixed',
+        text: 'Long request names are no longer cut off early in the Workbench header, and the script tabs use shorter labels.',
+      },
+      {
+        category: 'fixed',
+        text: 'Web Mode waits longer for the desktop app on a busy computer instead of showing the sign-in screen.',
+      },
+    ],
+  },
+  {
     version: '0.2.55',
     title: 'Per-Image Figma-Style Zoom/Pan & Exportable Default MCP Skill',
     date: '2026-12-21',

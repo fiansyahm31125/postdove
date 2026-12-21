@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { LanPanel, type LanStatus, type OnlineRequestConfig, type SharedSnapshot } from './components/LanPanel';
 import { OnlinePanel, type InvitationSnapshot, type OnlineInvitation, type OnlinePairing } from './components/OnlinePanel';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Bell,
@@ -84,10 +84,6 @@ import { RequestPane } from './components/RequestPane';
 import { ResponsePane } from './components/ResponsePane';
 import { EnvironmentsView } from './components/EnvironmentsView';
 import { duplicateFolderTree, folderAncestors, folderSubtree, MAX_FOLDER_DEPTH, toggleFolderSharingTree, type FolderDropPosition } from './utils/folderTree';
-import { TestRunnerView } from './components/TestRunnerView';
-import { TestRailView } from './components/TestRailView';
-import { HistoryView } from './components/HistoryView';
-import { McpView } from './components/McpView';
 import { WindowTitleControls } from './components/WindowTitleControls';
 import { WebModeControl } from './components/WebModeControl';
 import { CookieManagerModal } from './components/CookieManagerModal';
@@ -114,6 +110,13 @@ import {
   webSaveSharedRequest,
 } from './webDrive';
 import { ENTER_KEY, MOD_KEY } from './utils/shortcuts';
+import { useStableCallback } from './utils/useStableCallback';
+
+// Screens other than the Workbench load on first use, so start-up parses less code.
+const TestRunnerView = lazy(() => import('./components/TestRunnerView').then(m => ({ default: m.TestRunnerView })));
+const TestRailView = lazy(() => import('./components/TestRailView').then(m => ({ default: m.TestRailView })));
+const HistoryView = lazy(() => import('./components/HistoryView').then(m => ({ default: m.HistoryView })));
+const McpView = lazy(() => import('./components/McpView').then(m => ({ default: m.McpView })));
 
 type VariableEdit = {
   name: string;
@@ -132,6 +135,12 @@ type AppNotification = {
   read: boolean;
   requestId?: string;
 };
+
+function ScreenLoading() {
+  return (
+    <div role="status" className="grid h-full place-items-center text-[12px] text-ui-muted">Loading…</div>
+  );
+}
 
 const LAYOUT_KEY = 'postdove.layout.v1';
 
@@ -1159,6 +1168,9 @@ export default function App({
     unsavedDraftCount.current = Object.keys(drafts).length;
   }, [drafts]);
 
+  // Clipping and redacting every history entry is costly: redo it only when history changes.
+  const savedHistory = useMemo(() => serializeHistoryForWorkspace(history), [history]);
+  const savedResponses = useMemo(() => serializeResponsesForWorkspace(responsesById, requests), [responsesById, requests]);
   const workspaceOpened = useRef(false);
   useEffect(() => {
     const state: StudioWorkspace = {
@@ -1166,8 +1178,8 @@ export default function App({
       requests,
       environments,
       activeEnvId,
-      history: serializeHistoryForWorkspace(history),
-      responsesById: serializeResponsesForWorkspace(responsesById, requests),
+      history: savedHistory,
+      responsesById: savedResponses,
       testScenarios,
       testCases,
       testRuns: testRuns.slice(0, 30),
@@ -1267,6 +1279,7 @@ export default function App({
     };
   }, []);
 
+  const logoutFromMirror = useStableCallback(onLogout);
   // Mirrored Browser <- Desktop: subscribe to SSE workspace updates from PostDove Desktop.
   useEffect(() => {
     if (!webMirror || isTauri()) return;
@@ -1274,7 +1287,7 @@ export default function App({
     const unsubscribe = subscribeWebMirrorEvents((evt) => {
       if (!active) return;
       if (!evt.ready) {
-        onLogout();
+        logoutFromMirror();
         return;
       }
       if (evt.version <= lastMirrorVersionRef.current || evt.version === getLastPushedMirrorVersion()) {
@@ -1284,7 +1297,7 @@ export default function App({
         .then((res) => {
           if (!active) return;
           if (!res.ready || !res.workspace) {
-            onLogout();
+            logoutFromMirror();
             return;
           }
           if (res.version <= lastMirrorVersionRef.current) return;
@@ -1312,7 +1325,7 @@ export default function App({
       active = false;
       unsubscribe();
     };
-  }, [webMirror, onLogout]);
+  }, [webMirror, logoutFromMirror]);
 
   const draftsForSync = useRef(drafts);
   useEffect(() => { draftsForSync.current = drafts; }, [drafts]);
@@ -1499,7 +1512,10 @@ export default function App({
     return requestsById.get(activeRequestId) ?? onlineRequests.get(activeRequestId) ?? null;
   }, [activeRequestId, drafts, requestsById, onlineRequests]);
 
-  const dirtyRequestIds = useMemo(() => new Set(Object.keys(drafts)), [drafts]);
+  // Same Set while the list of edited requests is unchanged, so typing in one
+  // request does not redraw the whole sidebar.
+  const dirtyKey = JSON.stringify(Object.keys(drafts));
+  const dirtyRequestIds = useMemo(() => new Set<string>(JSON.parse(dirtyKey)), [dirtyKey]);
   const folderById = useMemo(() => new Map(folders.map(folder => [folder.id, folder])), [folders]);
 
   function collectionRoot(id: string) {
@@ -2687,6 +2703,36 @@ export default function App({
   const isSendingActive = Boolean(activeRequest && loadingRequestId === activeRequest.id);
   const isDirtyActive = Boolean(activeRequest && dirtyRequestIds.has(activeRequest.id));
 
+  // The sidebar and response are expensive to draw. With stable callbacks and memo they
+  // skip re-rendering while you type in the request editor.
+  const sidebarActions = {
+    onSelectRequest: useStableCallback(handleSelectRequest),
+    onCreateRequest: useStableCallback(handleCreateRequest),
+    onRenameRequest: useStableCallback(handleRenameRequest),
+    onDuplicateRequest: useStableCallback(handleDuplicateRequest),
+    onDeleteRequest: useStableCallback(handleDeleteRequest),
+    onCreateFolder: useStableCallback(handleCreateFolder),
+    onRenameFolder: useStableCallback(handleRenameFolder),
+    onDuplicateFolder: useStableCallback(handleDuplicateFolder),
+    onDeleteFolder: useStableCallback(handleDeleteFolder),
+    onReorderFolder: useStableCallback(handleReorderFolder),
+    onToggleFolderSharing: useStableCallback(toggleFolderSharing),
+    onOpenOnlineRequest: useStableCallback(openOnlineRequest),
+    onOpenImportCurl: useStableCallback(() => setImportCurlOpen(true)),
+    onImportPostman: useStableCallback(importCollection),
+    onExportPostman: useStableCallback(exportCollection),
+    onOpenFolder: useStableCallback((id: string) => setCollectionEdit(collectionRoot(id))),
+  };
+  const sendActive = useStableCallback(() => { if (activeRequest) void executeRequest(activeRequest); });
+  const cancelActive = useStableCallback(() => {
+    abortControllerRef.current?.abort();
+    setLoadingRequestId(null);
+  });
+  const clearActiveTimeline = useStableCallback(() => {
+    if (activeRequest) setHistory(prev => prev.filter(h => h.requestId !== activeRequest.id));
+  });
+  const activeTimeline = useMemo(() => history.filter(h => h.requestId === activeRequestId), [history, activeRequestId]);
+
   const navItems: Array<{ id: ActiveScreen; label: string; icon: React.ReactNode }> = [
     { id: 'workbench', label: 'Workbench', icon: <FolderTree className="w-3.5 h-3.5" /> },
     { id: 'environments', label: 'Environments', icon: <Globe className="w-3.5 h-3.5" /> },
@@ -3225,27 +3271,27 @@ export default function App({
                   requests={requests}
                   activeRequestId={activeRequestId}
                   dirtyRequestIds={dirtyRequestIds}
-                  onSelectRequest={handleSelectRequest}
-                  onCreateRequest={handleCreateRequest}
-                  onRenameRequest={handleRenameRequest}
-                  onDuplicateRequest={handleDuplicateRequest}
-                  onDeleteRequest={handleDeleteRequest}
-                  onCreateFolder={handleCreateFolder}
-                  onRenameFolder={handleRenameFolder}
-                  onDuplicateFolder={handleDuplicateFolder}
-                  onDeleteFolder={handleDeleteFolder}
-                  onReorderFolder={handleReorderFolder}
-                  onToggleFolderSharing={toggleFolderSharing}
+                  onSelectRequest={sidebarActions.onSelectRequest}
+                  onCreateRequest={sidebarActions.onCreateRequest}
+                  onRenameRequest={sidebarActions.onRenameRequest}
+                  onDuplicateRequest={sidebarActions.onDuplicateRequest}
+                  onDeleteRequest={sidebarActions.onDeleteRequest}
+                  onCreateFolder={sidebarActions.onCreateFolder}
+                  onRenameFolder={sidebarActions.onRenameFolder}
+                  onDuplicateFolder={sidebarActions.onDuplicateFolder}
+                  onDeleteFolder={sidebarActions.onDeleteFolder}
+                  onReorderFolder={sidebarActions.onReorderFolder}
+                  onToggleFolderSharing={sidebarActions.onToggleFolderSharing}
                   lockedFolderIds={lockedFolderIds}
                   sharingStatusUnavailable={!pairingsLoaded || !!pairingError}
                   lanSharing={Boolean(lanSharing)}
                   sharedSnapshot={viewerAddress ? sharedSnapshot : undefined}
                   onlineSnapshot={onlineSnapshot}
-                  onOpenOnlineRequest={openOnlineRequest}
-                  onOpenImportCurl={() => setImportCurlOpen(true)}
-                  onImportPostman={isTauri() ? importCollection : undefined}
-                  onExportPostman={isTauri() ? exportCollection : undefined}
-                  onOpenFolder={id => setCollectionEdit(collectionRoot(id))}
+                  onOpenOnlineRequest={sidebarActions.onOpenOnlineRequest}
+                  onOpenImportCurl={sidebarActions.onOpenImportCurl}
+                  onImportPostman={isTauri() ? sidebarActions.onImportPostman : undefined}
+                  onExportPostman={isTauri() ? sidebarActions.onExportPostman : undefined}
+                  onOpenFolder={sidebarActions.onOpenFolder}
                   width={sidebarWidth}
                 />
                 {/* 1px border + 6px invisible drag handle */}
@@ -3272,23 +3318,23 @@ export default function App({
                     requests={requests}
                     activeRequestId={activeRequestId}
                     dirtyRequestIds={dirtyRequestIds}
-                    onSelectRequest={handleSelectRequest}
-                    onCreateRequest={handleCreateRequest}
-                    onRenameRequest={handleRenameRequest}
-                    onDuplicateRequest={handleDuplicateRequest}
-                    onDeleteRequest={handleDeleteRequest}
-                    onCreateFolder={handleCreateFolder}
-                    onRenameFolder={handleRenameFolder}
-                    onDuplicateFolder={handleDuplicateFolder}
-                    onDeleteFolder={handleDeleteFolder}
-                    onReorderFolder={handleReorderFolder}
-                    onToggleFolderSharing={toggleFolderSharing}
+                    onSelectRequest={sidebarActions.onSelectRequest}
+                    onCreateRequest={sidebarActions.onCreateRequest}
+                    onRenameRequest={sidebarActions.onRenameRequest}
+                    onDuplicateRequest={sidebarActions.onDuplicateRequest}
+                    onDeleteRequest={sidebarActions.onDeleteRequest}
+                    onCreateFolder={sidebarActions.onCreateFolder}
+                    onRenameFolder={sidebarActions.onRenameFolder}
+                    onDuplicateFolder={sidebarActions.onDuplicateFolder}
+                    onDeleteFolder={sidebarActions.onDeleteFolder}
+                    onReorderFolder={sidebarActions.onReorderFolder}
+                    onToggleFolderSharing={sidebarActions.onToggleFolderSharing}
                   lockedFolderIds={lockedFolderIds}
                   sharingStatusUnavailable={!pairingsLoaded || !!pairingError}
                     lanSharing={Boolean(lanSharing)}
                     sharedSnapshot={viewerAddress ? sharedSnapshot : undefined}
                     onlineSnapshot={onlineSnapshot}
-                  onOpenOnlineRequest={openOnlineRequest}
+                  onOpenOnlineRequest={sidebarActions.onOpenOnlineRequest}
                     onOpenFolder={id => {
                       setMobileDrawerOpen(false);
                       setCollectionEdit(collectionRoot(id));
@@ -3301,7 +3347,7 @@ export default function App({
                       setMobileDrawerOpen(false);
                       void importCollection();
                     } : undefined}
-                    onExportPostman={isTauri() ? exportCollection : undefined}
+                    onExportPostman={isTauri() ? sidebarActions.onExportPostman : undefined}
                     width={280}
                     isOverlay
                     onCloseOverlay={() => setMobileDrawerOpen(false)}
@@ -3412,8 +3458,8 @@ export default function App({
                   {/* Request Breadcrumb & Unified URL Execution Bar */}
                   <div className="px-3 py-2.5 bg-ui-surface border-b border-ui-border space-y-2 shrink-0">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0 text-[12px]">
-                        <span className="text-ui-muted whitespace-nowrap shrink-0">
+                      <div className="flex flex-1 items-center gap-1.5 min-w-0 text-[12px]">
+                        <span className="text-ui-muted truncate max-w-[160px] shrink-0">
                           {activeFolder?.name || 'Collection'}
                         </span>
                         <span className="text-ui-muted">/</span>
@@ -3424,17 +3470,18 @@ export default function App({
                             handleDraftChange({ ...activeRequest, name: e.target.value })
                           }
                           aria-label="Request name"
-                          className="bg-transparent font-semibold text-ui-ink px-1.5 py-0.5 -ml-1 rounded-[4px] border border-transparent hover:border-ui-border focus:border-ui-accent focus:bg-ui-canvas focus:outline-none min-w-[140px] max-w-[340px]"
+                          title={activeRequest.name}
+                          className="flex-1 truncate bg-transparent font-semibold text-ui-ink px-1.5 py-0.5 -ml-1 rounded-[4px] border border-transparent hover:border-ui-border focus:border-ui-accent focus:bg-ui-canvas focus:outline-none min-w-[140px] max-w-[520px]"
                         />
                       </div>
 
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex shrink items-center gap-2 min-w-0">
                         {workbenchScenarios.length > 0 && (
                           <select
                             aria-label="Active test scenario"
                             value={activeScenario?.id ?? ''}
                             onChange={(e) => setActiveScenarioId(e.target.value)}
-                            className="h-[24px] px-2 rounded-[4px] border border-ui-border bg-ui-canvas text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent shrink-0"
+                            className="h-[24px] w-[150px] px-2 rounded-[4px] border border-ui-border bg-ui-canvas text-[11px] text-ui-ink focus:outline-none focus:border-ui-accent shrink-0"
                             title="Pilih skenario data (role, email, password) untuk mengetes endpoint ini"
                           >
                             <option value="">Scenario: Default</option>
@@ -3447,7 +3494,7 @@ export default function App({
                         )}
                         {resolvedPreview && (
                           <div
-                            className="hidden md:flex items-center gap-1.5 font-mono text-[11px] text-ui-muted truncate max-w-[340px]"
+                            className="hidden lg:flex items-center gap-1.5 font-mono text-[11px] text-ui-muted truncate max-w-[280px]"
                             title={resolvedPreview}
                           >
                             <span className="shrink-0">Resolved:</span>
@@ -3568,15 +3615,10 @@ export default function App({
                       <ResponsePane
                         response={activeResponse}
                         loading={isSendingActive}
-                        onSend={() => executeRequest(activeRequest)}
-                        onCancel={() => {
-                          abortControllerRef.current?.abort();
-                          setLoadingRequestId(null);
-                        }}
-                        timelineEntries={history.filter((h) => h.requestId === activeRequest.id)}
-                        onClearTimeline={() =>
-                          setHistory((prev) => prev.filter((h) => h.requestId !== activeRequest.id))
-                        }
+                        onSend={sendActive}
+                        onCancel={cancelActive}
+                        timelineEntries={activeTimeline}
+                        onClearTimeline={clearActiveTimeline}
                       />
                     </div>
                   </div>
@@ -3619,6 +3661,7 @@ export default function App({
 
         {activeScreen === 'runner' && (
           <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <Suspense fallback={<ScreenLoading />}>
             <TestRunnerView
               folders={folders}
               requests={requests}
@@ -3629,11 +3672,13 @@ export default function App({
               }}
               reportResult={reportResult}
             />
+            </Suspense>
           </div>
         )}
 
         {activeScreen === 'testrail' && (
           <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <Suspense fallback={<ScreenLoading />}>
             <TestRailView
               folders={folders}
               requests={requests}
@@ -3667,11 +3712,13 @@ export default function App({
               }}
               reportResult={reportResult}
             />
+            </Suspense>
           </div>
         )}
 
         {activeScreen === 'history' && (
           <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <Suspense fallback={<ScreenLoading />}>
             <HistoryView
               history={history}
               folders={folders}
@@ -3684,11 +3731,13 @@ export default function App({
                 }
               }}
             />
+            </Suspense>
           </div>
         )}
 
         {activeScreen === 'mcp' && (
           <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <Suspense fallback={<ScreenLoading />}>
             <McpView
               desktopSupported={isTauri()}
               status={mcpStatus}
@@ -3760,6 +3809,7 @@ export default function App({
                 }
               }}
             />
+            </Suspense>
           </div>
         )}
       </div>
@@ -3792,7 +3842,7 @@ export default function App({
       {onlineOpen && <OnlinePanel folders={folders}
         pairings={pairings} pairingError={pairingError} refreshPairings={refreshPairings}
         clientId={onlineClientId.current} knownEditAt={knownEditAt}
-        onToggleFolderSharing={toggleFolderSharing} lockedFolderIds={lockedFolderIds}
+        onToggleFolderSharing={sidebarActions.onToggleFolderSharing} lockedFolderIds={lockedFolderIds}
         requests={requests} onClose={() => setOnlineOpen(false)} onRead={snapshot => {
         setManualOnlineSnapshot(snapshot);
         if (!snapshot) return;
@@ -4087,14 +4137,14 @@ export default function App({
         requests={requests}
         environments={environments}
         activeEnvId={activeEnv?.id ?? ''}
-        onSelectRequest={handleSelectRequest}
+        onSelectRequest={sidebarActions.onSelectRequest}
         onSelectEnv={selectEnvironment}
         onNavigate={setActiveScreen}
         onNewRequest={() => handleCreateRequest(folders[0]?.id || '')}
         onToggleSplit={() =>
           setSplitOrientation((o) => (o === 'horizontal' ? 'vertical' : 'horizontal'))
         }
-        onOpenImportCurl={() => setImportCurlOpen(true)}
+        onOpenImportCurl={sidebarActions.onOpenImportCurl}
         onImportPostman={importCollection}
       />
 

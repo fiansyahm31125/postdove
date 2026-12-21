@@ -24,6 +24,8 @@ interface EnvironmentsViewProps {
   onDeleteEnvironment: (id: string) => void;
 }
 
+const countLabel = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+
 export function EnvironmentsView({
   environments,
   activeEnvId,
@@ -146,8 +148,8 @@ export function EnvironmentsView({
                   {env.description || 'No description provided.'}
                 </p>
                 <div className="mt-2 flex items-center justify-between text-[11px] text-ui-muted font-mono tabular-nums">
-                  <span>{env.variables.filter((v) => v.enabled).length} active vars</span>
-                  <span>{env.variables.filter((v) => v.isSecret).length} secrets</span>
+                  <span>{countLabel(env.variables.filter((v) => v.enabled).length, 'active var')}</span>
+                  <span>{countLabel(env.variables.filter((v) => v.isSecret).length, 'secret')}</span>
                 </div>
               </div>
             );

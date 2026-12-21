@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -46,7 +46,7 @@ interface ResponsePaneProps {
   onClearTimeline?: () => void;
 }
 
-export function ResponsePane({
+export const ResponsePane = memo(function ResponsePane({
   response,
   loading,
   onSend,
@@ -795,4 +795,4 @@ export function ResponsePane({
       </div>
     </section>
   );
-}
+});

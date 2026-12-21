@@ -240,8 +240,8 @@ export function RequestPane({ request, activeEnv, activeResponse, onChange, vari
     { id: 'auth', label: 'Auth', indicator: request.auth.type !== 'none' },
     { id: 'body', label: 'Body', indicator: request.bodyMode !== 'none' },
     { id: 'tests', label: 'Assertions', count: activeAssertionsCount },
-    { id: 'preScript', label: 'Pre-request', title: 'Pre-request Script', indicator: Boolean((request.preRequestScript ?? scriptDefaults.preScript).trim()) },
-    { id: 'postScript', label: 'Post-request', title: 'Post-request Script', indicator: Boolean((request.postRequestScript ?? scriptDefaults.postScript).trim()) },
+    { id: 'preScript', label: 'Pre-req', title: 'Pre-request Script', indicator: Boolean((request.preRequestScript ?? scriptDefaults.preScript).trim()) },
+    { id: 'postScript', label: 'Post-req', title: 'Post-request Script', indicator: Boolean((request.postRequestScript ?? scriptDefaults.postScript).trim()) },
     { id: 'code', label: 'Code' },
   ];
 
@@ -257,7 +257,7 @@ export function RequestPane({ request, activeEnv, activeResponse, onChange, vari
             strip.scrollLeft += event.deltaY;
           }
         }}
-        className="no-scrollbar flex items-center gap-0.5 px-3 pt-1.5 border-b border-ui-border bg-ui-surface shrink-0 overflow-x-auto"
+        className="no-scrollbar flex items-center px-2 pt-1.5 border-b border-ui-border bg-ui-surface shrink-0 overflow-x-auto"
       >
         {tabs.map((tab) => {
           const isActive = activeTab === tab.id;
@@ -272,7 +272,7 @@ export function RequestPane({ request, activeEnv, activeResponse, onChange, vari
                 setActiveTab(tab.id);
                 event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
               }}
-              className={`relative flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-t-[4px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`relative flex items-center gap-1 px-2 py-1.5 text-[12px] font-medium rounded-t-[4px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 isActive
                   ? 'bg-ui-elevated text-ui-ink border-t border-x border-ui-border -mb-[1px]'
                   : 'text-ui-secondary hover:text-ui-ink hover:bg-ui-elevated/40'
