@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.55',
+    title: 'Per-Image Figma-Style Zoom/Pan & Exportable Default MCP Skill',
+    date: '2026-12-21',
+    summary: 'Made zoom and pan independent per image in TestRail Before vs After Comparison (with Ctrl+Scroll, drag to pan, and double-click zoom), and added a built-in read-only Default MCP Skill that can be copied or exported as SKILL.md.',
+    items: [
+      {
+        category: 'improved',
+        text: 'Each image pane (Before, After, and single preview) in TestRail now has independent Figma-style zoom (50%–400%), reset (100%), Ctrl/Cmd+Scroll wheel zoom, double-click zoom toggle, and click-and-drag panning.',
+      },
+      {
+        category: 'new',
+        text: 'Added a read-only Default MCP Skill (postdove-mcp-guide) in the MCP view with preview, Copy SKILL.md, and Export SKILL.md actions to guide AI agents using PostDove via MCP.',
+      },
+    ],
+  },
+  {
     version: '0.2.54',
     title: 'Zoom In / Out in TestRail Before vs After Comparison',
     date: '2026-12-21',

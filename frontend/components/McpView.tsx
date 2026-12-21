@@ -6,8 +6,10 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   Eye,
   EyeOff,
+  FileCode2,
   Lock,
   Play,
   Power,
@@ -23,6 +25,7 @@ import type {
   McpStatus,
 } from '../types/api';
 import { HighlightedCodeBlock } from './ScriptCodeEditor';
+import { DEFAULT_MCP_SKILL, buildDefaultMcpSkillMarkdown } from '../data/defaultMcpSkill';
 
 type ClientGuideId = 'antigravity' | 'cursor' | 'claude' | 'vscode' | 'curl';
 
@@ -128,6 +131,20 @@ export function McpView({
   const [portInput, setPortInput] = useState<string>(String(status?.preferredPort ?? 46330));
   const [showToken, setShowToken] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [skillExpanded, setSkillExpanded] = useState(true);
+  const defaultSkillMarkdown = useMemo(() => buildDefaultMcpSkillMarkdown(MCP_TOOLS), []);
+
+  const handleExportDefaultSkill = () => {
+    const blob = new Blob([defaultSkillMarkdown], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = DEFAULT_MCP_SKILL.filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
   useEffect(() => {
     if (status?.preferredPort) {
@@ -862,6 +879,66 @@ curl.exe -s -X POST ${endpointUrl} \\
                     </div>
                   );
                 })()}
+
+                {/* Default MCP Skill (Read-only, Exportable) */}
+                <div className="rounded-[6px] border border-ui-border bg-ui-elevated/40 overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 border-b border-ui-border bg-ui-surface/60">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <FileCode2 className="w-3.5 h-3.5 text-ui-accent shrink-0" />
+                        <span className="text-[12px] font-semibold text-ui-ink">
+                          Default MCP Skill
+                        </span>
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[9.5px] bg-ui-accent/15 text-ui-accent border border-ui-accent/30">
+                          <Lock className="w-2.5 h-2.5" />
+                          Default · Read-only
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-ui-secondary">
+                        Built-in direction file (<span className="font-mono text-ui-ink">{DEFAULT_MCP_SKILL.filename}</span>) for AI agents using PostDove via MCP. Export and place at <span className="font-mono text-ui-ink">{DEFAULT_MCP_SKILL.recommendedPath}</span>.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => copyText('default-mcp-skill', defaultSkillMarkdown)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] font-medium text-ui-ink cursor-pointer"
+                      >
+                        {copiedKey === 'default-mcp-skill' ? (
+                          <>
+                            <Check className="w-3 h-3 text-ui-green" />
+                            <span className="text-ui-green">Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Copy SKILL.md</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportDefaultSkill}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[4px] border border-ui-accent/40 bg-ui-accent/15 hover:bg-ui-accent/25 text-[11px] font-medium text-ui-accent cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Export SKILL.md</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSkillExpanded((v) => !v)}
+                        className="px-2 py-1 rounded-[4px] border border-ui-border bg-ui-canvas hover:bg-ui-hover text-[11px] text-ui-secondary hover:text-ui-ink cursor-pointer"
+                      >
+                        {skillExpanded ? 'Hide' : 'Preview'}
+                      </button>
+                    </div>
+                  </div>
+                  {skillExpanded && (
+                    <pre className="max-h-[260px] overflow-auto p-3 text-[11px] leading-relaxed font-mono text-ui-secondary bg-ui-canvas whitespace-pre-wrap select-text">
+                      {defaultSkillMarkdown}
+                    </pre>
+                  )}
+                </div>
 
                 {/* Troubleshooting */}
                 <div className="rounded-[6px] border border-ui-border bg-ui-elevated/40 p-3 text-[11.5px] text-ui-secondary space-y-1">
