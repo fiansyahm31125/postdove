@@ -18,6 +18,7 @@ import type { ApiEnvironment, ApiRequest, AssertionResult, CollectionFolder, Run
 import { environmentForRequest, evaluateAssertions, formatBytes, resolveRequestPayload, uid } from '../utils/httpUtils';
 import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT, runRequestScript } from '../utils/requestScript';
 import { folderAncestors } from '../utils/folderTree';
+import { computeLatencyStats } from '../utils/benchmark';
 import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 interface TestRunnerViewProps {
   folders: CollectionFolder[];
@@ -29,6 +30,7 @@ interface TestRunnerViewProps {
 export function TestRunnerView({ folders, requests, activeEnv, reportResult, onOpenRequest }: TestRunnerViewProps) {
   const [selectedFolderId, setSelectedFolderId] = useState<string>(folders[0]?.id || '');
   const [delayMs, setDelayMs] = useState<number>(100);
+  const [iterations, setIterations] = useState<number>(1);
   const [running, setRunning] = useState(false);
   const [results, setResults] = useState<RunnerExecutionItem[]>([]);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -51,9 +53,11 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
     const total = results.length;
     const passedAssertions = results.reduce((acc, r) => acc + r.passedCount, 0);
     const failedAssertions = results.reduce((acc, r) => acc + r.failedCount, 0);
-    const totalLatency = results.reduce((acc, r) => acc + r.durationMs, 0);
-    const avgLatency = total > 0 ? Math.round(totalLatency / total) : 0;
-    return { total, passedAssertions, failedAssertions, avgLatency };
+    const latency = computeLatencyStats(
+      results.map((r) => r.durationMs),
+      results.map((r) => r.status),
+    );
+    return { total, passedAssertions, failedAssertions, avgLatency: latency.avgMs, latency };
   }, [results]);
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -78,15 +82,21 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
     const collected: RunnerExecutionItem[] = [];
     let runnerEnv = activeEnv ? { ...activeEnv, variables: [...activeEnv.variables] } : undefined;
     const runnerCollectionVars = new Map<string, ApiEnvironment['variables']>();
-    for (let i = 0; i < targetRequests.length; i++) {
+    const totalRuns = Math.max(1, Math.min(50, Math.floor(iterations) || 1));
+    const totalSteps = targetRequests.length * totalRuns;
+    let stepIndex = 0;
+    for (let iter = 0; iter < totalRuns; iter++) {
       if (stopRequested.current) break;
-      let req = targetRequests[i];
-      const rootFolder = folderAncestors(req.folderId, folderById)[0]?.id ?? req.folderId;
-      if (req.collectionProfile && runnerCollectionVars.has(rootFolder)) {
-        req = { ...req, desktopVariables: runnerCollectionVars.get(rootFolder) };
-      }
-      setProgressIndex(i + 1);
-      try {
+      for (let i = 0; i < targetRequests.length; i++) {
+        if (stopRequested.current) break;
+        let req = targetRequests[i];
+        const rootFolder = folderAncestors(req.folderId, folderById)[0]?.id ?? req.folderId;
+        if (req.collectionProfile && runnerCollectionVars.has(rootFolder)) {
+          req = { ...req, desktopVariables: runnerCollectionVars.get(rootFolder) };
+        }
+        stepIndex += 1;
+        setProgressIndex(stepIndex);
+        try {
         const mergeChanges = (changes: Map<string, string>) => {
           if (!changes.size) return;
           if (req.collectionProfile) {
@@ -232,8 +242,9 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
         });
       }
       setResults([...collected]);
-      if (delayMs > 0 && i < targetRequests.length - 1) {
+      if (delayMs > 0 && stepIndex < totalSteps) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       }
     }
     setRunning(false);
@@ -306,6 +317,22 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
         {/* Run settings stay pinned under the list, so Run is always reachable. */}
         <div className="shrink-0 border-t border-ui-border bg-ui-surface p-3.5 space-y-3">
           <div className="space-y-1.5">
+            <label htmlFor="runner-iterations" className="block text-[11px] font-semibold text-ui-secondary">
+              Benchmark Iterations (1–50)
+            </label>
+            <input
+              id="runner-iterations"
+              type="number"
+              min={1}
+              max={50}
+              step={1}
+              disabled={running}
+              value={iterations}
+              onChange={(e) => setIterations(Math.max(1, Math.min(50, Math.floor(Number(e.target.value)) || 1)))}
+              className="w-full h-[32px] px-2.5 bg-ui-canvas border border-ui-border rounded-[4px] font-mono text-[12px] text-ui-ink tabular-nums focus:outline-none focus:border-ui-accent disabled:opacity-50"
+            />
+          </div>
+          <div className="space-y-1.5">
             <label htmlFor="runner-delay" className="block text-[11px] font-semibold text-ui-secondary">
               Inter-Request Delay (ms)
             </label>
@@ -340,12 +367,12 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
             {running ? (
               <>
                 {' '}
-                <Loader2 className="w-4 h-4 animate-spin" /> Running ({progressIndex}/{targetRequests.length})...{' '}
+                <Loader2 className="w-4 h-4 animate-spin" /> Running ({progressIndex}/{targetRequests.length * Math.max(1, Math.min(50, Math.floor(iterations) || 1))})...{' '}
               </>
             ) : (
               <>
                 {' '}
-                <Play className="w-3.5 h-3.5 fill-current" /> Run Collection{' '}
+                <Play className="w-3.5 h-3.5 fill-current" /> {iterations > 1 ? `Benchmark (${iterations}x)` : 'Run Collection'}{' '}
               </>
             )}{' '}
           </button>
@@ -408,7 +435,7 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
               <div className="mt-1 font-mono text-[20px] font-semibold text-ui-ink tabular-nums">
                 {' '}
                 {summary.total}{' '}
-                <span className="text-[12px] text-ui-muted font-normal"> / {targetRequests.length} </span>{' '}
+                <span className="text-[12px] text-ui-muted font-normal"> / {targetRequests.length * Math.max(1, Math.min(50, Math.floor(iterations) || 1))} </span>{' '}
               </div>{' '}
             </div>{' '}
             <div className="p-3 rounded-[8px] bg-ui-surface border border-ui-border">
@@ -438,6 +465,36 @@ export function TestRunnerView({ folders, requests, activeEnv, reportResult, onO
               </div>{' '}
             </div>{' '}
           </div>{' '}
+          {results.length > 0 && (
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 p-3 rounded-[8px] bg-ui-surface border border-ui-border font-mono text-[11px]">
+              <div>
+                <div className="text-[10px] font-sans uppercase text-ui-muted">Min</div>
+                <div className="text-ui-ink font-semibold tabular-nums">{summary.latency.minMs} ms</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-sans uppercase text-ui-muted">Avg</div>
+                <div className="text-ui-ink font-semibold tabular-nums">{summary.latency.avgMs} ms</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-sans uppercase text-ui-muted">p50</div>
+                <div className="text-ui-ink font-semibold tabular-nums">{summary.latency.p50Ms} ms</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-sans uppercase text-ui-muted">p95</div>
+                <div className="text-ui-amber font-semibold tabular-nums">{summary.latency.p95Ms} ms</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-sans uppercase text-ui-muted">Max</div>
+                <div className="text-ui-ink font-semibold tabular-nums">{summary.latency.maxMs} ms</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-sans uppercase text-ui-muted">Error Rate</div>
+                <div className={`font-semibold tabular-nums ${summary.latency.errorCount > 0 ? 'text-ui-danger' : 'text-ui-green'}`}>
+                  {summary.latency.errorRate}%
+                </div>
+              </div>
+            </div>
+          )}
           {/* Progress bar when running */}{' '}
           {running && (
             <div className="w-full h-1 bg-ui-elevated rounded-full overflow-hidden">

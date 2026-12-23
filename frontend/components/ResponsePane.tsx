@@ -20,9 +20,10 @@ import { getStatusColorClasses, MethodBadge } from './MethodBadge';
 import { JsonViewer } from './JsonViewer';
 import { ENTER_KEY, MOD_KEY } from '../utils/shortcuts';
 import { timestampMs } from '../utils/responsePersistence';
+import { compareResponses } from '../utils/responseDiff';
 
 type ResponseTab = 'body' | 'headers' | 'cookies' | 'tests' | 'timeline';
-type TimelineSubTab = 'request' | 'response' | 'network';
+type TimelineSubTab = 'request' | 'response' | 'network' | 'diff';
 
 function formatRelativeTime(timestamp: string): string {
   const ms = timestampMs(timestamp);
@@ -138,7 +139,8 @@ export const ResponsePane = memo(function ResponsePane({
           No execution timeline yet for this request. Send a request to record its Request, Response, and Network details.
         </div>
       ) : (
-        timelineEntries.map((entry) => {
+        timelineEntries.map((entry, entryIdx) => {
+          const prevEntry = timelineEntries[entryIdx + 1];
           const expanded = isEntryExpanded(entry.id);
           const subTab: TimelineSubTab = timelineSubTabs[entry.id] ?? 'response';
           const entryStatus = entry.response.error
@@ -191,24 +193,29 @@ export const ResponsePane = memo(function ResponsePane({
                     <span className="select-all text-ui-secondary">{entry.resolvedUrl}</span>
                   </div>
 
-                  {/* Request / Response / Network Sub-tabs */}
+                  {/* Request / Response / Network / Diff Sub-tabs */}
                   <div className="flex items-center gap-4 border-b border-ui-border">
-                    {(['request', 'response', 'network'] as const).map((tab) => {
+                    {(['request', 'response', 'network', 'diff'] as const).map((tab) => {
                       const active = subTab === tab;
+                      const disabled = tab === 'diff' && !prevEntry;
                       return (
                         <button
                           key={tab}
                           type="button"
+                          disabled={disabled}
+                          title={disabled ? 'Send this request at least twice to diff against previous run' : undefined}
                           onClick={() =>
                             setTimelineSubTabs((prev) => ({ ...prev, [entry.id]: tab }))
                           }
-                          className={`pb-1.5 text-[12px] font-medium capitalize border-b-2 transition-colors cursor-pointer -mb-[1px] ${
-                            active
-                              ? 'border-ui-accent text-ui-ink'
-                              : 'border-transparent text-ui-secondary hover:text-ui-ink'
+                          className={`pb-1.5 text-[12px] font-medium capitalize border-b-2 transition-colors -mb-[1px] ${
+                            disabled
+                              ? 'border-transparent text-ui-muted/50 cursor-not-allowed'
+                              : active
+                                ? 'border-ui-accent text-ui-ink cursor-pointer'
+                                : 'border-transparent text-ui-secondary hover:text-ui-ink cursor-pointer'
                           }`}
                         >
-                          {tab}
+                          {tab === 'diff' ? 'Diff vs Prev' : tab}
                         </button>
                       );
                     })}
@@ -380,6 +387,91 @@ export const ResponsePane = memo(function ResponsePane({
                       </table>
                     </div>
                   )}
+
+                  {/* SUB-TAB: DIFF VS PREVIOUS */}
+                  {subTab === 'diff' && prevEntry && (() => {
+                    const diff = compareResponses(prevEntry.response, entry.response);
+                    const durationClass =
+                      diff.durationDeltaMs < 0
+                        ? 'text-ui-green'
+                        : diff.durationDeltaMs > 0
+                          ? 'text-ui-danger'
+                          : 'text-ui-secondary';
+                    const changedHeaders = diff.headerDiffs.filter((h) => h.kind !== 'same');
+                    return (
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center gap-3 text-[11.5px] font-mono">
+                          <span>
+                            Status:{' '}
+                            <strong className={diff.statusChanged ? 'text-ui-amber' : 'text-ui-ink'}>
+                              {diff.statusBefore} → {diff.statusAfter}
+                            </strong>
+                          </span>
+                          <span>
+                            Latency:{' '}
+                            <strong className={durationClass}>
+                              {diff.durationDeltaMs > 0 ? `+${diff.durationDeltaMs}` : diff.durationDeltaMs}ms
+                              {diff.durationDeltaPct !== null ? ` (${diff.durationDeltaPct > 0 ? '+' : ''}${diff.durationDeltaPct}%)` : ''}
+                            </strong>
+                          </span>
+                          <span>
+                            Size:{' '}
+                            <strong className="text-ui-ink">
+                              {diff.sizeDeltaBytes > 0 ? `+${diff.sizeDeltaBytes}` : diff.sizeDeltaBytes}B
+                            </strong>
+                          </span>
+                          <span className="text-ui-green">+{diff.addedLines} lines</span>
+                          <span className="text-ui-danger">-{diff.removedLines} lines</span>
+                        </div>
+                        {changedHeaders.length > 0 && (
+                          <div className="rounded-[4px] border border-ui-border bg-ui-canvas overflow-hidden">
+                            <div className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-[0.04em] text-ui-muted border-b border-ui-border bg-ui-elevated/40">
+                              Changed Headers ({changedHeaders.length})
+                            </div>
+                            <div className="divide-y divide-ui-border font-mono text-[11px]">
+                              {changedHeaders.map((h) => (
+                                <div key={h.key} className="px-2.5 py-1 flex flex-wrap gap-x-2">
+                                  <span className="text-ui-key font-medium">{h.key}:</span>
+                                  {h.kind === 'removed' && (
+                                    <span className="text-ui-danger line-through break-all">{h.before}</span>
+                                  )}
+                                  {h.kind === 'added' && (
+                                    <span className="text-ui-green break-all">{h.after}</span>
+                                  )}
+                                  {h.kind === 'changed' && (
+                                    <>
+                                      <span className="text-ui-danger line-through break-all">{h.before}</span>
+                                      <span className="text-ui-muted">→</span>
+                                      <span className="text-ui-green break-all">{h.after}</span>
+                                    </>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        <div className="max-h-[260px] overflow-auto rounded-[4px] border border-ui-border bg-ui-canvas font-mono text-[11px] leading-[1.45]">
+                          {diff.bodyLines.map((line, idx) => (
+                            <div
+                              key={idx}
+                              className={`flex px-2.5 whitespace-pre-wrap break-all ${
+                                line.kind === 'added'
+                                  ? 'bg-ui-green/12 text-ui-green'
+                                  : line.kind === 'removed'
+                                    ? 'bg-ui-danger/12 text-ui-danger'
+                                    : 'text-ui-secondary'
+                              }`}
+                            >
+                              <span className="w-4 shrink-0 select-none opacity-75">
+                                {line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}
+                              </span>
+                              <span className="min-w-0 flex-1">{line.text}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>

@@ -57,6 +57,7 @@ import {
 } from '../utils/httpUtils';
 import { DEFAULT_POST_REQUEST_SCRIPT, DEFAULT_PRE_REQUEST_SCRIPT, runRequestScript } from '../utils/requestScript';
 import { folderAncestors } from '../utils/folderTree';
+import { buildQaReportHtml, buildQaReportMarkdown } from '../utils/qaReport';
 import {
   applyScenarioToRequest,
   computeTestRunSummary,
@@ -336,6 +337,8 @@ export function TestRailView({
   const [runRoleFilter, setRunRoleFilter] = useState<string>('all');
   const [previewImage, setPreviewImage] = useState<TestEvidenceImage | null>(null);
   const [previewPair, setPreviewPair] = useState<{ before?: TestEvidenceImage; after?: TestEvidenceImage } | null>(null);
+  const [compareMode, setCompareMode] = useState<'side-by-side' | 'slider'>('side-by-side');
+  const [sliderPos, setSliderPos] = useState(50);
   const [driveShareBusy, setDriveShareBusy] = useState(false);
   const [copiedDriveLink, setCopiedDriveLink] = useState(false);
   const [driveLinksById, setDriveLinksById] = useState<Record<string, string>>({});
@@ -855,6 +858,8 @@ export function TestRailView({
 
     setPreviewPair(initialPair);
     setPreviewImage(initialImg);
+    setCompareMode('side-by-side');
+    setSliderPos(50);
     previewDialog.current?.showModal();
 
     const targets = [initialImg, ...(initialPair ? [initialPair.before, initialPair.after] : [])].filter(
@@ -3006,7 +3011,62 @@ export function TestRailView({
                           Env: {selectedRun.environmentName} · {new Date(selectedRun.createdAt).toLocaleString()}
                         </p>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cloned: TestRun = {
+                              ...selectedRun,
+                              id: uid('run'),
+                              name: `${selectedRun.name} (Regression)`,
+                              createdAt: new Date().toISOString(),
+                              results: selectedRun.results.map((item) => ({
+                                ...item,
+                                id: uid('rres'),
+                                status: 'untested',
+                                error: undefined,
+                                comment: undefined,
+                              })),
+                            };
+                            onAddTestRun(cloned);
+                            setActiveRunId(cloned.id);
+                          }}
+                          title="Clone this Test Run for regression testing"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] text-ui-ink cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          Clone Run
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadFile(
+                              buildQaReportMarkdown(selectedRun, computeTestRunSummary(selectedRun.results)),
+                              `qa-report-${selectedRun.id}.md`,
+                              'text/markdown;charset=utf-8'
+                            )
+                          }
+                          title="Export redacted Markdown QA report"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border border-ui-border bg-ui-elevated hover:bg-ui-hover text-[11px] text-ui-ink cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Export MD
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadFile(
+                              buildQaReportHtml(selectedRun, computeTestRunSummary(selectedRun.results)),
+                              `qa-report-${selectedRun.id}.html`,
+                              'text/html;charset=utf-8'
+                            )
+                          }
+                          title="Export redacted HTML QA report"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[4px] border border-ui-accent/40 bg-ui-accent/15 hover:bg-ui-accent/25 text-[11px] text-ui-accent font-medium cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Export HTML
+                        </button>
                         <button
                           type="button"
                           onClick={() =>
@@ -3206,6 +3266,32 @@ export function TestRailView({
                 {previewPair ? 'Before vs After Comparison' : `${previewImage.stage ? `[${previewImage.stage.toUpperCase()}] ` : ''}${previewImage.name}`}
               </span>
               <div className="flex items-center gap-2 shrink-0">
+                {previewPair?.before && previewPair?.after && !isVideoEvidence(previewPair.before) && !isVideoEvidence(previewPair.after) && (
+                  <div className="inline-flex items-center rounded border border-ui-border bg-ui-elevated overflow-hidden text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setCompareMode('side-by-side')}
+                      className={`px-2 py-1 cursor-pointer ${
+                        compareMode === 'side-by-side'
+                          ? 'bg-ui-accent text-white font-medium'
+                          : 'text-ui-secondary hover:text-ui-ink hover:bg-ui-hover'
+                      }`}
+                    >
+                      Side-by-Side
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCompareMode('slider')}
+                      className={`px-2 py-1 cursor-pointer ${
+                        compareMode === 'slider'
+                          ? 'bg-ui-accent text-white font-medium'
+                          : 'text-ui-secondary hover:text-ui-ink hover:bg-ui-hover'
+                      }`}
+                    >
+                      Overlay Slider
+                    </button>
+                  </div>
+                )}
                 <a
                   href={previewImage.dataUrl}
                   download={previewImage.name}
@@ -3244,6 +3330,55 @@ export function TestRailView({
               <div className="h-[240px] min-w-[360px] flex flex-col items-center justify-center gap-2 text-[12px] text-ui-secondary">
                 <Loader2 className="w-6 h-6 animate-spin text-ui-accent" />
                 <span>Loading media from Google Drive...</span>
+              </div>
+            ) : previewPair?.before && previewPair?.after && compareMode === 'slider' && !isVideoEvidence(previewPair.before) && !isVideoEvidence(previewPair.after) ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-semibold uppercase">
+                  <span className="text-ui-amber">Before · {previewPair.before.name}</span>
+                  <span className="font-mono text-ui-muted">{sliderPos}%</span>
+                  <span className="text-ui-green">After · {previewPair.after.name}</span>
+                </div>
+                <div className="relative mx-auto max-h-[68dvh] max-w-[86vw] overflow-hidden rounded border border-ui-border bg-black/30 select-none">
+                  <img
+                    src={previewPair.after.dataUrl}
+                    alt={previewPair.after.name}
+                    draggable={false}
+                    className="block max-h-[68dvh] w-full object-contain"
+                  />
+                  <div
+                    className="absolute inset-0 overflow-hidden pointer-events-none"
+                    style={{ clipPath: `inset(0 ${100 - sliderPos}% 0 0)` }}
+                  >
+                    <img
+                      src={previewPair.before.dataUrl}
+                      alt={previewPair.before.name}
+                      draggable={false}
+                      className="block h-full w-full object-contain"
+                    />
+                  </div>
+                  <div
+                    aria-hidden="true"
+                    className="absolute inset-y-0 w-[2px] bg-ui-accent pointer-events-none"
+                    style={{ left: `${sliderPos}%` }}
+                  />
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={sliderPos}
+                    onChange={(e) => setSliderPos(Number(e.target.value))}
+                    aria-label="Before vs After comparison slider"
+                    className="absolute inset-0 h-full w-full opacity-0 cursor-ew-resize"
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={sliderPos}
+                  onChange={(e) => setSliderPos(Number(e.target.value))}
+                  className="w-full accent-[var(--color-ui-accent)]"
+                />
               </div>
             ) : previewPair?.before && previewPair?.after ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

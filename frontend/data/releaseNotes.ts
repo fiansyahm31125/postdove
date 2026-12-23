@@ -14,6 +14,26 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.59',
+    title: 'Testing Suite Upgrade (Diff, Benchmark, Overlay Slider & QA Reports)',
+    date: '2026-12-23',
+    summary: 'Added Response Diff in Timeline, Benchmark iterations with p50/p95 latency stats in Collection Runner, Before/After Overlay Slider, Clone Test Run, and redacted Markdown/HTML QA reports in TestRail.',
+    items: [
+      {
+        category: 'new',
+        text: 'Timeline: added "Diff vs Prev" sub-tab showing status, latency delta (ms & %), size delta, changed headers, and line-by-line JSON body diff.',
+      },
+      {
+        category: 'new',
+        text: 'Collection Runner: added Benchmark Iterations (1–50) with min, avg, p50, p95, max latency and error rate summary cards.',
+      },
+      {
+        category: 'new',
+        text: 'TestRail: added "Overlay Slider" mode toggle in Before vs After Comparison, "Clone Run" for regression testing, and "Export MD" / "Export HTML" QA reports with automatic secret redaction.',
+      },
+    ],
+  },
+  {
     version: '0.2.58',
     title: 'Fix Close-to-Tray Background Persistence',
     date: '2026-12-23',
