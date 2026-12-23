@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.58',
+    title: 'Fix Close-to-Tray Background Persistence',
+    date: '2026-12-23',
+    summary: 'Fixed an issue where closing the window exited PostDove instead of keeping it running in the system tray (matching Komodoro behavior).',
+    items: [
+      {
+        category: 'fixed',
+        text: 'Removed the frontend onCloseRequested hook that triggered Tauri window destruction, and handled close-to-tray solely in Rust with RunEvent::ExitRequested protection.',
+      },
+      {
+        category: 'improved',
+        text: 'Rust emits postdove://window-hidden when hiding to the tray so pending workspace saves still flush silently in the background.',
+      },
+    ],
+  },
+  {
     version: '0.2.57',
     title: 'Run in Background (System Tray on Close)',
     date: '2026-12-23',

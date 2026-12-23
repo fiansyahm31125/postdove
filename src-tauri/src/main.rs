@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    AppHandle, LogicalSize, Manager, WebviewWindow, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, WebviewWindow, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -491,6 +491,7 @@ fn main() {
                             .is_some_and(|s| s.0.load(Ordering::SeqCst));
                         if !is_quitting {
                             api.prevent_close();
+                            let _ = app_handle_ev.emit("postdove://window-hidden", ());
                             let _ = win_ref.hide();
                         }
                         return;
@@ -558,10 +559,21 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Could not start Postdove")
         .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(mgr) = app_handle.try_state::<Arc<web_mode::WebModeManager>>()
-            {
-                tauri::async_runtime::block_on(mgr.stop());
+            match event {
+                tauri::RunEvent::ExitRequested { api, .. } => {
+                    let is_quitting = app_handle
+                        .try_state::<Quitting>()
+                        .is_some_and(|s| s.0.load(Ordering::SeqCst));
+                    if !is_quitting {
+                        api.prevent_exit();
+                    }
+                }
+                tauri::RunEvent::Exit => {
+                    if let Some(mgr) = app_handle.try_state::<Arc<web_mode::WebModeManager>>() {
+                        tauri::async_runtime::block_on(mgr.stop());
+                    }
+                }
+                _ => {}
             }
         });
 }

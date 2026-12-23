@@ -1123,15 +1123,14 @@ export default function App({
     await saveQueue.current;
   }, [enqueueSave]);
 
-  // Closing the window must not drop the last few seconds of edits (a save
-  // waits 350 ms and then uploads): flush, with a cap so closing never hangs.
+  // When Rust hides the window to the system tray (onCloseRequested is handled
+  // solely in Rust so Tauri's JS binding never destroys the window), flush any
+  // pending workspace save silently in the background.
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
-    void getCurrentWindow().onCloseRequested(() => {
-      // Closing the window hides PostDove to the system tray (keeping drafts,
-      // MCP, and Web Mode alive). Flush any pending workspace save silently.
+    void listen('postdove://window-hidden', () => {
       void flushWorkspaceSave().catch(() => undefined);
     }).then(stop => {
       if (disposed) stop();
