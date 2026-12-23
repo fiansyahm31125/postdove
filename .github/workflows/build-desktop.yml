@@ -40,12 +40,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest
+          - runner: macos-15-intel
             artifact: postdove-macos-arm64
+            target: aarch64-apple-darwin
+            skip_launch_check: true
             bundles: app,dmg
             update_target: darwin-aarch64
-            update_package: src-tauri/target/release/bundle/macos/*.app.tar.gz
-            packages: src-tauri/target/release/bundle/dmg/*.dmg
+            update_package: src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
+            packages: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - runner: macos-15-intel
             artifact: postdove-macos-x64
             bundles: app,dmg
@@ -71,9 +73,13 @@ jobs:
           node-version: '24'
           cache: npm
       - name: Install Rust
+        shell: bash
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          if [[ -n "${{ matrix.target }}" ]]; then
+            rustup target add ${{ matrix.target }}
+          fi
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -103,7 +109,11 @@ jobs:
               exit 1
             fi
           done
-          npm run tauri build -- --bundles ${{ matrix.bundles }} -- --locked
+          target_args=()
+          if [[ -n "${{ matrix.target }}" ]]; then
+            target_args=(--target "${{ matrix.target }}")
+          fi
+          npm run tauri build -- "${target_args[@]}" --bundles ${{ matrix.bundles }} -- --locked
       - name: Stage installer
         shell: bash
         env:
@@ -130,7 +140,7 @@ jobs:
           cp "${updates[0]}" "staged/update-$UPDATE_TARGET-$(basename "${updates[0]}")"
           cp "${updates[0]}.sig" "staged/update-$UPDATE_TARGET-$(basename "${updates[0]}").sig"
       - name: Verify and launch the app from the DMG
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !matrix.skip_launch_check
         run: |
           mount_dir=$(mktemp -d)
           log_file=$(mktemp)
