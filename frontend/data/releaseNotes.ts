@@ -14,6 +14,22 @@ export interface ReleaseNoteEntry {
 
 export const RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: '0.2.57',
+    title: 'Run in Background (System Tray on Close)',
+    date: '2026-12-23',
+    summary: 'Closing the PostDove window now hides it to the system tray instead of exiting, keeping MCP, Web Mode, and unsaved drafts alive in the background.',
+    items: [
+      {
+        category: 'new',
+        text: 'Added a system tray icon with "Open Postdove" and "Quit Postdove" menu actions; left-clicking or double-clicking the tray icon restores the window.',
+      },
+      {
+        category: 'improved',
+        text: 'Clicking the window Close button now hides PostDove to the system tray and flushes pending workspace saves silently without discarding drafts or stopping MCP / Web Mode.',
+      },
+    ],
+  },
+  {
     version: '0.2.56',
     title: 'Much Faster with Large Responses',
     date: '2026-12-22',

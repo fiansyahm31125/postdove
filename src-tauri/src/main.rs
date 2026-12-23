@@ -23,7 +23,21 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, LogicalSize, Manager, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, LogicalSize, Manager, WebviewWindow, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+struct Quitting(AtomicBool);
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct Workspace {
@@ -394,6 +408,7 @@ fn main() {
         .manage(drive::DriveWrites::default())
         .manage(drive::CloudWorkspace::default())
         .manage(drive::DriveMediaCache::default())
+        .manage(Quitting(AtomicBool::new(false)))
         .setup(move |app| {
             let directory = app.path().app_data_dir()?.join("lan");
             let lan = lan::Lan::load(directory).map_err(std::io::Error::other)?;
@@ -424,6 +439,40 @@ fn main() {
             app.manage(web_mode_mgr);
             terminal_mgr.attach_app(app.handle().clone());
 
+            let show_item = MenuItem::with_id(app, "show", "Open Postdove", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Postdove", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let mut tray_builder = TrayIconBuilder::with_id("postdove-tray")
+                .menu(&tray_menu)
+                .tooltip("Postdove (running in background)")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "quit" => {
+                        if let Some(state) = app.try_state::<Quitting>() {
+                            state.0.store(true, Ordering::SeqCst);
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => show_main_window(tray.app_handle()),
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app)?;
+
             if let Some(main_win) = app.get_webview_window("main") {
                 memory::install(&main_win);
                 let bounds_file = app.path().app_data_dir()?.join("window-bounds.json");
@@ -433,8 +482,19 @@ fn main() {
                 let programmatic_until = Arc::new(Mutex::new(Instant::now() + Duration::from_millis(600)));
                 let was_maximized = Arc::new(AtomicBool::new(main_win.is_maximized().unwrap_or(false)));
                 let win_ref = main_win.clone();
+                let app_handle_ev = app.handle().clone();
                 let bounds_file_ev = bounds_file.clone();
                 main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        let is_quitting = app_handle_ev
+                            .try_state::<Quitting>()
+                            .is_some_and(|s| s.0.load(Ordering::SeqCst));
+                        if !is_quitting {
+                            api.prevent_close();
+                            let _ = win_ref.hide();
+                        }
+                        return;
+                    }
                     if let WindowEvent::Resized(phys) = event {
                         let is_max = win_ref.is_maximized().unwrap_or(false);
                         if is_max {

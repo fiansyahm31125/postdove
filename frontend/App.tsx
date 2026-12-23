@@ -1129,30 +1129,10 @@ export default function App({
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
-    void getCurrentWindow().onCloseRequested(async (event) => {
-      // Unsaved request edits only live in memory: ask before throwing them away.
-      const unsaved = unsavedDraftCount.current;
-      if (unsaved > 0 && !closeConfirmed.current) {
-        event.preventDefault();
-        reportResult({
-          action: 'Close PostDove',
-          ok: false,
-          detail: `${unsaved} request${unsaved === 1 ? ' has' : 's have'} unsaved changes. Closing now discards ${unsaved === 1 ? 'it' : 'them'}.`,
-          confirmation: {
-            title: 'Close without saving?',
-            label: 'Close without saving',
-            run: () => {
-              closeConfirmed.current = true;
-              void getCurrentWindow().close();
-            },
-          },
-        });
-        return;
-      }
-      await Promise.race([
-        flushWorkspaceSave().catch(() => undefined),
-        new Promise(resolve => window.setTimeout(resolve, 6000)),
-      ]);
+    void getCurrentWindow().onCloseRequested(() => {
+      // Closing the window hides PostDove to the system tray (keeping drafts,
+      // MCP, and Web Mode alive). Flush any pending workspace save silently.
+      void flushWorkspaceSave().catch(() => undefined);
     }).then(stop => {
       if (disposed) stop();
       else unlisten = stop;
@@ -1161,12 +1141,7 @@ export default function App({
       disposed = true;
       unlisten?.();
     };
-  }, [flushWorkspaceSave, reportResult]);
-  const unsavedDraftCount = useRef(0);
-  const closeConfirmed = useRef(false);
-  useEffect(() => {
-    unsavedDraftCount.current = Object.keys(drafts).length;
-  }, [drafts]);
+  }, [flushWorkspaceSave]);
 
   // Clipping and redacting every history entry is costly: redo it only when history changes.
   const savedHistory = useMemo(() => serializeHistoryForWorkspace(history), [history]);

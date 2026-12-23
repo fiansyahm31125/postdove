@@ -65,8 +65,8 @@ export function WindowTitleControls({ heightClass = 'h-[42px]' }: { heightClass?
       </button>
       <button
         type="button"
-        aria-label="Close window"
-        title="Close"
+        aria-label="Close window to background"
+        title="Minimize to tray (keeps PostDove running in background)"
         onClick={() => void getCurrentWindow().close().catch(() => {})}
         className="inline-flex w-[42px] items-center justify-center text-ui-secondary hover:bg-[#e81123] hover:text-white transition-colors cursor-pointer"
       >
